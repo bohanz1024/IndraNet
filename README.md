@@ -1,6 +1,6 @@
 # IndraNet
 
-[![CI](https://github.com/SDUzbh/IndraNet/actions/workflows/ci.yml/badge.svg)](https://github.com/SDUzbh/IndraNet/actions/workflows/ci.yml)
+[![CI](https://github.com/bohanz1024/IndraNet/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/bohanz1024/IndraNet/actions/workflows/ci.yml)
 
 IndraNet is a toolkit for studying how decoder-only transformers make predictions.
 Inspect attention heads, patch activations and measure how those changes affect

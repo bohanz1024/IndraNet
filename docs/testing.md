@@ -77,7 +77,7 @@
 ## Tests
 
 Run these commands from the repository root. The C++ suite needs a C++20
-toolchain. For the Python suite, use Python 3.9 or newer and CMake 3.21 or newer.
+toolchain and CMake 3.21 or newer. The Python suite also needs Python 3.9+.
 
 ```bash
 make test
@@ -126,9 +126,11 @@ ctest --test-dir build-cmake -R unit_gpu
 [CI](../.github/workflows/ci.yml) runs on pushes to `main`, on pull requests,
 by manual dispatch and from the release workflow.
 
-- **cpp** builds with make and CMake on Linux (GCC and Clang) and macOS 26
-  (Clang). The make build uses `-pedantic -Werror`, with a GCC exception for
-  `maybe-uninitialized`. CMake also checks layer linkage with `-DTFI_CHECK_LAYERS=ON`.
+- **cpp** builds through the Make wrapper on Linux (GCC and Clang) and macOS 26
+  (Clang) with `-pedantic -Werror` and a GCC exception for `maybe-uninitialized`.
+  CI stages the install, links a small client with pkg-config on Linux and runs
+  CTest on the same build. A separate CMake build checks layer linkage with
+  `-DTFI_CHECK_LAYERS=ON`.
 - **sanitizers** runs C++ unit tests and `python/tests/test_golden.py` (including
   CLI tests) under AddressSanitizer and UndefinedBehaviorSanitizer on Linux.
   A separate ThreadSanitizer build runs the C++ suite with `TFI_THREADS=8`.

@@ -22,8 +22,8 @@ from indranet.export import export_model, export_reference
 ROOT = Path(__file__).resolve().parents[2]
 V = 97
 
-pytestmark = pytest.mark.skipif(shutil.which("make") is None or shutil.which("c++") is None,
-                                reason="needs make and a C++ compiler")
+pytestmark = pytest.mark.skipif(not all(map(shutil.which, ("make", "cmake", "c++"))),
+                                reason="needs make, CMake and a C++ compiler")
 
 
 @pytest.fixture(scope="module")

@@ -389,8 +389,8 @@ def test_engine_refuses_sequences_past_the_scaling_limit(tools, tmp_path):
 
 @pytest.fixture(scope="module")
 def tools():
-    if shutil.which("make") is None or shutil.which("c++") is None:
-        pytest.skip("needs make and a C++ compiler")
+    if not all(map(shutil.which, ("make", "cmake", "c++"))):
+        pytest.skip("needs make, CMake and a C++ compiler")
     subprocess.run(["make", "-s", "-C", str(ROOT), "all"], check=True)
     return ROOT / "build"
 

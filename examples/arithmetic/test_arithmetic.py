@@ -120,7 +120,8 @@ def test_real_model_generates_well_formed_lengths():
     assert model.cfg.max_seq_len == t.seq_len and model.cfg.vocab_size == len(VOCAB)
 
 
-@pytest.mark.skipif(shutil.which("make") is None, reason="needs make for the indra part")
+@pytest.mark.skipif(not all(map(shutil.which, ("make", "cmake", "c++"))),
+                    reason="needs make, CMake and a C++ compiler for indra")
 def test_script_end_to_end(tmp_path):
     """train -> eval -> calc -> export -> indra, all on a tiny model."""
     script = [sys.executable, str(HERE / "arithmetic.py")]

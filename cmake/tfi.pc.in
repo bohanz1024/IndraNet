@@ -1,0 +1,9 @@
+prefix=${pcfiledir}/@tfi_pc_prefix@
+libdir=${prefix}/@CMAKE_INSTALL_LIBDIR@
+includedir=${prefix}/@CMAKE_INSTALL_INCLUDEDIR@
+
+Name: tfi
+Description: IndraNet reverse-engineering engine
+Version: @PROJECT_VERSION@
+Cflags: -std=c++@CMAKE_CXX_STANDARD@ -I${includedir}
+Libs: -L${libdir} -ltfi -pthread @tfi_pc_frameworks@

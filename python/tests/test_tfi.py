@@ -17,8 +17,9 @@ from indranet.export import export_model
 ROOT = Path(__file__).resolve().parents[2]
 V = 61
 
-pytestmark = pytest.mark.skipif(shutil.which("cmake") is None or importlib.util.find_spec("nanobind") is None,
-                                reason="needs CMake and nanobind (pip install nanobind)")
+pytestmark = pytest.mark.skipif(not all(map(shutil.which, ("make", "cmake", "c++"))) or
+                                importlib.util.find_spec("nanobind") is None,
+                                reason="needs make, CMake, a C++ compiler and nanobind (pip install nanobind)")
 
 
 @pytest.fixture(scope="module")

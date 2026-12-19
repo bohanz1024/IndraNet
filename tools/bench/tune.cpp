@@ -1,6 +1,6 @@
 // tfi_tune: searches the engine's settings (placement thresholds, batch sizes) on this machine and the given models,
 // and writes the fastest values into the user's config file (~/.config/tfi/config.json), which the engine reads at
-// start. Build it after `make` with `make -C tools/bench`.
+// start. Build it with `make bench` from the repository root.
 //
 //   build/tfi_tune MODEL... [--fp16] [--fp32] [--knobs a,b] [--quick] [--rounds N] [--from-defaults]
 //                  [--overwrite] [--out FILE] [--dry-run] [--plan]

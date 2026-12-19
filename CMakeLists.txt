@@ -64,6 +64,7 @@ target_link_libraries(tfi PUBLIC Threads::Threads)
 # macOS: Accelerate for the CPU's matrix multiplies, and the Metal GPU backend (src/backend/metal/), one option per
 # backend (TFI_METAL; a later backend gets its own). PUBLIC so the unit tests also exercise the macOS-only paths.
 option(TFI_METAL "Build the Metal GPU backend (macOS)" ON)
+set(tfi_frameworks "")
 if(APPLE)
   find_library(ACCELERATE Accelerate)
   find_library(METAL Metal)
@@ -71,7 +72,7 @@ if(APPLE)
   find_library(FOUNDATION Foundation)
   if(ACCELERATE)
     target_compile_definitions(tfi PUBLIC TFI_USE_ACCELERATE ACCELERATE_NEW_LAPACK)
-    target_link_libraries(tfi PUBLIC "-framework Accelerate")
+    list(APPEND tfi_frameworks "-framework Accelerate")
   endif()
   if(TFI_METAL AND METAL AND MPS AND FOUNDATION)
     enable_language(OBJCXX)
@@ -81,8 +82,9 @@ if(APPLE)
     list(APPEND tfi_sources_backend src/backend/metal/metal.mm)
     set_source_files_properties(src/backend/metal/metal.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
     target_compile_definitions(tfi PUBLIC TFI_WITH_METAL)
-    target_link_libraries(tfi PUBLIC "-framework Metal" "-framework MetalPerformanceShaders" "-framework Foundation")
+    list(APPEND tfi_frameworks "-framework Metal" "-framework MetalPerformanceShaders" "-framework Foundation")
   endif()
+  target_link_libraries(tfi PUBLIC ${tfi_frameworks})
 endif()
 
 if(TFI_CHECK_LAYERS)
@@ -108,15 +110,18 @@ endif()
 
 if(TFI_BUILD_TOOLS)
   add_executable(indra tools/indra.cpp)
-  target_link_libraries(indra PRIVATE tfi)
-
   add_executable(tfi_golden tests/golden.cpp)
-  target_link_libraries(tfi_golden PRIVATE tfi)
 
   file(GLOB tfi_unit_sources CONFIGURE_DEPENDS tests/unit/*.cpp)  # one file per group, and main.cpp
   add_executable(tfi_tests ${tfi_unit_sources})
-  target_link_libraries(tfi_tests PRIVATE tfi)
   target_include_directories(tfi_tests PRIVATE src)  # the tests reach internals too
+
+  add_executable(tfi_bench EXCLUDE_FROM_ALL tools/bench/bench.cpp)
+  add_executable(tfi_tune EXCLUDE_FROM_ALL tools/bench/tune.cpp)
+  foreach(tool indra tfi_golden tfi_tests tfi_bench tfi_tune)
+    target_link_libraries(${tool} PRIVATE tfi)
+    target_compile_options(${tool} PRIVATE -Wall -Wextra)
+  endforeach()
 
   enable_testing()
   # One test per group (tests/unit/<group>.cpp), so ctest -R gpu runs part and ctest -j runs them side by side.
@@ -138,6 +143,11 @@ if(NOT SKBUILD)
   install(TARGETS tfi EXPORT tfiTargets ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
   install(DIRECTORY include/tfi DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
   install(FILES LICENSE DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/IndraNet)
+  # Derive the prefix from the installed .pc file so --prefix and DESTDIR work.
+  file(RELATIVE_PATH tfi_pc_prefix "${CMAKE_INSTALL_FULL_LIBDIR}/pkgconfig" "${CMAKE_INSTALL_PREFIX}")
+  string(JOIN " " tfi_pc_frameworks ${tfi_frameworks})
+  configure_file(cmake/tfi.pc.in tfi.pc @ONLY)
+  install(FILES "${CMAKE_CURRENT_BINARY_DIR}/tfi.pc" DESTINATION ${CMAKE_INSTALL_LIBDIR}/pkgconfig)
   install(EXPORT tfiTargets NAMESPACE tfi:: DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/tfi)
   file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/tfiConfig.cmake
        "include(CMakeFindDependencyMacro)\nfind_dependency(Threads)\ninclude(\"\${CMAKE_CURRENT_LIST_DIR}/tfiTargets.cmake\")\n")

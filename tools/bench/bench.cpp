@@ -1,8 +1,6 @@
 // tfi_bench: times the engine's main workloads on one model, for comparing builds, devices, precisions and
 // machines. Uses only the public API, so it runs on whatever backends the library was built with.
-// Build it after `make` with `make -C tools/bench`, or:
-//   c++ -O2 -std=c++20 -Iinclude -pthread -DTFI_USE_ACCELERATE -DACCELERATE_NEW_LAPACK tools/bench/bench.cpp build/libtfi.a \
-//       -framework Accelerate -framework Metal -framework MetalPerformanceShaders -framework Foundation -o build/tfi_bench
+// Build it with `make bench` from the repository root.
 //
 //   build/tfi_bench MODEL [--fp16 | --fp32] [--device cpu|both|gpu] [--threads N] [--only a,b] [--skip a,b]
 //                   [--quick] [--warmup] [--json FILE]

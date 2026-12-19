@@ -14,7 +14,7 @@ Run `indra` from the command line or use the `tfi` library in
 Train a two-layer transformer on repeated token sequences, then find the pairs
 of attention heads that help it copy the next token.
 
-Run from the repository root with Make, a C++20 compiler and Python 3.9+.
+Run from the repository root with Make, CMake 3.21+, a C++20 compiler and Python 3.9+.
 The default macOS build requires macOS 26 and its SDK or newer.
 
 ```bash

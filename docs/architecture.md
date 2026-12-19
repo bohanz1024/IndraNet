@@ -99,9 +99,9 @@ python3 tools/check_layers.py
 cmake -S . -B build-layers -DTFI_CHECK_LAYERS=ON -DTFI_BUILD_TOOLS=OFF && cmake --build build-layers
 ```
 
-Make and CMake pick up `.cpp` files in a layer's directory and one directory below it.
-CMake rejects sources at those depths outside the registered layers.
-Nested backend sources such as `src/backend/metal/metal.mm` are listed explicitly in both builds.
+CMake picks up `.cpp` files in a layer's directory and one directory below it.
+It rejects sources at those depths outside the registered layers.
+`CMakeLists.txt` lists Objective-C++ sources such as `src/backend/metal/metal.mm` explicitly.
 
 ## Transformer execution
 
@@ -222,9 +222,9 @@ KV from every block, so ordinary append starts at block zero.
 ### Backend selection and verification
 
 Backends implement [backend_impl.h](../src/backend/backend_impl.h) in their own
-folders. Metal (`src/backend/metal/`) is the current implementation. Both builds
-enable it by default on macOS 26 with the macOS 26 SDK or newer. To omit Metal
-from a fresh build, use `make METAL=0` or configure CMake with `-DTFI_METAL=OFF`.
+folders. Metal (`src/backend/metal/`) is the current implementation. CMake enables
+it by default on macOS 26 with the macOS 26 SDK or newer. To omit Metal,
+use `make METAL=0` or configure CMake with `-DTFI_METAL=OFF`.
 
 `Gpu::create` tries the compiled backends at runtime. `TFI_BACKEND=metal` selects
 Metal and `TFI_BACKEND=none` disables discovery. Requesting an unbuilt name

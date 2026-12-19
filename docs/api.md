@@ -8,24 +8,31 @@ The [converter](../python/indranet_hf/README.md) accepts supported Hugging Face 
 
 ## Build
 
-Run these commands from the repository root. Choose the targets you need.
+CMake 3.21+ defines the C++ targets and installation rules. The root Makefile
+configures CMake in `build/` and runs the generated Makefiles. Run these
+shortcuts from the repository root with a C++20 compiler.
 
 ```bash
 make                    # build/indra, build/libtfi.a, build/tfi_tests and build/tfi_golden
 make test               # C++ unit tests
-make install            # library, headers and tfi.pc under PREFIX (default /usr/local)
+make bench              # build/tfi_bench and build/tfi_tune
+make install            # library, headers, license, tfi.pc and CMake package under PREFIX
 python -m pip install . # install the compiled tfi bindings and NumPy
 ```
+
+Use `make -j4` for four parallel jobs. To stage an install without writing to
+the default prefix (`/usr/local`), run `make install DESTDIR="$PWD/stage"`.
+`make clean` removes CMake target outputs and keeps the configuration cache.
 
 For an in-place development build, install `python -m pip install -e "python[dev]"`
 and run `make python PYTHON=python` with that environment active. This builds
 `python/tfi/_tfi*.so` using CMake and nanobind. Pytest puts `python/` on the
 import path. For other scripts, use `PYTHONPATH=python` or install the bindings.
 
-With CMake 3.21 or newer, run `cmake -S . -B build-cmake -DCMAKE_BUILD_TYPE=Release`
+To use CMake directly, run `cmake -S . -B build-cmake -DCMAKE_BUILD_TYPE=Release`
 followed by `cmake --build build-cmake --parallel`. On macOS the default build
 uses Accelerate and Metal and needs macOS 26 and its SDK or newer. To omit
-Metal, use `make METAL=0` in a clean build or configure CMake with
+Metal, use `make METAL=0` or configure CMake with
 `-DTFI_METAL=OFF`. Other platforms use the portable CPU implementation.
 
 `build/indra config` lists [settings](settings.md). The default device `both`

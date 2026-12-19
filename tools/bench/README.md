@@ -1,16 +1,18 @@
 # tools/bench/
 
-Build the benchmark and tuner separately from the repository root. They use
-the public tfi API. CI skips these tools.
+Build the benchmark and tuner from the repository root. Both use the public
+tfi API. CMake builds the engine as needed and skips these tools by default.
 
 ```bash
-make
-make -C tools/bench
+make bench
 build/tfi_bench --list
 mkdir -p bench-results
 build/tfi_bench model.safetensors --fp16 --json bench-results/model-fp16.json
 build/tfi_bench model.safetensors --device cpu --only forward_16,forward_64
 ```
+
+`make -C tools/bench` also runs `make bench`. For a direct CMake build, run
+`cmake --build build-cmake --target tfi_bench tfi_tune` after configuration.
 
 `tfi_bench` defaults to fp32 weights and `--device both`. It times model loading
 and runs the selected workloads on seeded inputs. `--json FILE` writes to the

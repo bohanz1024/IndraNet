@@ -2,7 +2,7 @@
 #   pip install git+https://github.com/SDUzbh/IndraNet     or, in a checkout,   pip install .
 # The indranet package (PyTorch models, training, export) is python/pyproject.toml: pip install ./python
 [build-system]
-requires = ["scikit-build-core>=0.10", "nanobind>=2.0"]
+requires = ["scikit-build-core>=0.11", "nanobind>=2.0"]
 build-backend = "scikit_build_core.build"
 
 [project]
@@ -10,6 +10,8 @@ name = "tfi"
 version = "0.1.0"
 description = "Python bindings for IndraNet's tfi engine: logit lens, attribution, patching, ablation, circuits and generation with hooks"
 readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 requires-python = ">=3.9"
 dependencies = ["numpy"]
 

@@ -137,6 +137,7 @@ if(NOT SKBUILD)
   include(CMakePackageConfigHelpers)
   install(TARGETS tfi EXPORT tfiTargets ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
   install(DIRECTORY include/tfi DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+  install(FILES LICENSE DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/IndraNet)
   install(EXPORT tfiTargets NAMESPACE tfi:: DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/tfi)
   file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/tfiConfig.cmake
        "include(CMakeFindDependencyMacro)\nfind_dependency(Threads)\ninclude(\"\${CMAKE_CURRENT_LIST_DIR}/tfiTargets.cmake\")\n")

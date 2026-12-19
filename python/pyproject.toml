@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=61"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,6 +7,8 @@ name = "indranet"
 version = "0.1.0"
 description = "IndraNet's Python side: build and train decoder-only transformers with named hook points, and export them for the tfi reverse-engineering engine"
 readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 requires-python = ">=3.9"
 dependencies = ["torch>=2.1", "numpy"]
 

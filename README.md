@@ -38,3 +38,10 @@ Run `build/indra --help` for the full command list.
 - **Models** · [Train and export with PyTorch](python/README.md) · [Linear probes](docs/probes.md) · [Sparse autoencoders and transcoders](docs/sparse.md) · [File formats and tokenizers](docs/models.md)
 - **Examples** · [Interpretability methods](docs/methods.md) · [Arithmetic](examples/arithmetic/README.md) · [Text generation](docs/generation.md)
 - **Engine** · [Architecture](docs/architecture.md) · [Settings](docs/settings.md) · [Benchmarks](tools/bench/README.md) · [Testing](docs/testing.md)
+
+## License
+
+Copyright 2026 IndraNet contributors.
+
+IndraNet is licensed under the [Apache License, Version 2.0](LICENSE).
+Third-party models and datasets remain subject to their own licenses.

@@ -19,6 +19,18 @@ HookFn = Callable[[Tensor, str], Optional[Tensor]]
 NameFilter = Union[None, str, Iterable[str], Callable[[str], bool]]
 
 
+@contextmanager
+def _temporary_eval(model: nn.Module) -> Iterator[None]:
+    """Restore each submodule's training flag, including models with mixed modes."""
+    modes = {module: module.training for module in model.modules()}
+    try:
+        model.eval()
+        yield
+    finally:
+        for module, training in modes.items():
+            module.training = training
+
+
 class LMOutput(NamedTuple):
     logits: Tensor                       # (B, T, vocab)
     loss: Optional[Tensor] = None        # mean next-token cross-entropy, when targets are given
@@ -132,9 +144,7 @@ class DecoderLM(nn.Module):
         sequence reaches ``max_seq_len`` the cache is dropped and the model is
         re-run on the most recent ``max_seq_len`` tokens.
         """
-        modes = {module: module.training for module in self.modules()}
-        try:
-            self.eval()
+        with _temporary_eval(self):
             out, cache = tokens, None
             done = torch.zeros(tokens.shape[0], dtype=torch.bool, device=tokens.device)
             for _ in range(max_new_tokens):
@@ -154,9 +164,6 @@ class DecoderLM(nn.Module):
                 if eos_token_id is not None and bool(done.all()):
                     break
             return out
-        finally:
-            for module, training in modes.items():
-                module.training = training
 
     # --- hooks ------------------------------------------------------------------
     def hook_points(self) -> Dict[str, HookPoint]:

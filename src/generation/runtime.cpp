@@ -48,8 +48,8 @@ struct DecodeRuntime::Impl {
 
     void check_hooks() const {
         if (pc && user && user->may_edit())
-            throw std::invalid_argument(
-                "generate: a prompt cache can't be used with hooks that edit activations: they change the keys and values");
+            throw std::invalid_argument("generate: a prompt cache can't be used with hooks that edit activations: they "
+                                        "change the keys and values");
     }
 
     std::optional<int64_t> next() {
@@ -97,7 +97,12 @@ struct DecodeRuntime::Impl {
     int64_t first_token() {
         int64_t from = 0;
         if (pc) {
-            pc->bind(model);
+            // The model's address can be reused or assigned new weights. Track its immutable
+            // embedding matrix without prolonging its lifetime.
+            const auto id = model.weight("embed.weight").owner();
+            if (pc->weights_id.lock() != id || pc->model != &model) pc->clear();
+            pc->model = &model;
+            pc->weights_id = id;
             const int64_t most = std::min<int64_t>({std::ssize(pc->tokens), pc->kv.size(), std::ssize(prompt) - 1});
             while (from < most && pc->tokens[from] == prompt[from]) ++from;
             cache = std::move(pc->kv);

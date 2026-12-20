@@ -3,7 +3,7 @@ from itertools import islice
 
 import torch
 
-from .model import DecoderLM
+from .model import DecoderLM, _temporary_eval
 
 
 @torch.no_grad()
@@ -12,13 +12,8 @@ def _capture(source, prompts, names, rows):
         # Right padding cannot affect earlier tokens in a causal decoder.
         tokens = [torch.as_tensor(s, device=source.embed.weight.device, dtype=torch.long) for s in prompts]
         batch = torch.nn.utils.rnn.pad_sequence(tokens, batch_first=True)
-        modes = {module: module.training for module in source.modules()}
-        try:
-            source.eval()
+        with _temporary_eval(source):
             _, cache = source.run_with_cache(batch, names=names)
-        finally:
-            for module, mode in modes.items():
-                module.training = mode
         captures = [{h: a if h == "hook_pos_embed" else a[i] for h, a in cache.items()}
                     for i in range(len(prompts))]
     else:

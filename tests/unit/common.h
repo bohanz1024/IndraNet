@@ -543,7 +543,6 @@ inline void check_load(const std::string& path, const std::string& cfg_json, con
     check_load_layout(path, cfg_json, cfg, w, dtype, true);
 }
 
-
 // Model types the GPU blocks must handle beyond configs(): post-norm, parallel pre-norm,
 // every activation, GLU variants, qk_norm, sandwich without a norm, and layers of different sizes.
 inline std::vector<std::pair<std::string, ModelConfig>> gpu_block_configs() {

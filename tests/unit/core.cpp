@@ -331,10 +331,10 @@ void test_weight_shapes_checked() {
 }
 
 void test_invalid_configs() {
-    for (const char* fields : {R"("n_heads":0)", R"("n_kv_heads":0)", R"("d_head":-1)", R"("d_mlp":-1)",
-                               R"("n_layers":0)", R"("d_model":0)", R"("vocab_size":0)", R"("max_seq_len":0)",
-                               R"("mlp_multiple_of":0)", R"("sliding_window":0)", R"("rope_fraction":1.2)",
-                               R"("parallel_residual":true,"norm_position":"post")"}) {
+    for (const char* fields :
+         {R"("n_heads":0)", R"("n_kv_heads":0)", R"("d_head":-1)", R"("d_mlp":-1)", R"("n_layers":0)", R"("d_model":0)",
+          R"("vocab_size":0)", R"("max_seq_len":0)", R"("mlp_multiple_of":0)", R"("sliding_window":0)",
+          R"("rope_fraction":1.2)", R"("parallel_residual":true,"norm_position":"post")"}) {
         CHECK_THROWS(ModelConfig::from_json(std::string("{") + fields + "}"));
         ModelConfig direct;
         direct.layer_overrides[0] = json::parse(std::string("{") + fields + "}");

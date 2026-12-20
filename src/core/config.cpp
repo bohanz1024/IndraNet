@@ -188,8 +188,7 @@ void ModelConfig::validate() const {
     if (mlp_multiple_of <= 0 || (d_mlp && *d_mlp < 0))
         throw std::runtime_error("config: mlp_multiple_of must be positive and d_mlp nonnegative");
     if (sliding_window && *sliding_window < 1) throw std::runtime_error("config: sliding_window must be >= 1");
-    if (!(rope_fraction > 0 && rope_fraction <= 1))
-        throw std::runtime_error("config: rope_fraction must be in (0, 1]");
+    if (!(rope_fraction > 0 && rope_fraction <= 1)) throw std::runtime_error("config: rope_fraction must be in (0, 1]");
     if (parallel_residual && !pre_norm())
         throw std::runtime_error("config: parallel_residual requires norm_position='pre'");
     auto one_of = [](const std::string& field, const std::string& v, const std::set<std::string>& ok) {
@@ -204,13 +203,14 @@ void ModelConfig::validate() const {
     if (n_heads % kv_heads()) throw std::runtime_error("config: n_heads must be a multiple of n_kv_heads");
     if (!d_head && d_model % n_heads) throw std::runtime_error("config: d_model not divisible by n_heads");
     // Match indranet.config.GLOBAL_FIELDS for both parsed and directly constructed models.
-    static const std::set<std::string> global = {
-        "vocab_size", "d_model", "n_layers", "max_seq_len", "tie_embeddings", "embed_scale",
-        "final_logit_softcap", "init_std", "scale_residual_init", "layer_overrides"};
+    static const std::set<std::string> kGlobalFields = {"vocab_size",          "d_model",        "n_layers",
+                                                        "max_seq_len",         "tie_embeddings", "embed_scale",
+                                                        "final_logit_softcap", "init_std",       "scale_residual_init",
+                                                        "layer_overrides"};
     for (const auto& [layer, overrides] : layer_overrides) {
         if (layer < 0 || layer >= n_layers) throw std::runtime_error("config: layer override out of range");
         for (const auto& key : overrides.keys)
-            if (global.contains(key))
+            if (kGlobalFields.contains(key))
                 throw std::runtime_error(std::format("config: layer {} overrides model-wide '{}'", layer, key));
         const ModelConfig c = layer_config(layer);
         if (overrides.find("positional") && c.embedding_positional())

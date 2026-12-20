@@ -770,7 +770,7 @@ void test_numeric_messages() {
 }
 
 // The planner's batches (model/transformer/planner.h): one layer's items each, or (make_shared_batches) the next
-// layers' items filling a batch while they fit, each item's layer kept, most expensive first; every item exactly once.
+// layers' items filling a batch while they fit, each item's layer kept, every item exactly once.
 void test_planner_batches() {
     const std::vector<std::vector<int64_t>> items = {{2, 0, 1}, {}, {0, 3}, {1}};  // 4 layers
     const detail::ItemRows rows = [](int64_t, int64_t item) { return item + 1; };
@@ -784,7 +784,6 @@ void test_planner_batches() {
     // the next.
     CHECK(shared.size() == 2 && shared[0].rows == 7 && shared[1].rows == 6);
     std::multiset<std::pair<int64_t, int64_t>> seen;
-    int64_t cost = 0;
     for (const detail::PlanBatch& b : shared) {
         CHECK(b.rows <= 7 && b.layer == b.item_layers.front() && std::ranges::is_sorted(b.item_layers));
         int64_t c = 0;
@@ -793,8 +792,6 @@ void test_planner_batches() {
             c += rows(0, b.items[k]) * (4 - b.item_layers[k]);
         }
         CHECK(b.cost == c);
-        CHECK(cost == 0 || b.cost <= cost);  // most expensive first
-        cost = b.cost;
     }
     CHECK(seen == (std::multiset<std::pair<int64_t, int64_t>>{{0, 0}, {0, 1}, {0, 2}, {2, 0}, {2, 3}, {3, 1}}));
     CHECK(std::ranges::any_of(shared, [](const detail::PlanBatch& b) { return b.shared(); }));
@@ -803,9 +800,25 @@ void test_planner_batches() {
     CHECK(capped.size() == 3 && std::ranges::none_of(capped, [](const detail::PlanBatch& b) { return b.rows > 7; }));
     for (const detail::PlanBatch& b : capped) CHECK(!b.shared() || b.rows <= 4);
 
+    // The same batches run by decreasing cost for ordinary jobs, or in item
+    // order for reference captures. Both keep the original order of equal costs.
+    const auto m = random_model(tiny(), 17);
+    detail::set_patch_batch_rows(4, 4);
+    for (auto kind : {detail::JobKind::ablation, detail::JobKind::patch_heads}) {
+        const std::vector<std::vector<int64_t>> refs = {{3, 0, 1, 2}};
+        const auto ordered = detail::plan_job(m, kind, refs, rows, /*ordered=*/true).batches;
+        const auto ordinary = detail::plan_job(m, kind, refs, rows).batches;
+        CHECK(ordered.size() == 3 && ordinary.size() == 3);
+        CHECK(ordered.at(0).items == std::vector<int64_t>({0, 1}));
+        CHECK(ordered.at(1).items == std::vector<int64_t>({2}));
+        CHECK(ordered.at(2).items == std::vector<int64_t>({3}));
+        CHECK(ordinary.at(0).items == ordered[2].items && ordinary.at(1).items == ordered[0].items &&
+              ordinary.at(2).items == ordered[1].items);
+    }
+    detail::set_patch_batch_rows(0, 0);
+
     // Only implicit all-logit batches honor the vocabulary budget. Even a sub-row
     // budget must make progress, and individual prompts stay intact.
-    const auto m = random_model(tiny(), 17);
     set_setting("batching.logits_bytes", 1);
     CHECK(detail::logits_row_limit(m) == 1);
     CHECK(detail::plan_prompts(m, {2, 1, 1}, 0, true) == std::vector<int64_t>({0, 1, 2, 3}));

@@ -75,7 +75,10 @@ void run_ablation_baseline(const TransformerModel& m, const Tokens& tokens, Acti
 }
 
 void run_job(const TransformerModel& m, const Job& job, const std::function<void(JobBatch&, const Tensor& out)>& done) {
-    Plan plan = plan_job(m, job.kind, job.items, job.rows);
+    const bool ordered = job.ordered_capture_rows != 0;
+    if (ordered && (job.output != Output::none || job.items.size() != 1 || job.ordered_capture_rows < 0))
+        throw std::logic_error("run_job: ordered captures require one layer and no output");
+    const Plan plan = plan_job(m, job.kind, job.items, job.rows, ordered);
     Weight selected;
     if (!job.logit_tokens.empty()) {
         if (job.output != Output::last_logits) throw std::logic_error("run_job: token selection requires last_logits");
@@ -128,7 +131,7 @@ void run_job(const TransformerModel& m, const Job& job, const std::function<void
             } else rows.state.host.push_back(prefix);
         }
         if (!job.captures.empty()) request.capture = [&](const std::string& n) { return job.captures.contains(n); };
-        if (job.ordered_capture_rows) {
+        if (ordered) {
             request.run();
             return;  // only the captures survive until done
         }
@@ -140,19 +143,14 @@ void run_job(const TransformerModel& m, const Job& job, const std::function<void
             done(out, logits);
         }
     };
-    if (!job.ordered_capture_rows) {
+    if (!ordered) {
         parallel_for(std::ssize(plan.batches), [&](int64_t j) {
             JobBatch out;
             run(j, out);
         });
         return;
     }
-    if (job.output != Output::none || job.items.size() != 1 || job.ordered_capture_rows < 0)
-        throw std::logic_error("run_job: ordered captures require one layer and no output");
-    // The planner packs consecutive references, then sorts by cost. Keep its
-    // placement and batch shapes, but put whole batches back in input order.
-    auto& batches = plan.batches;
-    std::ranges::sort(batches, {}, [](const PlanBatch& b) { return b.items.front(); });
+    const auto& batches = plan.batches;
     for (int64_t j = 0; j < std::ssize(batches);) {
         int64_t end = j + 1, rows = batches[j].rows;
         while (end < std::ssize(batches) && rows + batches[end].rows <= job.ordered_capture_rows)

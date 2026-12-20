@@ -50,8 +50,11 @@ each choose a device and batch size, then call the core CPU operations or
 the GPU backend directly. All three models use the core safetensors API.
 
 On the training side, [activation capture](../python/indranet/_activations.py)
-selects token rows and batches them for both learners. Each learner supplies
-its targets and loss.
+selects token rows and batches them for both learners.
+[`DecoderLM`](../python/indranet/model.py) normally skips the vocabulary
+readout during capture. It runs the full model for subclasses, overridden
+forward methods and PyTorch forward hooks registered globally or on the model.
+Each learner supplies its targets and loss.
 
 ### How callers reach the transformer
 
@@ -248,8 +251,10 @@ In [planner.cpp](../src/model/transformer/planner.cpp), `plan_prompts` keeps con
 prompts together under the configured row limit. With all logits requested,
 the default limit also accounts for logit memory. A positive `max_rows` overrides
 both limits. A longer prompt runs alone. For patching and ablation, `plan_job`
-packs items by layer and row count, asks placement once per job and schedules
-the most expensive batches first.
+packs items by layer and row count and asks placement once per job. It schedules
+the most expensive batches first by default. For reference head means it keeps
+the batches in reference order. `run_job` processes bounded groups of these
+batches in parallel and delivers captures in order so the sums are reproducible.
 Patching may fill a batch with sites from successive layers. `RowBatch::join`
 records each segment's entry block. Earlier blocks operate on the active rows
 only. The analysis selects the sites and prunes impossible effects.

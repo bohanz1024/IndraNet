@@ -230,6 +230,21 @@ class DecoderLM(nn.Module):
         with self.hooks([(names, store)]):
             yield cache
 
+    def _capture_activations(self, tokens: Tensor, names: NameFilter) -> Dict[str, Tensor]:
+        """Collect frozen activations without the vocabulary readout when possible."""
+        with _temporary_eval(self):
+            # A custom forward or a hook on the model itself can change the input
+            # or inspect the LMOutput. Keep __call__ and the full readout for them.
+            module = torch.nn.modules.module
+            if (type(self) is not DecoderLM or "forward" in vars(self)
+                    or self._forward_pre_hooks or self._forward_hooks
+                    or module._global_forward_pre_hooks or module._global_forward_hooks):
+                _, cache = self.run_with_cache(tokens, names=names)
+            else:
+                with self._capture(names) as cache:
+                    self._forward_features(tokens)
+        return cache
+
     def run_with_cache(self, tokens: Tensor, names: NameFilter = None, **forward_kwargs) -> Tuple[LMOutput, Dict[str, Tensor]]:
         """Run the model and return (output, {hook_name: activation}).
 

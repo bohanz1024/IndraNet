@@ -74,7 +74,6 @@ std::vector<PlanBatch> make_batches(std::vector<std::vector<int64_t>> items_per_
         }
         if (!b.items.empty()) flush();
     }
-    std::ranges::stable_sort(batches, std::ranges::greater{}, &PlanBatch::cost);
     return batches;
 }
 
@@ -102,7 +101,6 @@ std::vector<PlanBatch> make_shared_batches(std::vector<std::vector<int64_t>> ite
         }
     }
     flush();
-    std::ranges::stable_sort(batches, std::ranges::greater{}, &PlanBatch::cost);
     return batches;
 }
 
@@ -131,9 +129,10 @@ std::vector<PlanBatch> make_job_batches(JobKind kind, std::vector<std::vector<in
 }
 
 Plan plan_job(const TransformerModel& m, JobKind kind, std::vector<std::vector<int64_t>> items_per_layer,
-              const ItemRows& rows) {
+              const ItemRows& rows, bool ordered) {
     Plan p;
     p.batches = make_job_batches(kind, std::move(items_per_layer), rows);
+    if (!ordered) std::ranges::stable_sort(p.batches, std::ranges::greater{}, &PlanBatch::cost);
     p.gpu = gpu_for_work(m, gpu_work(m, p.batches));
     return p;
 }

@@ -633,7 +633,7 @@ void test_mean_ablation(const TransformerModel& m) {
     CHECK(means.per_position());
 
     // Force bounded waves of whole batches, including a single longer reference.
-    // The planner sorts by cost; reduction must still see prompts in input order.
+    // Reference batches keep item order even when a later batch costs more.
     const std::vector<Tokens> mixed = {seq(3, 21), seq(5, 22), seq(9, 23), seq(2, 24)};
     detail::Job job{
         .kind = detail::JobKind::ablation,

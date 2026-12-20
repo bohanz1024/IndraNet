@@ -2,7 +2,7 @@
 // a set of items, each a run of rows that starts at a layer and goes to the last: a prompt of a list (run_batch), a
 // patched site (a position or a head) of exact patching, a head of an ablation, a reference prompt of head means, a
 // step of attribution patching. The planner packs them into batches of at most a job kind's rows (the settings
-// patching.* and batching.*, tfi/settings.h), most expensive first so that parallel batches finish together, and
+// patching.* and batching.*, tfi/settings.h), normally most expensive first so parallel batches finish together, and
 // asks the placement rules (model/transformer/placement.h) once per job whether its batches go to the GPU, so that
 // every batch of a job, and the jobs meant to agree, are placed alike. Callers run the batches; they don't size or
 // place them. Internal.
@@ -53,8 +53,7 @@ struct Plan {
 // The rows of item `item` of layer `layer`'s passes.
 using ItemRows = std::function<int64_t(int64_t layer, int64_t item)>;
 
-// Each layer's items in batches of at most max_rows rows, most expensive first. The batches depend only on the set
-// of items, not on their order.
+// Pack each layer's items by increasing index into batches of at most max_rows rows.
 std::vector<PlanBatch> make_batches(std::vector<std::vector<int64_t>> items_per_layer, const ItemRows& rows,
                                     int64_t max_rows);
 // The same with a batch's items from several layers: the items of each layer in turn, a batch filled with the next
@@ -71,9 +70,10 @@ double gpu_work(const TransformerModel& m, const std::vector<PlanBatch>& batches
 
 // A job of `kind`: its batches (patching: from several layers, make_shared_batches; ablation: one layer's each), on
 // the GPU when the batches big enough for it add up to enough work to repay
-// starting it (placement.gpu_min_work), or it has started already.
+// starting it (placement.gpu_min_work), or it has started already. Schedule expensive
+// batches first unless ordered captures need the original packing order.
 Plan plan_job(const TransformerModel& m, JobKind kind, std::vector<std::vector<int64_t>> items_per_layer,
-              const ItemRows& rows);
+              const ItemRows& rows, bool ordered = false);
 // Several jobs that run one after another (mean ablation: the reference passes, then the ablations): starts the GPU
 // now if their work together repays it, so that each job, planned on its own later, finds it running.
 void plan_together(const TransformerModel& m,

@@ -132,9 +132,9 @@ class DecoderLM(nn.Module):
         sequence reaches ``max_seq_len`` the cache is dropped and the model is
         re-run on the most recent ``max_seq_len`` tokens.
         """
-        was_training = self.training
-        self.eval()
+        modes = {module: module.training for module in self.modules()}
         try:
+            self.eval()
             out, cache = tokens, None
             done = torch.zeros(tokens.shape[0], dtype=torch.bool, device=tokens.device)
             for _ in range(max_new_tokens):
@@ -155,7 +155,8 @@ class DecoderLM(nn.Module):
                     break
             return out
         finally:
-            self.train(was_training)
+            for module, training in modes.items():
+                module.training = training
 
     # --- hooks ------------------------------------------------------------------
     def hook_points(self) -> Dict[str, HookPoint]:

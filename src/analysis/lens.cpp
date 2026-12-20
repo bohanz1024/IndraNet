@@ -38,15 +38,14 @@ std::vector<std::pair<std::string, std::string>> lens_stages(const TransformerMo
 }
 
 LensEntry decode_stage(const std::string& label, std::span<float> p, int64_t target, int64_t k) {
-    softmax_(p);
     LensEntry e;
     e.stage = label;
+    // Rank logits before softmax can turn distinct scores into equal (even zero) probabilities.
     e.top_tokens = topk(p, k);
+    if (target >= 0) e.target_rank = rank_of(p, target);
+    softmax_(p);
     for (int64_t t : e.top_tokens) e.top_probs.push_back(p[t]);
-    if (target >= 0) {
-        e.target_prob = p[target];
-        e.target_rank = rank_of(p, target);
-    }
+    if (target >= 0) e.target_prob = p[target];
     return e;
 }
 }  // namespace
@@ -112,17 +111,15 @@ LensGrid lens_grid(const TransformerModel& m, const Tokens& tokens, int64_t k) {
     // Each stage originally decoded at most 64 positions per multiply.
     const detail::VocabularyRows layout{.groups = S, .rows = T, .block = 64, .independent = true};
     detail::run_vocabulary(m, layout, fill, [&](int64_t i, std::span<float> p) {
-        softmax_(p);
         const auto best = topk(p, k);
+        const int64_t target = i % T + 1 < T ? tokens[i % T + 1] : -1;
+        if (target >= 0) out.next_rank[i] = rank_of(p, target);
+        softmax_(p);
         for (int64_t j = 0; j < k; ++j) {
             out.top_tokens[i * k + j] = best[j];
             out.top_probs[i * k + j] = p[best[j]];
         }
-        if (i % T + 1 < T) {
-            const int64_t target = tokens[i % T + 1];
-            out.next_prob[i] = p[target];
-            out.next_rank[i] = rank_of(p, target);
-        }
+        if (target >= 0) out.next_prob[i] = p[target];
     });
     return out;
 }

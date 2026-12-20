@@ -330,6 +330,29 @@ void test_weight_shapes_checked() {
     }
 }
 
+void test_invalid_configs() {
+    for (const char* fields : {R"("n_heads":0)", R"("n_kv_heads":0)", R"("d_head":-1)", R"("d_mlp":-1)",
+                               R"("n_layers":0)", R"("d_model":0)", R"("vocab_size":0)", R"("max_seq_len":0)",
+                               R"("mlp_multiple_of":0)", R"("sliding_window":0)", R"("rope_fraction":1.2)",
+                               R"("parallel_residual":true,"norm_position":"post")"}) {
+        CHECK_THROWS(ModelConfig::from_json(std::string("{") + fields + "}"));
+        ModelConfig direct;
+        direct.layer_overrides[0] = json::parse(std::string("{") + fields + "}");
+        CHECK_THROWS(direct.validate());
+    }
+    for (const char* position : {"learned", "sinusoidal"}) {
+        ModelConfig c;
+        c.positional = position;
+        c.layer_overrides[0] = json::parse(R"({"mlp":"none"})");
+        c.validate();  // inheriting the global encoding is fine
+        c.layer_overrides[0] = json::parse(std::string(R"({"positional":")") + position + R"("})");
+        CHECK_THROWS(c.validate());
+    }
+    CHECK_THROWS(ModelConfig::from_json(R"({"layer_overrides":{"0":{"vocab_size":12}}})"));
+    CHECK_THROWS(ModelConfig::from_json(R"({"layer_overrides":{"1x":{"n_heads":4}}})"));
+    CHECK_THROWS(ModelConfig::from_json(R"({"layer_overrides":[]})"));
+}
+
 // d_mlp 0 asks for the default width, as indranet reads it: a config saying 0 (top level or in a layer
 // override) takes weights of the default width, plain and gated MLPs alike.
 void test_d_mlp_zero_is_default() {
@@ -350,6 +373,11 @@ void test_d_mlp_zero_is_default() {
         try {
             const TransformerModel m(zero, w);
             CHECK(same_values(m.forward(seq(6, 4)), source.forward(seq(6, 4))));
+            ModelConfig direct = zero;
+            direct.d_mlp = 0;
+            CHECK(!TransformerModel(direct, w).cfg().d_mlp);
+            direct.layer_overrides[1] = json::parse(R"({"sliding_window":0})");
+            CHECK_THROWS(TransformerModel(direct, w));
         } catch (const std::exception& e) {
             loads = false;
             std::printf("     %s, d_mlp 0: %s\n", mlp, e.what());

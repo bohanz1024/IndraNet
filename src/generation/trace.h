@@ -75,8 +75,9 @@ struct TraceRecorder {
         std::vector<float> p(logits.begin(), logits.end());
         softmax_(p);
         st.prob = p[token];
-        st.logprob = std::log(std::max(p[token], std::numeric_limits<float>::min()));
-        st.top_tokens = topk(p, opt.top_k);
+        // The float softmax can underflow even when the log-probability is finite.
+        st.logprob = st.prob >= std::numeric_limits<float>::min() ? std::log(st.prob) : log_softmax_at(logits, token);
+        st.top_tokens = topk(logits, opt.top_k);
         for (int64_t t : st.top_tokens) st.top_probs.push_back(p[t]);
         if (opt.lens) st.lens = logit_lens_from(m, last, row, token, opt.top_k);
         if (opt.dla) st.dla = direct_logit_attribution_from(m, last, row, token);

@@ -99,6 +99,7 @@ nb::dict cache_to_dict(ActivationCache&& cache) {
 struct HookNames {
     const TransformerModel& model;
     mutable std::set<std::string> known{};
+    std::vector<nb::object> callbacks{};
 
     void check(const std::string& name) const {
         if (known.empty()) {
@@ -145,10 +146,10 @@ void warn_numerics(const NumericReport& r) {
 // activation. A hook's return value (an array of the same shape), or else the copy as it left it,
 // replaces the activation. A capture only reads: its return value is ignored, and a pass on the GPU
 // doesn't stop for it (it may be called when the pass has moved on, with the activation as it was).
-// Hooks run first, then captures, so captures see what the hooks left. The dicts must outlive the
-// hooks (they hold the references; the hooks only borrow them, so copying the hooks never touches
-// reference counts without the GIL). None when neither is given.
-std::optional<Hooks> python_hooks(const HookNames& points, const std::optional<nb::dict>& hooks,
+// Hooks run first, then captures, so captures see what the hooks left. The outer call owns a
+// snapshot of the callbacks even if a hook changes the dict. Native copies borrow handles so
+// they never touch reference counts without the GIL. None when neither is given.
+std::optional<Hooks> python_hooks(HookNames& points, const std::optional<nb::dict>& hooks,
                                   const std::optional<nb::dict>& captures = std::nullopt) {
     if (!hooks && !captures) return std::nullopt;
     Hooks h;
@@ -162,6 +163,7 @@ std::optional<Hooks> python_hooks(const HookNames& points, const std::optional<n
             }
             if (!PyCallable_Check(value.ptr()))
                 throw std::invalid_argument(std::format("the {} for '{}' is not callable", what, name));
+            points.callbacks.push_back(nb::borrow<nb::object>(value));
             add(name, nb::handle(value));
         }
     };
@@ -617,7 +619,8 @@ NB_MODULE(_tfi, mod) {
             "forward",
             [](const TransformerModel& m, const Tokens& tokens, std::optional<nb::dict> hooks,
                std::optional<nb::dict> captures, bool last_only) {
-                std::optional<Hooks> h = python_hooks({m}, hooks, captures);
+                HookNames points{m};
+                std::optional<Hooks> h = python_hooks(points, hooks, captures);
                 Tensor logits;
                 {
                     nb::gil_scoped_release release;
@@ -633,7 +636,8 @@ NB_MODULE(_tfi, mod) {
             "forward_cached",
             [](const TransformerModel& m, const Tokens& tokens, KVCache& cache, std::optional<nb::dict> hooks,
                bool last_only, std::optional<nb::dict> captures) {
-                std::optional<Hooks> h = python_hooks({m}, hooks, captures);
+                HookNames points{m};
+                std::optional<Hooks> h = python_hooks(points, hooks, captures);
                 Tensor logits;
                 {
                     nb::gil_scoped_release release;
@@ -865,7 +869,8 @@ NB_MODULE(_tfi, mod) {
                     return r.is_none() || nb::cast<bool>(r);
                 };
             }
-            std::optional<Hooks> h = python_hooks({m}, hooks, captures);
+            HookNames points{m};
+            std::optional<Hooks> h = python_hooks(points, hooks, captures);
             std::vector<TraceStep> steps;
             Tokens out;
             {
@@ -938,10 +943,10 @@ NB_MODULE(_tfi, mod) {
                 return v;
             };
             const std::vector<std::optional<nb::dict>> hs = per_seq(hooks, "hooks"), cs = per_seq(captures, "captures");
+            HookNames points{m};
             std::vector<std::optional<Hooks>> built(n);
             std::vector<const Hooks*> ptrs(n, nullptr);
             bool any = false;
-            HookNames points{m};
             for (size_t i = 0; i < n; ++i) {
                 built[i] = python_hooks(points, hs[i], cs[i]);
                 if (built[i]) {
@@ -986,9 +991,11 @@ NB_MODULE(_tfi, mod) {
     mod.def(
         "logit_metric",
         [](const FloatIn& logits, int64_t pos, int64_t target, int64_t other) {
+            if (pos < 0 && logits.ndim() == 2) pos += static_cast<int64_t>(logits.shape(0));
             return logit_metric(from_numpy(logits), pos, target, other);
         },
-        "logits"_a, "pos"_a, "target"_a, "other"_a = -1);
+        "logits"_a, "pos"_a, "target"_a, "other"_a = -1,
+        "Logit difference at pos (negative positions count from the end), or target log-probability for other < 0.");
     mod.def(
         "next_token_loss",
         [](const FloatIn& logits, const Tokens& tokens) { return next_token_loss(from_numpy(logits), tokens); },

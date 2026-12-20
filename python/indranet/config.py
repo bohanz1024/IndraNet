@@ -53,6 +53,8 @@ def check_rope_scaling(s: Optional[Dict[str, Any]]) -> None:
         raise ValueError("rope_scaling 'llama3' needs low_freq_factor < high_freq_factor")
     if "factor" in required and not s["factor"] > 0:
         raise ValueError("rope_scaling factor must be positive")
+    if s.get("original_max_position_embeddings", 0) < 0:
+        raise ValueError("original_max_position_embeddings must be nonnegative")
 
 
 @dataclass
@@ -120,6 +122,13 @@ class ModelConfig:
             self.layer_config(i)  # validates each overridden layer
 
     def _validate(self):
+        for field_name in ("vocab_size", "d_model", "n_layers", "n_heads", "max_seq_len", "mlp_multiple_of"):
+            if getattr(self, field_name) <= 0:
+                raise ValueError(f"{field_name} must be positive")
+        if self.kv_heads <= 0 or (self.d_head is not None and self.d_head <= 0):
+            raise ValueError("n_kv_heads and d_head must be positive")
+        if self.d_mlp is not None and self.d_mlp < 0:
+            raise ValueError("d_mlp must be nonnegative")
         if self.d_head is None and self.d_model % self.n_heads:
             raise ValueError(f"d_model={self.d_model} is not divisible by n_heads={self.n_heads}; set d_head explicitly")
         if self.n_heads % self.kv_heads:

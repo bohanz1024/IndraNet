@@ -66,6 +66,7 @@ jobs:
           - os: ubuntu-latest
             cxx: clang++
             werror: -Werror
+            cmake_args: -DCMAKE_INSTALL_INCLUDEDIR=headers
           - os: macos-26
             cxx: clang++
             werror: -Werror
@@ -74,11 +75,13 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Build through the Make wrapper and stage the CMake install
+        env:
+          CMAKE_ARGS: ${{ matrix.cmake_args }}
         run: |
           make -j4 CXXFLAGS="-O2 -pedantic ${{ matrix.werror }}" all install PREFIX="$RUNNER_TEMP/tfi"
           test -f "$RUNNER_TEMP/tfi/lib/cmake/tfi/tfiConfig.cmake"
           test -f "$RUNNER_TEMP/tfi/lib/pkgconfig/tfi.pc"
-      - name: Check the installed library with pkg-config
+      - name: Check the installed library with pkg-config and CMake
         if: runner.os == 'Linux'
         run: |
           export PKG_CONFIG_PATH="$RUNNER_TEMP/tfi/lib/pkgconfig"
@@ -86,6 +89,17 @@ jobs:
           echo 'int main() { tfi::set_num_threads(2); return tfi::num_threads() != 2; }' >> client.cpp
           "$CXX" client.cpp $(pkg-config --cflags --libs tfi) -o client
           ./client
+          mkdir consumer
+          cat > consumer/CMakeLists.txt <<'EOF'
+          cmake_minimum_required(VERSION 3.21)
+          project(consumer LANGUAGES CXX)
+          find_package(tfi CONFIG REQUIRED)
+          add_executable(client ../client.cpp)
+          target_link_libraries(client PRIVATE tfi::tfi)
+          EOF
+          cmake -S consumer -B consumer/build -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/tfi"
+          cmake --build consumer/build
+          consumer/build/client
       - name: CTest
         run: ctest --test-dir build --output-on-failure
       - name: Layers (each linked on its own)

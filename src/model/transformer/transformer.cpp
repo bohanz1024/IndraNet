@@ -316,6 +316,7 @@ TransformerModel::TransformerModel(ModelConfig cfg, std::map<std::string, Weight
 void TransformerModel::check_shapes() {
     (void)detail::knob(detail::Knob::threads);  // reads the settings' files here, so that a bad one is an error now
     cfg_.validate();
+    if (cfg_.d_mlp == 0) cfg_.d_mlp.reset();  // same default-width sentinel as in JSON
     for (const auto& [name, w] : w_)
         if (w.dim() == 2 && name.starts_with("blocks.")) block_weights_ += static_cast<double>(w.numel());
     for (int64_t i = 0; i < cfg_.n_layers; ++i) layer_cfgs_.push_back(cfg_.layer_config(i));

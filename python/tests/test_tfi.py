@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import weakref
 from pathlib import Path
 
 import numpy as np
@@ -89,6 +90,54 @@ def test_forward_and_cache_match_pytorch(tfi, tmp_path, kw):
     assert sorted(part) == sorted(some)
     with pytest.raises(ValueError, match="no hook point named"):
         m.run_with_cache(TOKENS, names=["blocks.9.hook_resid_pre"])
+
+
+def test_metric_bounds(tfi):
+    logits = np.array([[10, 11, 12], [42, 43, 44]], dtype=np.float32)
+    assert tfi.logit_metric(logits, -1, 1, 0) == 1
+    assert tfi.logit_metric(logits, -2, 1, -2) == tfi.logit_metric(logits, 0, 1)
+    for args in [(0, 3, 0), (0, 0, 3), (0, -1), (2, 0), (-3, 0)]:
+        with pytest.raises(IndexError):
+            tfi.logit_metric(logits, *args)
+    with pytest.raises(IndexError):
+        tfi.next_token_loss(logits, [0, 3])
+    with pytest.raises(ValueError):
+        tfi.next_token_loss(logits, [0, 1, 2, 0])
+    for a in (logits[0], logits[:, :0], logits[None]):
+        with pytest.raises(ValueError):
+            tfi.logit_metric(a, 0, 0)
+
+
+def test_callback_snapshot(tfi, tmp_path):
+    """A callback may remove a later function from the caller's dictionaries."""
+    _, path = exported(tmp_path)
+    m = tfi.TransformerModel.load(str(path))
+
+    def batch(h, c, per_prompt):
+        h.update(c)  # run_batch takes only hooks
+        m.run_batch([TOKENS], hooks=[h] if per_prompt else h)
+
+    for run in (lambda h, c: m.forward(TOKENS, hooks=h, captures=c),
+                lambda h, c: m.forward_cached(TOKENS, tfi.KVCache(), hooks=h, captures=c),
+                lambda h, c: m.run_with_cache(TOKENS, hooks=h, captures=c),
+                lambda h, c: tfi.generate(m, TOKENS, 1, hooks=h, captures=c),
+                lambda h, c: tfi.generate_batch(m, [TOKENS], 1, hooks=h, captures=c),
+                lambda h, c: tfi.generate_batch(m, [TOKENS], 1, hooks=[h], captures=[c]),
+                lambda h, c: batch(h, c, False),
+                lambda h, c: batch(h, c, True)):
+        called = []
+
+        def remove(a, name):
+            hooks.clear()
+            captures.clear()
+            assert all(ref() is not None for ref in refs)
+
+        hooks = {"hook_embed": remove, "blocks.0.hook_resid_post": lambda a, n: called.append(n)}
+        captures = {"hook_final": lambda a, n: called.append(n)}
+        refs = [weakref.ref(hooks["blocks.0.hook_resid_post"]), weakref.ref(captures["hook_final"])]
+        run(hooks, captures)
+        assert called == ["blocks.0.hook_resid_post", "hook_final"]
+        assert all(ref() is None for ref in refs)
 
 
 def test_hooks(tfi, tmp_path):
@@ -762,6 +811,7 @@ def test_generate_batch(tfi, tmp_path):
     model, path = exported(tmp_path, n_kv_heads=2)
     m = tfi.TransformerModel.load(str(path))
     prompts = [TOKENS, [3, 8, 1], [7] * 6]
+    assert tfi.generate_batch(m, prompts, max_new_tokens=0, trace=True) == ([[], [], []], [[], [], []])
     assert tfi.generate_batch(m, prompts, max_new_tokens=5) == [tfi.generate(m, p, max_new_tokens=5) for p in prompts]
     sampled = tfi.generate_batch(m, prompts, max_new_tokens=5, temperature=1.0, seed=4)
     assert sampled == [tfi.generate(m, p, max_new_tokens=5, temperature=1.0, seed=4 + i) for i, p in enumerate(prompts)]

@@ -544,9 +544,8 @@ inline void check_load(const std::string& path, const std::string& cfg_json, con
 }
 
 
-// Model types the GPU blocks must handle beyond configs(): post-norm (with and without the
-// parallel residual), every activation, GLU variants, qk_norm, sandwich without a norm, and layers
-// of different sizes.
+// Model types the GPU blocks must handle beyond configs(): post-norm, parallel pre-norm,
+// every activation, GLU variants, qk_norm, sandwich without a norm, and layers of different sizes.
 inline std::vector<std::pair<std::string, ModelConfig>> gpu_block_configs() {
     std::vector<std::pair<std::string, ModelConfig>> v = configs();
     v.push_back({"post-norm layernorm, gelu_tanh mlp", tiny([](ModelConfig& c) {
@@ -556,8 +555,12 @@ inline std::vector<std::pair<std::string, ModelConfig>> gpu_block_configs() {
                      c.mlp = "mlp";
                      c.activation = "gelu_tanh";
                  })});
-    v.push_back({"post-norm parallel, relu", tiny([](ModelConfig& c) {
+    v.push_back({"post-norm rmsnorm, relu", tiny([](ModelConfig& c) {
                      c.norm_position = "post";
+                     c.mlp = "mlp";
+                     c.activation = "relu";
+                 })});
+    v.push_back({"pre-norm parallel, relu", tiny([](ModelConfig& c) {
                      c.parallel_residual = true;
                      c.mlp = "mlp";
                      c.activation = "relu";

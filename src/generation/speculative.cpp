@@ -4,6 +4,7 @@
 #include <cmath>
 #include <format>
 #include <map>
+#include <numeric>
 #include <optional>
 #include <stdexcept>
 
@@ -230,7 +231,8 @@ struct Speculative::Impl {
     // A token's hooks run on a copy of the caller's (cur), made when they are about to run, as each pass of
     // TransformerModel::forward_cached runs a copy: what a hook keeps in itself (a mutable lambda's state) lasts one
     // token, and the caller's Hooks is left as it was. Filters are asked then too, as a pass asks them.
-    Hooks routed, cur;
+    Hooks routed, cur, selected;
+    bool pattern_rows = false;
     std::vector<std::string> names;  // with speculation and hooks: every hook point
     std::map<std::string, size_t> index_of;
     std::map<std::string, Point> points;  // the hook points the caller's hooks have been on
@@ -312,8 +314,36 @@ struct Speculative::Impl {
         return points.emplace(n, std::move(s)).first->second;
     }
 
+    void current_hooks() {
+        if (user->has_positions()) cur = user->at_positions(pos + row, 1);
+        else cur = *user;
+        pattern_rows = cur.has_pattern_rows();
+    }
+
     // What cur's hooks are on hook point n: 0 nothing, 1 captures only, 2 edits.
-    char mode(const std::string& n) const { return cur.changes(n) ? 2 : cur.matches(n) ? 1 : 0; }
+    char mode(const std::string& n) const {
+        if (cur.changes(n)) return 2;
+        return cur.matches(n) || (pattern_rows && n.ends_with("hook_pattern") && !cur.pattern_rows(n).empty()) ? 1 : 0;
+    }
+
+    // A pattern already routed as an edit or a capture includes these rows. Otherwise
+    // ask attention for them directly, retaining the device path for row-only observers.
+    // As with other points, only confirmed rows are passed on to the caller.
+    const Hooks* pass_hooks(int64_t n) {
+        if (!pattern_rows) return routed.empty() ? nullptr : &routed;
+        selected = routed;
+        std::vector<int64_t> positions(n);
+        std::iota(positions.begin(), positions.end(), pos + row);
+        selected.add_pattern_rows(
+            [this](const std::string& name) { return !cur.matches(name) && !cur.pattern_rows(name).empty(); },
+            std::move(positions), [this](const std::string& name, Tensor& act) { at_point(name, act); });
+        return &selected;
+    }
+
+    void run_hooks(const Point& s, Tensor& act) const {
+        if (s.pattern && pattern_rows) cur.run_pattern_row(s.name, act);
+        else cur.run(s.name, act);
+    }
 
     // Everything up to the next token. The last token delivered is ctx.back(); only now do its hooks run.
     int64_t advance(int64_t emitted, std::vector<TraceStep>* trace) {
@@ -338,7 +368,7 @@ struct Speculative::Impl {
                                  [&](int64_t t) { return t >= draft->cfg().vocab_size; }))
             draft = nullptr;
         if (user) {
-            cur = *user;  // the current token's hooks
+            current_hooks();
             expect();
         }
         propose(emitted);
@@ -349,7 +379,7 @@ struct Speculative::Impl {
         recorded.clear();
         seen.assign(names.size(), 0);
         kind = in.size() > 1 ? PassKind::Speculative : PassKind::Plain;
-        L = model.forward_cached(in, cache, routed.empty() ? nullptr : &routed, /*last_only=*/false);
+        L = model.forward_cached(in, cache, pass_hooks(std::ssize(in)), /*last_only=*/false);
         ++stats.steps;
         proposed = std::ssize(proposals);
         stats.drafted += proposed;
@@ -481,7 +511,7 @@ struct Speculative::Impl {
     // computed again from the lowest block that was (or the start, without its input there). If the filters
     // now put the hooks on other points than the pass did, it is computed again from the start.
     void settle_row() {
-        if (user) cur = *user;  // this token's hooks
+        if (user) current_hooks();
         for (auto& [name, point] : points) point.done = false;
         if (!same_routing()) return recompute_row();
         const Point* wrong = confirm_row();
@@ -511,7 +541,7 @@ struct Speculative::Impl {
         if (!resume || b < 0 || x.numel() == 0) return recompute_row();
         ++stats.reruns;
         kind = PassKind::Rerun;
-        const Tensor lg = model.rerun_cached(b, pos + row, std::move(x), cache, &routed);
+        const Tensor lg = model.rerun_cached(b, pos + row, std::move(x), cache, pass_hooks(1));
         std::copy_n(lg.ptr(), lg.numel(), L.ptr() + row * L.shape[1]);
         stale_from = std::min(stale_from, b);
     }
@@ -544,7 +574,7 @@ struct Speculative::Impl {
             if (s->block >= stale_from) continue;
             const Tensor& x = s->in[r];
             Tensor y = x;
-            cur.run(s->name, y);
+            run_hooks(*s, y);
             s->done = true;
             if (!s->edits) continue;
             if (y.shape != x.shape) throw std::runtime_error(s->name + ": a hook changed the activation's shape");
@@ -565,7 +595,7 @@ struct Speculative::Impl {
         stale_from = n_layers;
         proposals.clear();
         kind = PassKind::Rerun;
-        L = model.forward_cached({ctx.back()}, cache, &routed, /*last_only=*/false);
+        L = model.forward_cached({ctx.back()}, cache, pass_hooks(1), /*last_only=*/false);
     }
 
     void at_point(const std::string& name, Tensor& act) {
@@ -586,11 +616,11 @@ struct Speculative::Impl {
     // The real hooks on one confirmed row, in place.
     void call(Point& s, Tensor& row_act) {
         if (!s.edits) {
-            cur.run(s.name, row_act);
+            run_hooks(s, row_act);
             return;
         }
         const Tensor x = row_act;
-        cur.run(s.name, row_act);
+        run_hooks(s, row_act);
         if (row_act.shape != x.shape) throw std::runtime_error(s.name + ": a hook changed the activation's shape");
         s.predictor.observe(x, row_act);
     }

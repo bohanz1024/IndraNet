@@ -7,6 +7,7 @@ if(APPLE AND CMAKE_OSX_DEPLOYMENT_TARGET VERSION_LESS 26.0)
   set(CMAKE_OSX_DEPLOYMENT_TARGET "26.0" CACHE STRING "Minimum macOS version" FORCE)
 endif()
 project(IndraNet VERSION 0.1.0 LANGUAGES CXX)
+include(GNUInstallDirs)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -55,7 +56,8 @@ target_compile_features(tfi PUBLIC cxx_std_20)
 if(TFI_PYTHON OR SKBUILD)
   set_target_properties(tfi PROPERTIES POSITION_INDEPENDENT_CODE ON)  # linked into a shared module
 endif()
-target_include_directories(tfi PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
+target_include_directories(tfi PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+                                      $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
 target_include_directories(tfi PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)  # internal headers: "model/transformer/ops.h", ...
 target_compile_options(tfi PRIVATE -Wall -Wextra)
 find_package(Threads REQUIRED)
@@ -138,7 +140,6 @@ endif()
 # cmake --install: the library, its headers and a CMake package, so that other projects can
 # find_package(tfi) and link tfi::tfi (not for pip's build of the Python module, which installs only that).
 if(NOT SKBUILD)
-  include(GNUInstallDirs)
   include(CMakePackageConfigHelpers)
   install(TARGETS tfi EXPORT tfiTargets ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
   install(DIRECTORY include/tfi DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})

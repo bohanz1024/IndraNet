@@ -33,12 +33,7 @@ struct DecodeRuntime::Impl {
          std::vector<TraceStep>* tr)
         : model(m), prompt(t), o(options), user(hooks), trace(tr), sample(o), stop(m, o), pc(o.prompt_cache), ctx(t) {
         if (prompt.empty()) throw std::invalid_argument("generate needs a prompt of at least one token");
-        if (pc && user)
-            for (const std::string& n : model.hook_names())
-                if (user->changes(n))
-                    throw std::invalid_argument(
-                        "generate: a prompt cache can't be used with hooks that edit activations (" + n +
-                        "): they change the keys and values");
+        check_hooks();
         if (o.speculative.stats) *o.speculative.stats = {};
         if (o.max_new_tokens == 0) {
             finished = true;
@@ -51,9 +46,16 @@ struct DecodeRuntime::Impl {
     Impl(const Impl&) = delete;
     Impl& operator=(const Impl&) = delete;
 
+    void check_hooks() const {
+        if (pc && user && user->may_edit())
+            throw std::invalid_argument(
+                "generate: a prompt cache can't be used with hooks that edit activations: they change the keys and values");
+    }
+
     std::optional<int64_t> next() {
         if (finished) return std::nullopt;
         try {
+            check_hooks();  // the caller may have replaced the hook set since the last step
             int64_t t;
             if (!started) t = first_token();
             else if (speculative) t = speculative->advance(emitted, trace);
@@ -95,13 +97,12 @@ struct DecodeRuntime::Impl {
     int64_t first_token() {
         int64_t from = 0;
         if (pc) {
-            if (pc->model != &model) pc->clear();
+            pc->bind(model);
             const int64_t most = std::min<int64_t>({std::ssize(pc->tokens), pc->kv.size(), std::ssize(prompt) - 1});
             while (from < most && pc->tokens[from] == prompt[from]) ++from;
             cache = std::move(pc->kv);
             pc->kv = KVCache();
             pc->tokens.clear();
-            pc->model = &model;
             pc->reused = from;
             took = true;
             cache.truncate(from);

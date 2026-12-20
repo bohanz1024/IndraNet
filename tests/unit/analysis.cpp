@@ -103,6 +103,60 @@ void test_sequence_capture() {
     set_device(before);
 }
 
+void test_score_boundaries() {
+    const Tensor logits({2, 3}, {10, 11, 12, 42, 43, 44});
+    CHECK(logit_metric(logits, 0, 2, 0) == 2);
+    CHECK(logit_metric(logits, 1, 0, -2) == log_softmax_at(logits.row_view(1), 0));
+    CHECK_THROWS(logit_metric(logits, 0, 3, 0));
+    CHECK_THROWS(logit_metric(logits, 0, 0, 3));
+    CHECK_THROWS(logit_metric(logits, 0, -1));
+    CHECK_THROWS(logit_metric(logits, -1, 0));
+    CHECK_THROWS(logit_metric(logits, 2, 0));
+    CHECK_THROWS(next_token_loss(logits, {0, 1, 2, 0}));
+    CHECK_THROWS(next_token_loss(logits, {0, 3}));
+    CHECK_THROWS(next_token_loss(logits, {0, -1}));
+    for (const Shape& shape : std::vector<Shape>{{3}, {2, 0}, {0, 2}, {2, 1, 2}}) {
+        CHECK_THROWS(logit_metric(Tensor(shape), 0, 0));
+        CHECK_THROWS(next_token_loss(Tensor(shape), {0, 1}));
+    }
+
+    // Every residual decodes to [0, -300, -200, -100]. Float probabilities lose their ordering.
+    const auto cfg = tiny([](ModelConfig& c) {
+        c.vocab_size = 4;
+        c.n_layers = 1;
+        c.norm = c.mlp = "none";
+        c.tie_embeddings = false;
+    });
+    const auto base = random_model(cfg);
+    std::map<std::string, Tensor> weights;
+    for (const auto& [name, w] : base.weights()) weights[name] = Tensor(w.shape);
+    const std::vector<float> scores{0, -300, -200, -100};
+    for (int i = 0; i < 4; ++i) {
+        weights.at("embed.weight").row_view(i)[0] = 1;
+        weights.at("unembed.weight").row_view(i)[0] = scores[i];
+    }
+    const TransformerModel m(cfg, std::move(weights));
+    const Tokens expected{0, 3, 2, 1};
+    for (const auto& entry : logit_lens(m, {0, 1}, 0, 1, 4)) {
+        CHECK(entry.target_rank == 3 && entry.top_tokens == expected);
+    }
+    const auto grid = lens_grid(m, {0, 1}, 4);
+    CHECK(grid.next_rank.at(0) == 3);
+    CHECK(std::equal(expected.begin(), expected.end(), grid.top_tokens.begin()));
+    GenerateOptions o;
+    o.max_new_tokens = 4;
+    o.temperature = 1000;
+    o.trace.top_k = 4;
+    o.trace.dla = false;
+    std::vector<TraceStep> steps;
+    generate(m, {0}, o, nullptr, &steps);
+    CHECK(std::ranges::any_of(steps, [](const auto& s) { return s.token != 0; }));
+    for (const auto& step : steps) {
+        CHECK(step.top_tokens == expected);
+        CHECK_NEAR(step.logprob, scores[step.token], 1e-5);
+    }
+}
+
 // Reference the original 64-position products, independently of how the grid groups stages.
 void test_lens_readouts() {
     const auto cfg = tiny([](ModelConfig& c) {
@@ -140,10 +194,10 @@ void test_lens_readouts() {
                 CHECK(grid.top_tokens.size() == points.size() * T * 3);
                 for (size_t s = 0; s < points.size(); ++s) {
                     auto p = expected.row_view(s);
-                    softmax_(p);
                     CHECK(lens.at(s).stage == grid.stages[s]);
                     CHECK(lens.at(s).top_tokens == topk(p, 3));
                     CHECK(lens.at(s).target_rank == rank_of(p, t[3]));
+                    softmax_(p);
                     CHECK_NEAR(lens.at(s).target_prob, p[t[3]], 1e-6);
                     const Tensor normed = m.final_norm(cache.at(points[s]));
                     for (int64_t p = 0; p < T; p += 64) {
@@ -151,8 +205,9 @@ void test_lens_readouts() {
                         for (int64_t j = 0; j < logits.shape[0]; ++j) {
                             const size_t i = s * T + p + j;
                             auto v = logits.row_view(j);
-                            softmax_(v);
                             const auto best = topk(v, 3);
+                            if (p + j + 1 < T) CHECK(grid.next_rank.at(i) == rank_of(v, t[p + j + 1]));
+                            softmax_(v);
                             for (size_t k = 0; k < best.size(); ++k) {
                                 CHECK(grid.top_tokens.at(i * 3 + k) == best[k]);
                                 CHECK_NEAR(grid.top_probs.at(i * 3 + k), v[best[k]], 1e-6);
@@ -161,7 +216,6 @@ void test_lens_readouts() {
                                 CHECK(grid.next_rank.at(i) == -1 && std::isnan(grid.next_prob.at(i)));
                             } else {
                                 const auto id = t[p + j + 1];
-                                CHECK(grid.next_rank.at(i) == rank_of(v, id));
                                 CHECK_NEAR(grid.next_prob.at(i), v[id], 1e-6);
                             }
                         }
@@ -592,6 +646,11 @@ void test_mean_ablation(const TransformerModel& m) {
     const HeadMeans pooled = head_means(m, other, 10);
     CHECK(!pooled.per_position());
     const int64_t H = m.layer_cfg(0).n_heads, D = m.layer_cfg(0).head_dim();
+    for (const Shape& shape : std::vector<Shape>{{H, D}, {0, H, D}, {1, H + 1, D}, {1, H, D + 1}}) {
+        HeadMeans bad = pooled;
+        bad.layers[0] = Tensor(shape);
+        CHECK_THROWS(ablate_head(m, 0, 0, Ablation::Mean, &bad));
+    }
     std::vector<double> expect(D, 0.0);
     for (const Tokens& r : other) {
         ActivationCache c;
@@ -1234,6 +1293,12 @@ void test_generation_stops() {
 void test_generate_batch(const TransformerModel& m) {
     const std::vector<Tokens> prompts = {seq(5, 91), seq(8, 92), seq(3, 93)};
     GenerateOptions o;
+    o.max_new_tokens = 0;
+    std::vector<std::vector<TraceStep>> reused(1, std::vector<TraceStep>(2));
+    CHECK(generate_batch(m, prompts, o, {}, &reused) == std::vector<Tokens>(prompts.size()));
+    CHECK(reused.size() == prompts.size() && std::ranges::all_of(reused, [](const auto& t) { return t.empty(); }));
+    generate_batch(m, {}, o, {}, &reused);
+    CHECK(reused.empty());
     o.max_new_tokens = 6;
     // greedy: each token is the whole pass's argmax (up to a near tie)
     const std::vector<Tokens> greedy = generate_batch(m, prompts, o);
@@ -1545,6 +1610,86 @@ void test_generate_prompt_cache(const TransformerModel& m, const TransformerMode
     agree(branch, generate(m, branch, o), generate(m, branch, fresh));
     CHECK(pc.reused == 4);
     o.speculative.draft_tokens = 0;
+}
+
+void test_generation_routing() {
+    const auto cfg = tiny([](ModelConfig& c) { c.tie_embeddings = false; });
+    const Tokens prompt{2, 3, 1, 4, 1};
+    std::optional<TransformerModel> model(random_model(cfg, 42));
+    PromptCache pc;
+    GenerateOptions o;
+    o.max_new_tokens = 1;
+    o.prompt_cache = &pc;
+    generate(*model, prompt, o);
+    generate(*model, prompt, o);
+    CHECK(pc.reused == 4);
+    // Same address, different weights by assignment or by destruction and reconstruction.
+    for (bool assign : {true, false}) {
+        if (assign) *model = random_model(cfg, 43);
+        else model.emplace(random_model(cfg, 42));
+        const auto got = generate(*model, prompt, o);
+        CHECK(pc.reused == 0);
+        KVCache fresh;
+        const auto scores = model->forward_cached(prompt, fresh, nullptr, true);
+        CHECK(got == topk(scores.data, 1));
+        for (int64_t l = 0; l < cfg.n_layers; ++l) {
+            check_close(pc.kv.keys(l), fresh.keys(l));
+            check_close(pc.kv.values(l), fresh.values(l));
+        }
+    }
+    bool enabled = false;
+    Hooks edit;
+    edit.add_filter([&](const auto& n) { return enabled && n == "blocks.0.hook_resid_pre"; },
+                    [](const auto&, Tensor& x) { std::ranges::fill(x.data, 0.f); });
+    o.max_new_tokens = 5;
+    o.on_token = [&](int64_t) { return enabled = true; };
+    CHECK_THROWS(generate(*model, prompt, o, &edit));
+    CHECK(!enabled);
+    Hooks replaced;
+    o.on_token = [&](int64_t) {
+        replaced = edit;
+        enabled = true;
+        return true;
+    };
+    CHECK_THROWS(generate(*model, prompt, o, &replaced));
+    CHECK(pc.tokens == prompt);
+
+    const auto other = random_model(cfg, 43);
+    const std::string pattern = "blocks.0.attn.hook_pattern";
+    const auto filter = [&](const std::string& n) { return n == pattern; };
+    for (bool whole : {false, true}) {
+        std::vector<Tensor> seen;
+        Hooks h;
+        if (whole) {
+            h.add_intervention(pattern, Intervention::mask({{5, 10, 0, 1}}));
+            h.add(pattern, [](const auto&, Tensor& p) { std::ranges::fill(p.data, 0.f); });
+        }
+        for (const Tokens& at : std::vector<Tokens>{{0, 5, 5, 6, 8}, {7, 6, 0}})
+            h.add_pattern_rows(filter, at, [&](const auto&, Tensor& p) { seen.push_back(p); });
+        // A prompt-only edit, an edit on a possible accepted proposal and one outside the text.
+        auto edit = Intervention::scale(0.f);
+        edit.positions = {0, 6, 501};
+        h.add_intervention("blocks.1.hook_resid_post", edit);
+        GenerateOptions options;
+        options.max_new_tokens = 7;
+        options.on_token = [n = 0](int64_t) mutable { return ++n < 5; };
+        const auto want = generate(*model, prompt, options, &h);
+        const auto expected = seen;
+        CHECK(expected.size() == 10);
+        CHECK(expected.at(2).shape == Shape({4, 2, 6}));
+        CHECK(expected.at(3).shape == Shape({4, 0, 6}));
+        if (whole) CHECK(expected.at(2).data[0] == 0 && max_abs(expected.at(2)) > 0);
+        for (const TransformerModel* draft : std::vector<const TransformerModel*>{nullptr, &other, &*model}) {
+            seen.clear();
+            int calls = 0;
+            options.on_token = [&](int64_t) { return ++calls < 5; };
+            options.speculative.draft = draft;
+            options.speculative.draft_tokens = 2;
+            CHECK(generate(*model, prompt, options, &h) == want);
+            CHECK(seen.size() == expected.size());
+            for (size_t i = 0; i < seen.size(); ++i) check_close(seen[i], expected.at(i));
+        }
+    }
 }
 
 void test_generate_trace(const TransformerModel& m) {

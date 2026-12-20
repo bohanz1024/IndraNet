@@ -70,6 +70,9 @@ Hooks ablate_head(const TransformerModel& m, int64_t layer, int64_t head, Ablati
         if (!means || std::ssize(means->layers) != m.cfg().n_layers)
             throw std::invalid_argument("mean ablation needs reference means (see head_means)");
         mean = &means->layers[layer];
+        if (mean->dim() != 3 || mean->shape[0] <= 0 || mean->shape[1] != Hl || mean->shape[2] != D ||
+            mean->numel() != shape_numel(mean->shape))
+            throw std::invalid_argument("mean ablation needs (positions, heads, head_dim) for this layer");
     }
     // An intervention, so that a pass on the GPU makes it there. Per-position means fit inputs of their length only.
     std::vector<float> values;  // zeros: none

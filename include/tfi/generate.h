@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <random>
 #include <span>
 #include <vector>
@@ -80,11 +81,20 @@ struct PromptCache {
     KVCache kv;
     int64_t reused = 0;            // positions the last call took from the cache
     const TransformerModel* model = nullptr;  // whose keys and values they are
+    std::weak_ptr<const void> weights_id;     // the address alone can be reused or assigned new weights
+    void bind(const TransformerModel& m) {
+        // Every weight set owns an immutable embedding matrix. Never prolong its lifetime.
+        const auto id = m.weight("embed.weight").owner();
+        if (weights_id.lock() != id || model != &m) clear();
+        model = &m;
+        weights_id = id;
+    }
     void clear() {
         tokens.clear();
         kv.clear();
         reused = 0;
         model = nullptr;
+        weights_id.reset();
     }
 };
 

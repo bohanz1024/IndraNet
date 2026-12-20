@@ -135,6 +135,8 @@ class Hooks {
     Hooks& add_pattern_rows(NameFilter filter, std::vector<int64_t> positions, HookFn fn);
     Hooks& extend(const Hooks& other);
     void run(const std::string& name, Tensor& act) const;  // in registration order
+    // Internal: a confirmed token's pattern (H, 1, keys), including observers normally run by attention.
+    void run_pattern_row(const std::string& name, Tensor& act) const;
     // run() for an activation that is the caller's own copy, no longer needed (a GPU pass's capture): the last
     // store that wants it takes it without copying. Internal: with first / last, only the entries first .. last - 1
     // (DeviceStep::entry numbers; all captures).
@@ -156,6 +158,8 @@ class Hooks {
     // (their positions kept, for the checks), and are left out where it runs none.
     bool has_positions() const;
     Hooks at_positions(int64_t start, int64_t n) const;
+    bool has_pattern_rows() const;
+    bool may_edit() const;  // includes edits whose filter may become active between tokens
     bool matches(const std::string& name) const;           // whether run(name) would call anything (pattern rows
                                                            // are made by the attention instead)
     bool changes(const std::string& name) const;           // ... anything but captures

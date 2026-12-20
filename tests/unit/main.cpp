@@ -75,6 +75,8 @@ int main(int argc, char** argv) {
     run("core", "capture memory given back: kept for its size, within memory.capture_pool_bytes", test_buffer_pool);
     run("analysis", "batched DLA and fitted token vectors across chunks on CPU and GPU", test_batched_directions);
     run("analysis", "lens readouts across vocabulary chunks and short tails", test_lens_readouts);
+    run("analysis", "score bounds, trace log-probability and lens ranks under underflow", test_score_boundaries);
+    run("analysis", "generation: cache identity, dynamic hooks and speculative rows", test_generation_routing);
     run("analysis", "vocabulary projections keep row identities, direct tails and callback counts",
         [] { test_vocabulary_rows(Device::Cpu); });
     run("analysis", "sequence capture: edited full store, patterns and selected rows", test_sequence_capture);
@@ -179,6 +181,7 @@ int main(int argc, char** argv) {
     run("core", "safetensors: shapes that don't fit the file", test_safetensors_bad_shapes);
     run("core", "RoPE scaling: config checks, length limit", test_rope_scaling);
     run("core", "config: d_mlp 0 is the default width", test_d_mlp_zero_is_default);
+    run("core", "config: invalid dimensions, combinations and overrides", test_invalid_configs);
     run("gpu", "GPU backends: which one Gpu::create picks, what it offers", test_backend_registry);
     run("gpu", "chunked GPU work: packing, retries, failure", test_gpu_chunks);
     run("gpu", "which single passes go to the GPU", test_single_pass_rule);

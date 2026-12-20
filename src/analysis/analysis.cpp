@@ -10,17 +10,31 @@
 
 namespace tfi {
 
+static int64_t check_logits(const Tensor& logits) {
+    if (logits.dim() != 2 || logits.shape[1] <= 0 || logits.numel() != shape_numel(logits.shape))
+        throw std::invalid_argument("expected logits of shape (rows, vocabulary) with a nonempty vocabulary");
+    return logits.shape[1];
+}
+
 float logit_metric(const Tensor& logits, int64_t pos, int64_t target, int64_t other) {
-    const int64_t V = logits.shape[1];
-    const float* l = logits.ptr() + pos * V;
-    return other >= 0 ? l[target] - l[other] : log_softmax_at(logits.row_view(pos), target);
+    const int64_t V = check_logits(logits);
+    if (pos < 0 || pos >= logits.shape[0]) throw std::out_of_range("logit_metric: position outside logits");
+    if (target < 0 || target >= V || other >= V) throw std::out_of_range("logit_metric: token outside vocabulary");
+    const auto l = logits.row_view(pos);
+    return other >= 0 ? l[target] - l[other] : log_softmax_at(l, target);
 }
 
 float next_token_loss(const Tensor& logits, const Tokens& tokens) {
     const int64_t T = std::ssize(tokens);
     if (T < 2) throw std::invalid_argument("loss needs at least two tokens");
+    const int64_t V = check_logits(logits);
+    if (logits.shape[0] < T - 1) throw std::invalid_argument("loss needs a logit row for each prediction");
     double s = 0;
-    for (int64_t t = 0; t + 1 < T; ++t) s -= log_softmax_at(logits.row_view(t), tokens[t + 1]);
+    for (int64_t t = 0; t + 1 < T; ++t) {
+        const int64_t target = tokens[t + 1];
+        if (target < 0 || target >= V) throw std::out_of_range("loss: token outside vocabulary");
+        s -= log_softmax_at(logits.row_view(t), target);
+    }
     return static_cast<float>(s / (T - 1));
 }
 

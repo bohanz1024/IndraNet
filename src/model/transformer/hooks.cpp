@@ -143,6 +143,14 @@ bool Hooks::has_positions() const {
     return std::ranges::any_of(entries_, [](const Entry& e) { return e.edit && !e.edit->positions.empty(); });
 }
 
+bool Hooks::has_pattern_rows() const {
+    return std::ranges::any_of(entries_, [](const Entry& e) { return e.positions != nullptr; });
+}
+
+bool Hooks::may_edit() const {
+    return std::ranges::any_of(entries_, [](const Entry& e) { return !e.capture; });
+}
+
 Hooks Hooks::at_positions(int64_t start, int64_t n) const {
     Hooks out;
     for (const Entry& e : entries_) {
@@ -287,6 +295,26 @@ void Hooks::run(const std::string& name, Tensor& act) const {
         else if (e.edit) apply_edit(*e.edit, name, act);
         else e.fn(name, act);
     }
+}
+
+void Hooks::run_pattern_row(const std::string& name, Tensor& act) const {
+    // The row includes exactly the keys through this token. As in attention, observers see
+    // masks but no other edits, including when registered after a whole-pattern hook.
+    if (act.dim() != 3 || act.shape[1] != 1 || act.shape[2] < 1)
+        throw std::logic_error("expected one confirmed attention row");
+    const int64_t pos = act.shape[2] - 1;
+    const auto masked = detail::masked_keys(this, name, 0, pos, 1, act.shape[0]);
+    for (const auto& observer : pattern_rows(name)) {
+        std::vector<int64_t> pick(std::ranges::count(*observer.positions, pos), 0);
+        Tensor selected = detail::take_rows(act, 0, 1, &pick, true);
+        for (const auto& m : masked)
+            for (int64_t r = 0; r < selected.shape[1]; ++r) {
+                float* row = selected.ptr() + (m.head * selected.shape[1] + r) * selected.shape[2];
+                std::fill(row + m.k0, row + m.k1, 0.f);
+            }
+        (*observer.fn)(name, selected);
+    }
+    run(name, act);
 }
 
 void Hooks::run_owned(const std::string& name, Tensor&& act, size_t first, size_t last) const {

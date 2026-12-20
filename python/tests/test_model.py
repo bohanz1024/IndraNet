@@ -150,6 +150,17 @@ def test_config_json_roundtrip(tmp_path):
 
 
 @pytest.mark.parametrize("bad, msg", [
+    (dict(n_heads=0), "n_heads"),
+    (dict(n_heads=0, d_head=8), "n_heads"),
+    (dict(n_kv_heads=0), "n_kv_heads"),
+    (dict(d_head=0), "d_head"),
+    (dict(vocab_size=0), "vocab_size"),
+    (dict(d_model=-1), "d_model"),
+    (dict(n_layers=0), "n_layers"),
+    (dict(max_seq_len=0), "max_seq_len"),
+    (dict(d_mlp=-1), "d_mlp"),
+    (dict(mlp_multiple_of=0), "mlp_multiple_of"),
+    (dict(layer_overrides={0: {"n_kv_heads": 0}}), "n_kv_heads"),
     (dict(d_model=30, n_heads=4), "divisible"),
     (dict(n_kv_heads=3), "multiple"),
     (dict(norm_position="middle"), "norm_position"),
@@ -285,6 +296,22 @@ def test_generate_cache_matches_no_cache(opts):
     assert a.shape == (2, 25)
     assert torch.equal(a, b)
     assert model.training  # mode restored
+
+
+def test_generate_restores_mixed_modes():
+    model = DecoderLM(tiny(dropout=0.1)).train()
+    model.drop.eval()
+    before = [m.training for m in model.modules()]
+    model.generate(tokens(), 1, temperature=0)
+    assert [m.training for m in model.modules()] == before
+
+    def fail(act, name):
+        assert not any(m.training for m in model.modules())
+        raise RuntimeError("interrupted")
+
+    with model.hooks({"hook_embed": fail}), pytest.raises(RuntimeError, match="interrupted"):
+        model.generate(tokens(), 1)
+    assert [m.training for m in model.modules()] == before
 
 
 def test_generate_past_max_seq_len():

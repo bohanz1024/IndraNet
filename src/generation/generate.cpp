@@ -48,6 +48,7 @@ std::vector<Tokens> generate_batch(const TransformerModel& model, const std::vec
     }
     const detail::StopRules stop(model, options);
     std::vector<Tokens> out(n);
+    if (traces) traces->assign(n, {});
     if (options.kv_clamped) *options.kv_clamped = 0;
     if (n == 0 || options.max_new_tokens == 0) return out;
 
@@ -64,8 +65,6 @@ std::vector<Tokens> generate_batch(const TransformerModel& model, const std::vec
         }
         if (!own[i].empty()) per[i] = &own[i];
     }
-    if (traces) traces->assign(n, {});
-
     KVBatch batch(static_cast<int64_t>(n));
     {  // each sequence's prompt and the tokens it may generate: its region of the GPU copy, sized once
         std::vector<int64_t> room;

@@ -124,10 +124,10 @@ bool linear_on_gpu(const TransformerModel& m, const RowBatch* batch, const Tenso
     return batch && batch->gpu && x.size(-1) && x.numel() / x.size(-1) >= gpu_rows(m, batch->fp16);
 }
 
-bool unembed_on_gpu(const TransformerModel& m, const RowBatch* batch, const Tensor& normed) {
+bool unembed_on_gpu(const TransformerModel& m, const RowBatch* batch, const Tensor& normed, int64_t full_rows) {
     if (!batch || !batch->gpu || !normed.size(-1)) return false;
     if (batch->whole || gpu_only()) return true;
-    const int64_t rows = normed.numel() / normed.size(-1);
+    const int64_t rows = full_rows ? full_rows : normed.numel() / normed.size(-1);
     return rows >= (batch->fp16 ? gpu_rows(m, true) : knob_int(Knob::gpu_unembed_rows_fp32));
 }
 

@@ -150,14 +150,23 @@ detail::KVRef KVCache::ref(int64_t layer, bool values) const {
 
 int64_t KVCache::clamped() const {
     if (!half_ || len_ == 0) return 0;
-    sync_cpu();
+    // GPU buffers are shared and the forward pass has completed. Scan the live
+    // region in place so a warning check never has to allocate a CPU mirror.
+    const bool on_gpu = cpu_len_ < len_;
+    if (on_gpu && (!gpu_ || gpu_len_ < len_)) throw std::logic_error("KVCache: positions held on neither side");
+    const int64_t base = on_gpu ? gpu_->base(region_) : 0;
     int64_t n = 0;
-    for (int pass = 0; pass < 2; ++pass)
-        for (const Store& s : pass ? v_ : k_)
+    for (size_t l = 0; l < k_.size(); ++l) {
+        const auto& s = k_[l];
+        const int64_t stride = on_gpu ? gpu_->positions() : s.cap;
+        const auto* k = on_gpu ? reinterpret_cast<const uint16_t*>(gpu_->layers[l].k->data()) : s.h.data();
+        const auto* v = on_gpu ? reinterpret_cast<const uint16_t*>(gpu_->layers[l].v->data()) : v_[l].h.data();
+        for (const uint16_t* data : {k, v})
             for (int64_t h = 0; h < s.H; ++h) {
-                const uint16_t* p = s.h.data() + h * s.cap * s.D;
+                const uint16_t* p = data + (h * stride + base) * s.D;
                 for (int64_t i = 0; i < len_ * s.D; ++i) n += (p[i] & 0x7fff) == 0x7bff;  // +-65504
             }
+    }
     return n;
 }
 

@@ -1,6 +1,7 @@
 #include "tfi/analysis.h"
 
 #include <algorithm>
+#include <numeric>
 #include <set>
 #include <span>
 #include <stdexcept>
@@ -23,39 +24,40 @@ using detail::same_floats;
 // the same for any thread count.
 HeadMeans head_means(const TransformerModel& m, const std::vector<Tokens>& reference, int64_t T) {
     if (reference.empty()) throw std::invalid_argument("mean ablation needs at least one reference sequence");
-    const int64_t L = m.cfg().n_layers, R = std::ssize(reference);
+    const int64_t L = m.cfg().n_layers;
     const bool per_position = std::ranges::all_of(reference, [T](const Tokens& r) { return std::ssize(r) == T; });
     HeadMeans means;
     std::vector<double> counts(L, 0.0);
-    for (int64_t i = 0; i < L; ++i)
-        means.layers.emplace_back(Shape{per_position ? T : 1, m.layer_cfg(i).n_heads, m.layer_cfg(i).head_dim()});
-    std::vector<int64_t> all(R);
-    for (int64_t n = 0; n < R; ++n) all[n] = n;
+    int64_t width = 0;
+    for (int64_t i = 0; i < L; ++i) {
+        const auto& c = m.layer_cfg(i);
+        means.layers.emplace_back(Shape{per_position ? T : 1, c.n_heads, c.head_dim()});
+        width += c.n_heads * c.head_dim();
+    }
     detail::Job job{.kind = JobKind::ablation,
-                    .items = {all},
+                    .items = {std::vector<int64_t>(reference.size())},
                     .rows = [&](int64_t, int64_t n) { return std::ssize(reference[n]); }};
-    job.pass = [&](int64_t, int64_t n) {  // reference n
-        return detail::Segment{.start = 0, .len = std::ssize(reference[n]), .tokens = &reference[n]};
+    std::iota(job.items[0].begin(), job.items[0].end(), int64_t{0});
+    job.pass = [&](int64_t, int64_t n) {
+        return detail::Segment{.len = std::ssize(reference[n]), .tokens = &reference[n]};
     };
     job.output = detail::Output::none;
     for (int64_t i = 0; i < L; ++i) job.captures.insert(lp(i) + "attn.hook_z");
-    std::vector<std::vector<Tensor>> zs(R, std::vector<Tensor>(L));  // reference n, layer i: (len, H, D)
+    // Retain at most 256 MiB of reference activations, or one larger planned batch.
+    job.ordered_capture_rows = std::max<int64_t>(1, ((256 << 20) / sizeof(float)) / width);
     detail::run_job(m, job, [&](detail::JobBatch& b, const Tensor&) {
         for (int64_t s = 0; s < b.size(); ++s)
-            for (int64_t i = 0; i < L; ++i) zs[b.item(s)][i] = std::move(b.captured(s).at(lp(i) + "attn.hook_z"));
-    });
-    for (int64_t n = 0; n < R; ++n) {  // reduce in reference order: deterministic sums
-        for (int64_t i = 0; i < L; ++i) {
-            const Tensor& z = zs[n][i];
-            Tensor& acc = means.layers[i];
-            const int64_t row = acc.numel() / acc.shape[0];
-            for (int64_t t = 0; t < z.shape[0]; ++t) {
-                float* dst = acc.ptr() + (per_position ? t : 0) * row;
-                for (int64_t j = 0; j < row; ++j) dst[j] += z.data[t * row + j];
+            for (int64_t i = 0; i < L; ++i) {
+                const Tensor& z = b.captured(s).at(lp(i) + "attn.hook_z");
+                Tensor& acc = means.layers[i];
+                const int64_t row = acc.numel() / acc.shape[0];
+                for (int64_t t = 0; t < z.shape[0]; ++t) {
+                    float* dst = acc.ptr() + (per_position ? t : 0) * row;
+                    for (int64_t j = 0; j < row; ++j) dst[j] += z.data[t * row + j];
+                }
+                counts[i] += per_position ? 1.0 : static_cast<double>(z.shape[0]);
             }
-            counts[i] += per_position ? 1.0 : static_cast<double>(z.shape[0]);
-        }
-    }
+    });
     for (int64_t i = 0; i < L; ++i)
         for (float& v : means.layers[i].data) v = static_cast<float>(v / counts[i]);
     return means;
@@ -91,7 +93,6 @@ Hooks ablate_head(const TransformerModel& m, int64_t layer, int64_t head, Ablati
 Tensor head_ablation(const TransformerModel& m, const Tokens& tokens, Ablation mode,
                      const std::vector<Tokens>& reference) {
     const int64_t L = m.cfg().n_layers, H = m.max_heads(), T = std::ssize(tokens);
-    const int64_t d = m.cfg().d_model, V = m.cfg().vocab_size;
     if (T < 2) throw std::invalid_argument("loss needs at least two tokens");
     if (mode == Ablation::Mean) detail::prepare_ablation_jobs(m, T, reference);
     const HeadMeans means = mode == Ablation::Mean ? head_means(m, reference, T) : HeadMeans{};
@@ -101,7 +102,11 @@ Tensor head_ablation(const TransformerModel& m, const Tokens& tokens, Ablation m
         needed.insert(lp(i) + "attn.hook_z");
     }
     ActivationCache cache;
-    const float base = next_token_loss(m.run_with_cache(tokens, cache, only(std::move(needed))), tokens);
+    double sum = 0;
+    detail::run_ablation_baseline(
+        m, tokens, cache, only(std::move(needed)),
+        [&](int64_t, int64_t t, std::span<const float> logits) { sum -= log_softmax_at(logits, tokens[t + 1]); });
+    const float base = static_cast<float>(sum / (T - 1));
     Tensor out({L, H}, kNaN);
 
     // The replacement for head h of layer i at position t (D floats).
@@ -145,25 +150,13 @@ Tensor head_ablation(const TransformerModel& m, const Tokens& tokens, Ablation m
         return p;
     };
     job.output = detail::Output::final_rows;
-    // Logits are unembedded a few passes at a time: at most this many floats at once.
-    constexpr int64_t kMaxLogits = int64_t(1) << 23;
     detail::run_job(m, job, [&](detail::JobBatch& b, const Tensor& fin) {
-        // Next-token loss of each pass: rows 0..T-2 predict tokens 1..T-1.
-        const int64_t S = b.size(), per = std::max<int64_t>(1, kMaxLogits / ((T - 1) * V));
-        for (int64_t s0 = 0; s0 < S; s0 += per) {
-            const int64_t n = std::min(per, S - s0);
-            Tensor rows_in({n * (T - 1), d});
-            for (int64_t s = 0; s < n; ++s)
-                std::copy(fin.ptr() + b.first(s0 + s) * d, fin.ptr() + (b.first(s0 + s) + T - 1) * d,
-                          rows_in.ptr() + s * (T - 1) * d);
-            const Tensor logits = b.logits_from_final(rows_in);
-            for (int64_t s = 0; s < n; ++s) {
-                double loss = 0;
-                for (int64_t t = 0; t + 1 < T; ++t)
-                    loss -= log_softmax_at(logits.row_view(s * (T - 1) + t), tokens[t + 1]);
-                out.data[b.layer(s0 + s) * H + b.item(s0 + s)] = static_cast<float>(loss / (T - 1)) - base;
-            }
-        }
+        std::vector<double> loss(b.size());
+        b.next_logits(fin, [&](int64_t s, int64_t t, std::span<const float> logits) {
+            loss[s] -= log_softmax_at(logits, tokens[t + 1]);
+        });
+        for (int64_t s = 0; s < b.size(); ++s)
+            out.data[b.layer(s) * H + b.item(s)] = static_cast<float>(loss[s] / (T - 1)) - base;
     });
     return out;
 }

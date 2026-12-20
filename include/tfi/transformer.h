@@ -243,7 +243,7 @@ class KVCache {
     // How many keys and values sit at fp16's limit, +-65,504, over every layer and position held. An fp16 cache cuts
     // keys and values beyond fp16's range off to that limit as it stores them (a key of 200,000 is kept as 65,504),
     // so a count above 0 says some were changed by far more than rounding; apart from those, only values within 16 of
-    // the limit round to it. Always 0 for a float32 cache. Counted when asked, over the CPU's copy.
+    // the limit round to it. Always 0 for a float32 cache. Counted in place on the current copy.
     int64_t clamped() const;
 
   private:

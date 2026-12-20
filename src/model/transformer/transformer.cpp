@@ -203,9 +203,8 @@ void apply_rope_(Tensor& x, const ModelConfig& c, bool inverse, const std::vecto
     if (rot > D) throw std::runtime_error("RoPE rotates more values than a head has");
     const std::vector<float>& inv_freq = table.inv_freq;
     if (T == 0) return;
-    // cos / sin per position, computed once even when many rows share a position, and only for the
-    // positions the rows have (lo..hi): a generated token's step computes its own position's, not
-    // those of every position before it.
+    // Share angles across repeated positions in dense batches. With widely separated
+    // prefixes use one angle row per input row instead of filling the gaps.
     int64_t lo = 0, hi = T - 1;
     if (positions) {
         lo = hi = (*positions)[0];
@@ -215,11 +214,12 @@ void apply_rope_(Tensor& x, const ModelConfig& c, bool inverse, const std::vecto
         }
     }
     check_rope_length(c, table, hi + 1);
-    const int64_t n_pos = hi - lo + 1;
+    const bool by_row = hi - lo + 1 > T;
+    const int64_t n_pos = by_row ? T : hi - lo + 1;
     std::vector<float> cs(n_pos * half), sn(n_pos * half);
     for (int64_t t = 0; t < n_pos; ++t)
         for (int64_t i = 0; i < half; ++i) {
-            const float a = static_cast<float>(lo + t) * inv_freq[i];
+            const float a = static_cast<float>(by_row ? (*positions)[t] : lo + t) * inv_freq[i];
             float co = std::cos(a), si = std::sin(a);
             if (table.factor != 1.f) {
                 co *= table.factor;
@@ -229,7 +229,7 @@ void apply_rope_(Tensor& x, const ModelConfig& c, bool inverse, const std::vecto
             sn[t * half + i] = inverse ? -si : si;
         }
     for (int64_t t = 0; t < T; ++t) {
-        const int64_t pt = (positions ? (*positions)[t] : t) - lo;
+        const int64_t pt = by_row ? t : (positions ? (*positions)[t] : t) - lo;
         for (int64_t i = 0; i < half; ++i) {
             const float c_ = cs[pt * half + i], s_ = sn[pt * half + i];
             for (int64_t h = 0; h < H; ++h) {
@@ -857,7 +857,7 @@ void apply_half(const float* probs, int64_t rows, int64_t first, int64_t ld, int
 // rows of D floats. `probs` (n rows, stride ld >= first + n) receives the attention pattern: each
 // row is masked and softmaxed over the keys it may attend to (j <= its position, within the
 // window); disallowed entries are exactly 0.
-// Query rows per block of a whole sequence's attention on the CPU (TransformerModel::attend_into): the setting
+// Query rows per block on the CPU (TransformerModel::attend_into): the setting
 // cpu.causal_block_rows (128).
 
 struct HeadAttention {
@@ -1039,7 +1039,8 @@ void TransformerModel::attend_into(int64_t layer, const float* q2, const float* 
     // Masks (Intervention::mask) are made here on the weights, unless the pattern goes to a hook (then with it).
     const bool masks = hooks && !hooks->masks(pattern_name).empty();
     if (hooks) pattern_rows(layer, pattern_name, c, q, k, T, hooks, batch, ha, slopes);
-    if (!batch && hooks && hooks->matches_unmasked(pattern_name)) {  // the whole pattern, for its hook
+    const bool want = (!batch || batch->cached) && hooks && hooks->matches_unmasked(pattern_name);
+    if (!batch && want) {  // the whole pattern, for its hook
         Tensor pattern({H, T, T});
         for (int64_t h = 0; h < H; ++h) {
             ha.slope = slopes.empty() ? 0.f : slopes[h];
@@ -1051,114 +1052,105 @@ void TransformerModel::attend_into(int64_t layer, const float* q2, const float* 
             const float* vh = v.ptr() + (h / rep) * T * D;
             ha.apply(pattern.ptr() + h * T * T, T, 0, T, Prefix{}, vh, z + h * D, H * D);
         }
-    } else if (!batch) {
-        // Blocks of query rows, each scored against the keys up to its last row only: the earlier ones as a prefix
-        // (from the first row's window start), the block's own as new keys. So the masked triangle above the
-        // diagonal blocks is skipped, and no T x T pattern is kept, only a block's rows of weights.
-        // Heads go side by side, each with weights of its own (M5 Pro, a 0.9B model's prompt pass of 4096 tokens:
-        // 1.6x faster than with the whole pattern, 1.1x with heads one after another; blocks of 64 to 512 rows
-        // about as fast).
-        const int64_t BQ = detail::knob_int(detail::Knob::causal_block_rows);
-        const std::vector<detail::MaskedKeys> masked =
-            masks ? detail::masked_keys(hooks, pattern_name, 0, 0, T, H) : std::vector<detail::MaskedKeys>();
-        side_by_side(H, [&](int64_t h) {
-            HeadAttention hh = ha;  // (its slope is the head's)
-            hh.slope = slopes.empty() ? 0.f : slopes[h];
-            const float* kh = k.ptr() + (h / rep) * T * D;
-            const float* vh = v.ptr() + (h / rep) * T * D;
-            std::vector<float> probs(static_cast<size_t>(std::min(BQ, T) * T));
-            for (int64_t r0 = 0; r0 < T; r0 += BQ) {
-                const int64_t n = std::min(BQ, T - r0);
-                // Positions relative to lo, the first row's window start: what finish() masks and ALiBi weighs are
-                // distances, the same either way.
-                const int64_t lo = hh.window ? std::max<int64_t>(0, r0 + 1 - hh.window) : 0, first = r0 - lo;
-                hh.pattern(q.ptr() + (h * T + r0) * D, n, first, Prefix{kh + lo * D, nullptr}, kh + r0 * D,
-                           probs.data(), first + n);
-                if (!masked.empty()) zero_masked(masked, h, r0, n, lo, probs.data(), first + n);
-                hh.apply(probs.data(), n, first, first + n, Prefix{vh + lo * D, nullptr}, vh + r0 * D,
-                         z + (r0 * H + h) * D, H * D);
-            }
-        });
-    } else if (batch->cached) {
-        // One segment continuing a cached sequence (forward_cached). The rep query heads sharing a key /
-        // value head are next to each other in q ((H, T, D): rep * T rows), so they are scored and
-        // applied as one matrix: each key / value head's cached positions are read once, not rep times.
-        // A hook on hook_pattern gets the new queries' pattern over every key, (H, T, first + T).
+    } else if (want) {
+        // A cached continuation's pattern hook sees every key. Each KV head is
+        // shared by rep adjacent query heads, contiguous in q (H, T, D).
         const int64_t first = batch->start.at(0), nk = first + T, GR = rep * T;
         const detail::KVRef* pk = first ? &batch->state.at(0, layer).k : nullptr;
         const detail::KVRef* pv = first ? &batch->state.at(0, layer).v : nullptr;
-        const bool want = hooks && hooks->matches_unmasked(pattern_name);
-        const std::vector<detail::MaskedKeys> masked = masks && !want
-                                                           ? detail::masked_keys(hooks, pattern_name, 0, first, T, H)
-                                                           : std::vector<detail::MaskedKeys>();
-        Tensor pattern = want ? Tensor({H, T, nk}) : Tensor();
-        std::vector<float> group_probs(want ? 0 : static_cast<size_t>(GR * nk)), out(static_cast<size_t>(GR * D));
-        auto probs_of = [&](int64_t g) { return want ? pattern.ptr() + g * GR * nk : group_probs.data(); };
-        auto score = [&](int64_t g) {
-            float* P = probs_of(g);
+        Tensor pattern({H, T, nk});
+        for (int64_t g = 0; g < Hkv; ++g) {
+            float* P = pattern.ptr() + g * GR * nk;
             ha.scores(q.ptr() + g * GR * D, GR, first, T, prefix_of(pk, g), k.ptr() + g * T * D, P, nk);
             for (int64_t j = 0; j < rep; ++j) {
                 ha.slope = slopes.empty() ? 0.f : slopes[g * rep + j];
                 for (int64_t r = 0; r < T; ++r) ha.finish(P + (j * T + r) * nk, first + r, nk);
-                if (!masked.empty()) zero_masked(masked, g * rep + j, 0, T, 0, P + j * T * nk, nk);
-            }
-        };
-        auto apply = [&](int64_t g) {  // into `out` (head j, row r) = row j T + r, then to z (T, H, D)
-            ha.apply_rows(probs_of(g), GR, first, T, nk, prefix_of(pv, g), v.ptr() + g * T * D, out.data(), D);
-            for (int64_t j = 0; j < rep; ++j)
-                for (int64_t r = 0; r < T; ++r)
-                    std::copy(out.data() + (j * T + r) * D, out.data() + (j * T + r + 1) * D,
-                              z + (r * H + g * rep + j) * D);
-        };
-        if (want) {
-            for (int64_t g = 0; g < Hkv; ++g) score(g);
-            hook(hooks, hook_name(layer, kHookPattern), pattern);
-            if (pattern.numel() != H * T * nk)
-                throw std::runtime_error(hook_name(layer, kHookPattern) + ": a hook changed the activation's size");
-            for (int64_t g = 0; g < Hkv; ++g) apply(g);
-        } else if (pk && pk->h && first * D * Hkv >= side_by_side_values() && masked.empty()) {
-            // An fp16 cache: its prefix is read by kernels running on one core each (the library's float32 multiply
-            // uses the matrix units), so over a long prefix the key / value heads go side by side, each with buffers
-            // of its own (a short one costs less than waking the threads). Each head's arithmetic is the same
-            // whatever the threads.
-            side_by_side(Hkv, [&](int64_t g) {
-                HeadAttention hg = ha;  // (its slope changes per head)
-                std::vector<float> P(static_cast<size_t>(GR * nk)), o(static_cast<size_t>(GR * D));
-                hg.scores(q.ptr() + g * GR * D, GR, first, T, prefix_of(pk, g), k.ptr() + g * T * D, P.data(), nk);
-                for (int64_t j = 0; j < rep; ++j) {
-                    hg.slope = slopes.empty() ? 0.f : slopes[g * rep + j];
-                    for (int64_t r = 0; r < T; ++r) hg.finish(P.data() + (j * T + r) * nk, first + r, nk);
-                }
-                hg.apply_rows(P.data(), GR, first, T, nk, prefix_of(pv, g), v.ptr() + g * T * D, o.data(), D);
-                for (int64_t j = 0; j < rep; ++j)
-                    for (int64_t r = 0; r < T; ++r)
-                        std::copy(o.data() + (j * T + r) * D, o.data() + (j * T + r + 1) * D,
-                                  z + (r * H + g * rep + j) * D);
-            });
-        } else {
-            for (int64_t g = 0; g < Hkv; ++g) {
-                score(g);
-                apply(g);
             }
         }
-    } else {  // stacked segments: no hook_pattern (each segment has its own pattern), only masks
-        std::vector<float> probs;
-        for (size_t s = 0; s < batch->start.size(); ++s) {
-            const int64_t first = batch->start[s], n = batch->len[s], off = batch->offset[s], nk = first + n;
+        hook(hooks, pattern_name, pattern);
+        if (pattern.numel() != H * T * nk)
+            throw std::runtime_error(pattern_name + ": a hook changed the activation's size");
+        std::vector<float> out(GR * D);
+        for (int64_t g = 0; g < Hkv; ++g) {
+            ha.apply_rows(pattern.ptr() + g * GR * nk, GR, first, T, nk, prefix_of(pv, g), v.ptr() + g * T * D,
+                          out.data(), D);
+            for (int64_t j = 0; j < rep; ++j)
+                for (int64_t r = 0; r < T; ++r)
+                    std::copy_n(out.data() + (j * T + r) * D, D, z + (r * H + g * rep + j) * D);
+        }
+    } else {
+        // Only keys through a block's last query can contribute. Keep its weights,
+        // skipping the upper triangle and keys before the first query's window.
+        // For cached decode, process a KV head's queries as a group to read its
+        // prefix once. One position across the group is the smallest block.
+        const int64_t group = batch && batch->cached ? rep : 1;
+        const int64_t BQ = std::max<int64_t>(1, detail::knob_int(detail::Knob::causal_block_rows) / group);
+        struct Scratch {
+            std::vector<float> probs, queries, out;
+        };
+        Scratch shared;
+        for (size_t s = 0; s < (batch ? batch->start.size() : 1); ++s) {
+            const int64_t first = batch ? batch->start[s] : 0, len = batch ? batch->len[s] : T;
+            const int64_t off = batch ? batch->offset[s] : 0;
             const detail::KVRef* pk = first ? &batch->state.at(s, layer).k : nullptr;
             const detail::KVRef* pv = first ? &batch->state.at(s, layer).v : nullptr;
             const std::vector<detail::MaskedKeys> masked =
-                masks ? detail::masked_keys(hooks, pattern_name, static_cast<int64_t>(s), first, n, H)
+                masks ? detail::masked_keys(hooks, pattern_name, static_cast<int64_t>(s), first, len, H)
                       : std::vector<detail::MaskedKeys>();
-            probs.resize(n * nk);
-            for (int64_t h = 0; h < H; ++h) {
-                const int64_t g = h / rep;
-                ha.slope = slopes.empty() ? 0.f : slopes[h];
-                ha.pattern(q.ptr() + (h * T + off) * D, n, first, prefix_of(pk, g), k.ptr() + (g * T + off) * D,
-                           probs.data(), nk);
-                if (!masked.empty()) zero_masked(masked, h, 0, n, 0, probs.data(), nk);
-                ha.apply(probs.data(), n, first, nk, prefix_of(pv, g), v.ptr() + (g * T + off) * D,
-                         z + (off * H + h) * D, H * D);
+            auto run = [&](int64_t h, Scratch& buf) {
+                HeadAttention hh = ha;
+                const int64_t g = h / rep, block = std::min(BQ, len);
+                const float* kh = k.ptr() + (g * T + off) * D;
+                const float* vh = v.ptr() + (g * T + off) * D;
+                const int64_t cols = hh.window ? std::min(first + len - block, hh.window - 1) + block : first + len;
+                buf.probs.resize(group * block * cols);
+                if (group > 1) {
+                    buf.out.resize(group * block * D);
+                    if (block < len) buf.queries.resize(group * block * D);
+                }
+                for (int64_t r0 = 0; r0 < len; r0 += BQ) {
+                    const int64_t n = std::min(BQ, len - r0), pos = first + r0;
+                    const int64_t lo = hh.window ? std::max<int64_t>(0, pos + 1 - hh.window) : 0;
+                    // Split [lo, pos+n) at the cached prefix boundary (possibly
+                    // fp16). Without a cache use preceding rows as a float prefix.
+                    const int64_t split = first ? std::max(lo, first) : pos;
+                    const int64_t past = split - lo, fresh = pos + n - split, ld = past + fresh;
+                    const Prefix kp = first ? prefix_of(pk, g, std::min(lo, first)) : Prefix{kh + lo * D};
+                    const Prefix vp = first ? prefix_of(pv, g, std::min(lo, first)) : Prefix{vh + lo * D};
+                    const float* queries = q.ptr() + (h * T + off + r0) * D;
+                    if (group > 1 && n < len) {
+                        // A short continuation already has all heads contiguous.
+                        for (int64_t j = 0; j < group; ++j)
+                            std::copy_n(queries + j * T * D, n * D, buf.queries.data() + j * n * D);
+                        queries = buf.queries.data();
+                    }
+                    float* P = buf.probs.data();
+                    hh.scores(queries, group * n, past, fresh, kp, kh + (split - first) * D, P, ld);
+                    for (int64_t j = 0; j < group; ++j) {
+                        hh.slope = slopes.empty() ? 0.f : slopes[h + j];
+                        float* head = P + j * n * ld;
+                        for (int64_t r = 0; r < n; ++r) hh.finish(head + r * ld, pos + r - lo, ld);
+                        if (!masked.empty()) zero_masked(masked, h + j, r0, n, lo, head, ld);
+                    }
+                    float* dst = z + ((off + r0) * H + h) * D;
+                    hh.apply_rows(P, group * n, past, fresh, ld, vp, vh + (split - first) * D,
+                                  group == 1 ? dst : buf.out.data(), group == 1 ? H * D : D);
+                    if (group > 1)
+                        for (int64_t j = 0; j < group; ++j)
+                            for (int64_t r = 0; r < n; ++r)
+                                std::copy_n(buf.out.data() + (j * n + r) * D, D, dst + (r * H + j) * D);
+                }
+            };
+            // Whole prompts run heads side by side. A long fp16 cache benefits
+            // from parallel KV heads because each direct kernel uses one core.
+            if (!batch ||
+                (batch->cached && pk && pk->h && first * D * Hkv >= side_by_side_values() && masked.empty())) {
+                side_by_side(H / group, [&](int64_t i) {
+                    Scratch local;
+                    run(i * group, local);
+                });
+            } else {
+                for (int64_t h = 0; h < H; h += group) run(h, shared);
             }
         }
     }
@@ -1252,12 +1244,19 @@ Weight detail::select_unembedding(const Weight& w, const Tokens& tokens) {
 Tensor TransformerModel::logits_from_final(const Tensor& normed) const { return logits_from_final(normed, nullptr); }
 
 Tensor TransformerModel::logits_from_final(const Tensor& normed, const detail::RowBatch* batch) const {
+    return detail::project_logits(*this, normed, batch, 0);
+}
+
+Tensor detail::project_logits(const TransformerModel& m, const Tensor& normed, const RowBatch* batch,
+                              int64_t full_rows) {
     Tensor logits;
-    if (detail::unembed_on_gpu(*this, batch, normed))
-        logits = batch->gpu->linear(normed, unembed(), nullptr, batch->fp16);
-    else
-        logits = detail::unembed_cpu(normed, unembed());
-    detail::final_softcap_(cfg_, logits);
+    if (unembed_on_gpu(m, batch, normed, full_rows))
+        logits = batch->gpu->linear(normed, m.unembed(), nullptr, batch->fp16);
+    else {
+        const bool gemm = full_rows && full_rows > knob_int(Knob::direct_max_rows);
+        logits = unembed_cpu(normed, m.unembed(), gemm ? Unembed::gemm : Unembed::automatic);
+    }
+    final_softcap_(m.cfg(), logits);
     return logits;
 }
 

@@ -90,13 +90,12 @@ class DecoderLM(nn.Module):
             nn.init.normal_(module.weight, std=std)
 
     # --- forward ------------------------------------------------------------
-    def forward(
+    def _forward_features(
         self,
         tokens: Tensor,
-        targets: Optional[Tensor] = None,
         kv_cache: Optional[List[KV]] = None,
         use_cache: bool = False,
-    ) -> LMOutput:
+    ) -> Tuple[Tensor, Optional[List[KV]]]:
         B, T = tokens.shape
         past = kv_cache[0][0].shape[2] if kv_cache else 0
         if self.pos_embed is not None and past + T > self.cfg.max_seq_len:
@@ -111,12 +110,24 @@ class DecoderLM(nn.Module):
             x = x + self.hook_pos_embed(self.pos_embed(positions).to(x.dtype))
         x = self.drop(x)
 
-        new_cache = []
+        new_cache = [] if use_cache else None
         for i, block in enumerate(self.blocks):
             x, kv = block(x, positions, kv_cache[i] if kv_cache else None)
-            new_cache.append(kv)
+            if new_cache is not None:
+                new_cache.append(kv)
+            del kv
 
-        logits = self.unembed(self.hook_final(self.ln_final(x)))
+        return self.hook_final(self.ln_final(x)), new_cache
+
+    def forward(
+        self,
+        tokens: Tensor,
+        targets: Optional[Tensor] = None,
+        kv_cache: Optional[List[KV]] = None,
+        use_cache: bool = False,
+    ) -> LMOutput:
+        x, new_cache = self._forward_features(tokens, kv_cache, use_cache)
+        logits = self.unembed(x)
         if self.cfg.final_logit_softcap is not None:
             cap = self.cfg.final_logit_softcap
             logits = cap * torch.tanh(logits / cap)
@@ -124,7 +135,7 @@ class DecoderLM(nn.Module):
         loss = None
         if targets is not None:
             loss = F.cross_entropy(logits.flatten(0, 1).float(), targets.flatten(), ignore_index=-100)
-        return LMOutput(logits, loss, new_cache if use_cache else None)
+        return LMOutput(logits, loss, new_cache)
 
     # --- generation -----------------------------------------------------------
     @torch.no_grad()
@@ -209,18 +220,23 @@ class DecoderLM(nn.Module):
             for h in handles:
                 h.remove()
 
-    def run_with_cache(self, tokens: Tensor, names: NameFilter = None, **forward_kwargs) -> Tuple[LMOutput, Dict[str, Tensor]]:
-        """Run the model and return (output, {hook_name: activation}).
-
-        ``names`` picks which hook points to store (default: all). Caching
-        attention patterns uses the slower non-fused attention path.
-        """
+    @contextmanager
+    def _capture(self, names: NameFilter) -> Iterator[Dict[str, Tensor]]:
         cache: Dict[str, Tensor] = {}
 
         def store(act: Tensor, name: str) -> None:
             cache[name] = act.detach()
 
         with self.hooks([(names, store)]):
+            yield cache
+
+    def run_with_cache(self, tokens: Tensor, names: NameFilter = None, **forward_kwargs) -> Tuple[LMOutput, Dict[str, Tensor]]:
+        """Run the model and return (output, {hook_name: activation}).
+
+        ``names`` picks which hook points to store (default: all). Caching
+        attention patterns uses the slower non-fused attention path.
+        """
+        with self._capture(names) as cache:
             out = self(tokens, **forward_kwargs)
         return out, cache
 

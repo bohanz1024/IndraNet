@@ -84,7 +84,7 @@ bool gpu_attention_fits(const TransformerModel& m, int64_t layer);
 // the CPU below placement.gpu_unembed_rows_fp32 rows: MPS took 3 times as long as the CPU for 252 rows of Llama 3.2 1B
 // and Qwen3 4B, turning head ablation's gain into a loss.)
 bool linear_on_gpu(const TransformerModel& m, const RowBatch* batch, const Tensor& x);
-bool unembed_on_gpu(const TransformerModel& m, const RowBatch* batch, const Tensor& normed);
+bool unembed_on_gpu(const TransformerModel& m, const RowBatch* batch, const Tensor& normed, int64_t full_rows);
 bool blocks_on_gpu(const TransformerModel& m, const RowBatch& batch, int64_t R);
 bool batch_attention_on_gpu(const TransformerModel& m, const RowBatch& batch, int64_t layer);
 // Gradient passes on the GPU (TransformerModel::gradients_rows): whether attention and its backward pass run there too.

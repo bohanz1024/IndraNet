@@ -51,7 +51,7 @@ def test_fit_and_evaluate_batches(kind):
 
 
 @pytest.mark.parametrize("rows", ["all", "last"])
-@pytest.mark.parametrize("kind", ["resid_mid", "q", "v", "z", "pos", "mlp"])
+@pytest.mark.parametrize("kind", ["resid_mid", "q", "v", "z", "pos", "mlp", "final"])
 def test_stream_alignment_and_frozen_source(rows, kind):
     model = tiny(dropout=.1, positional="learned")
     model.blocks[1].eval()  # preserve a mixed training state
@@ -60,9 +60,19 @@ def test_stream_alignment_and_frozen_source(rows, kind):
     if kind == "mlp":
         s = Transcoder(16, 32, 4, layer=0)
     else:
-        hook = {"pos": "hook_pos_embed", "resid_mid": "blocks.1.hook_resid_mid"}.get(kind, "blocks.0.attn.hook_"+kind)
+        names = {"pos": "hook_pos_embed", "resid_mid": "blocks.1.hook_resid_mid", "final": "hook_final"}
+        hook = names.get(kind, "blocks.0.attn.hook_"+kind)
         s = SAE(8 if kind == "v" else 16, 32, 4, hook=hook)
-    batches = list(activation_batches(model, iter(prompts), s, rows=rows, batch_size=3, prompt_batch_size=3))
+    readouts = []
+    with model.unembed.register_forward_hook(lambda mod, args, out: readouts.append(out.shape)):
+        batches = list(activation_batches(model, iter(prompts), s, rows=rows, batch_size=3, prompt_batch_size=3))
+        assert not readouts
+        if kind == "final":
+            # A model-level hook still gets the ordinary output, including logits.
+            outputs = []
+            with model.register_forward_hook(lambda mod, args, out: outputs.append(out.logits.shape)):
+                list(activation_batches(model, prompts, s, prompt_batch_size=3))
+            assert readouts == outputs == [(3, 4, 41), (1, 2, 41)]
     assert [len(x) for x, _ in batches] == ([3, 3, 3] if rows == "all" else [3, 1])
     assert all(not x.requires_grad and not y.requires_grad for x,y in batches)
     assert all(x is y for x,y in batches) == (kind != "mlp")
@@ -77,6 +87,31 @@ def test_stream_alignment_and_frozen_source(rows, kind):
                 a = a.transpose(0, 1)
             expected.append(a.flatten(1)[-1:] if rows == "last" else a.flatten(1))
         torch.testing.assert_close(torch.cat([p[i] for p in batches]), torch.cat(expected))
+
+
+def test_activation_batches_preserve_forward_overrides_and_model_hooks():
+    model = tiny()
+    prompts = [[1, 2], [3, 4]]
+    sae = SAE(16, 32, 4, hook="hook_final")
+
+    def capture():
+        return next(activation_batches(model, prompts, sae, rows="last"))[0]
+
+    with torch.no_grad():
+        _, ref = model.run_with_cache(torch.tensor(prompts) + 1, names=["hook_final"])
+    expected = ref["hook_final"][:, -1]
+    with model.register_forward_pre_hook(lambda mod, args: (args[0] + 1,)):
+        torch.testing.assert_close(capture(), expected)
+
+    def edit(mod, args):
+        if mod is model:
+            return (args[0] + 1,)
+
+    with torch.nn.modules.module.register_module_forward_pre_hook(edit):
+        torch.testing.assert_close(capture(), expected)
+    forward = model.forward
+    model.forward = lambda tokens: forward(tokens + 1)
+    torch.testing.assert_close(capture(), expected)
 
 
 def test_fit_keeps_model_frozen_and_reuses_optimizer():

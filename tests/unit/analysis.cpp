@@ -492,7 +492,11 @@ void test_optimized_patching_matches_naive(const TransformerModel& m, bool cpu_p
             }
             check_close(patch_heads(m, t, late, 8, 1, 2).effect, late_heads);
             for (float v : patch_heads(m, t, late, 3, 1, 2).effect.data) CHECK(v == 0.f || std::isnan(v));
+            // Force prompt and intervention tiles of 3 + 3 + 2 rows. Other batch
+            // sizes keep the full readout and exercise stacking several passes.
+            if (heads == 9) set_setting("batching.logits_bytes", 3 * m.cfg().vocab_size * 4);
             check_ablation_matches_naive(m, t, naive.ablation);
+            if (heads == 9) reset_setting("batching.logits_bytes");
         }
         // The thread count never changes a result.
         detail::set_patch_batch_rows(5, 9);
@@ -627,6 +631,29 @@ void test_mean_ablation(const TransformerModel& m) {
     const std::vector<Tokens> refs = {seq(10, 31), seq(10, 32), seq(10, 33)};
     const HeadMeans means = head_means(m, refs, 10);
     CHECK(means.per_position());
+
+    // Force bounded waves of whole batches, including a single longer reference.
+    // The planner sorts by cost; reduction must still see prompts in input order.
+    const std::vector<Tokens> mixed = {seq(3, 21), seq(5, 22), seq(9, 23), seq(2, 24)};
+    detail::Job job{
+        .kind = detail::JobKind::ablation,
+        .items = {{0, 1, 2, 3}},
+        .rows = [&](int64_t, int64_t n) { return std::ssize(mixed[n]); },
+        .pass = [&](int64_t, int64_t n) { return detail::Segment{.len = std::ssize(mixed[n]), .tokens = &mixed[n]}; },
+        .output = detail::Output::none,
+        .captures = {"blocks.0.attn.hook_z"},
+        .ordered_capture_rows = 8};
+    int64_t next = 0;
+    detail::set_patch_batch_rows(0, 5);
+    detail::run_job(m, job, [&](detail::JobBatch& b, const Tensor&) {
+        for (int64_t s = 0; s < b.size(); ++s) {
+            CHECK(b.item(s) == next);
+            CHECK(b.captured(s).at("blocks.0.attn.hook_z").shape[0] == std::ssize(mixed[next]));
+            ++next;
+        }
+    });
+    detail::set_patch_batch_rows(0, 0);
+    CHECK(next == std::ssize(mixed));
 
     // No future leak: editing only the input's last token never moves earlier logits.
     Tokens t2 = t;
@@ -1413,6 +1440,19 @@ void test_kv_clamped(const TransformerModel& m16, const TransformerModel& m32) {
     m16.forward_cached(t, plain);
     m32.forward_cached(t, c32, &huge);
     CHECK(plain.clamped() == 0 && c32.clamped() == 0);
+    // Different lengths and nonzero offsets in a shared allocation. The unused capacity
+    // and the other sequences' saturated rows must never contribute to a count.
+    Hooks sat;
+    sat.add("blocks.0.attn.hook_v", [](const std::string&, Tensor& a) {
+        for (float& v : a.data) v = -65504.f;
+    });
+    KVBatch batch(3);
+    batch.reserve({8, 6, 4});
+    m16.forward_cached({t, {3, 4}, {1, 2, 3}}, batch, {nullptr, &sat, &sat});
+    const int64_t width = m16.layer_cfg(0).kv_heads() * m16.layer_cfg(0).head_dim();
+    CHECK(batch[0].clamped() == 0 && batch[1].clamped() == 2 * width && batch[2].clamped() == 3 * width);
+    m16.forward_cached({{1}, {4, 5}, {}}, batch, {&sat, nullptr, nullptr});
+    CHECK(batch[0].clamped() == width && batch[1].clamped() == 2 * width && batch[2].clamped() == 3 * width);
     GenerateOptions o;
     o.max_new_tokens = 2;
     int64_t got = -1;
@@ -2425,6 +2465,9 @@ void test_masks(const TransformerModel& m) {
     const Device dev = device();
     set_device(Device::Cpu);
     const Tensor want = m.forward(t, &fns);
+    // Cross query blocks, including windows starting in the prefix or the
+    // current segment. The reference hook still sees the full rectangle.
+    set_setting("cpu.causal_block_rows", 3);
     check_close(m.forward(t, &masks), want);
     CHECK(max_abs_diff(m.forward(t), want) > 0.f);
     {  // a pattern captured after the mask shows it
@@ -2523,6 +2566,7 @@ void test_masks(const TransformerModel& m) {
         set_device(here);
         check_close(r.logits[1], want_steer);
     });
+    reset_setting("cpu.causal_block_rows");
     // generate_batch with a mask for one sequence = generate() with it alone
     {
         GenerateOptions o;
@@ -2624,6 +2668,9 @@ void test_pattern_rows(const TransformerModel& m) {
     };
     set_device(Device::Cpu);
     check();
+    set_setting("cpu.causal_block_rows", 2);
+    check();
+    reset_setting("cpu.causal_block_rows");
     set_device(dev);
     if (m.gpu()) {
         detail::set_gpu_min_rows(1);

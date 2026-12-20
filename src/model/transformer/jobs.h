@@ -35,7 +35,16 @@ struct Job {
     // Activations to capture, each pass's rows of them (JobBatch::captured). Names of activations with the rows
     // first (not attn.hook_q, hook_k, hook_v or hook_pattern).
     std::set<std::string> captures{};
+    // For capture-only jobs on one layer: retain at most this many rows or one larger
+    // batch, delivering consecutive batches in item order on the calling thread.
+    int64_t ordered_capture_rows = 0;
 };
+
+// Each pass's next-token logits (pass, position, logits), in token order, borrowed
+// until the callback returns. The last position has no next token.
+using NextLogits = std::function<void(int64_t, int64_t, std::span<const float>)>;
+void run_ablation_baseline(const TransformerModel& m, const Tokens& tokens, ActivationCache& cache, NameFilter filter,
+                           const NextLogits& consume);
 
 // A batch as it ran, for the job's caller: its passes, where their rows are, and their captures.
 class JobBatch {
@@ -43,9 +52,8 @@ class JobBatch {
     int64_t size() const { return std::ssize(items_); }
     int64_t layer(int64_t s) const { return layers_[static_cast<size_t>(s)]; }  // where pass s started
     int64_t item(int64_t s) const { return items_[static_cast<size_t>(s)]; }
-    int64_t first(int64_t s) const;  // pass s's first row in the batch (Output::final_rows)
-    // Rows after the final norm unembedded (and softcapped), placed as this batch's passes were.
-    Tensor logits_from_final(const Tensor& normed) const;
+    // Output::final_rows of the equal-length ablation passes, projected in bounded tiles.
+    void next_logits(const Tensor& normed, const NextLogits& consume) const;
     // Pass s's captures (Job::captures: its rows, the first dimension).
     ActivationCache& captured(int64_t s) { return caches_[static_cast<size_t>(s)]; }
 
@@ -57,8 +65,8 @@ class JobBatch {
     std::vector<ActivationCache> caches_;
 };
 
-// Runs the job: done(batch, out) for each batch once it has run, batches in parallel (done too). `out` as
-// Job::output says (empty for none).
+// Runs the job: done(batch, out) for each batch once it has run, batches in parallel
+// (done too unless ordered_capture_rows). `out` as Job::output says (empty for none).
 void run_job(const TransformerModel& m, const Job& job, const std::function<void(JobBatch&, const Tensor& out)>& done);
 
 // Mean ablation and its reference passes can share the cost of starting the GPU.

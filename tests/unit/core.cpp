@@ -23,6 +23,17 @@ void test_rope_scaling() {
     });
     const detail::RopeTable plain = detail::rope_table(tiny()), dyn = detail::rope_table(c);
     CHECK(dyn.inv_freq == plain.inv_freq && dyn.factor == 1.f && dyn.max_len == 10);  // plain RoPE up to its limit
+    // Gapped batches use the rows' absolute positions, including repeats and reordering.
+    const std::vector<int64_t> pos{9, 0, 9, 2};
+    for (bool inverse : {false, true}) {
+        Tensor x({1, 4, 4}, 1.f), dense({1, 10, 4}, 1.f);
+        detail::apply_rope_(x, c, inverse, &pos);
+        detail::apply_rope_(dense, c, inverse);
+        for (int64_t r = 0; r < 4; ++r)
+            for (int64_t j = 0; j < 4; ++j) CHECK(x.data[4 * r + j] == dense.data[4 * pos[r] + j]);
+        const std::vector<int64_t> past{10, 0, 3, 1};
+        CHECK_THROWS(detail::apply_rope_(x, c, inverse, &past));
+    }
     const TransformerModel m = random_model(c, 7);
     ActivationCache cache;
     CHECK(m.run_with_cache(seq(10, 1), cache).shape == (Shape{10, 50}));

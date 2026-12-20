@@ -343,6 +343,13 @@ void test_fp16_kv(const TransformerModel& m16, const ModelConfig& cfg) {
         // 24 positions through up to 12 layers: more keys near an fp16 rounding boundary, each a step (~3e-4 of the
         // scale) where the two round differently.
         close_to(stack_rows(p2), want2, rel, std::max(of_scale, 5e-4));
+        if (device() == Device::Cpu) {
+            set_setting("cpu.causal_block_rows", 5);
+            c2.truncate(4);
+            p2.back() = m16.forward_cached(Tokens(t2.begin() + 4, t2.end()), c2);
+            reset_setting("cpu.causal_block_rows");
+            close_to(stack_rows(p2), want2, rel, std::max(of_scale, 5e-4));
+        }
     }
     // Over a long prefix the key / value heads go side by side on the CPU: the same bits as one after another, for
     // any thread count (forced here from one cached key).

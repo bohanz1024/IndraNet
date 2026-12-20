@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <mutex>
+#include <numeric>
 #include <stdexcept>
 
 #include "backend/backend.h"
@@ -12,11 +13,69 @@
 
 namespace tfi::detail {
 
-int64_t JobBatch::first(int64_t s) const { return rb_->offset.at(static_cast<size_t>(s)); }
-Tensor JobBatch::logits_from_final(const Tensor& normed) const { return m_->logits_from_final(normed, rb_); }
+namespace {
+
+// The original pass groups determine placement and CPU multiply choice even
+// when a smaller batching.logits_bytes or one long pass requires several tiles.
+int64_t ablation_rows(const TransformerModel& m) {
+    return std::max<int64_t>(1, (1 << 23) / m.cfg().vocab_size);  // 32 MiB or one wider row
+}
+
+void project_next(const TransformerModel& m, const RowBatch& rows, const Tensor& fin, const NextLogits& consume) {
+    const int64_t d = m.cfg().d_model, T = rows.len.front(), S = std::ssize(rows.len);
+    if (T < 2 || !std::ranges::all_of(rows.len, [T](int64_t n) { return n == T; }) || fin.shape != Shape{S * T, d})
+        throw std::logic_error("ablation: expected equal-length passes of at least two rows");
+    const int64_t per = std::max<int64_t>(1, ablation_rows(m) / (T - 1));
+    const int64_t limit = std::min(ablation_rows(m), logits_row_limit(m));
+    for (int64_t s0 = 0; s0 < S; s0 += per) {
+        // Flatten in pass order, skipping each pass's last position.
+        const int64_t total = std::min(per, S - s0) * (T - 1);
+        for (int64_t first = 0; first < total; first += limit) {
+            const int64_t n = std::min(limit, total - first);
+            Tensor x({n, d});
+            for (int64_t i = 0; i < n;) {
+                const int64_t s = s0 + (first + i) / (T - 1), t = (first + i) % (T - 1);
+                const int64_t count = std::min(n - i, T - 1 - t);
+                std::copy_n(fin.ptr() + (rows.offset[s] + t) * d, count * d, x.ptr() + i * d);
+                i += count;
+            }
+            const Tensor logits = project_logits(m, x, &rows, rows.whole ? T : total);
+            for (int64_t i = 0; i < n; ++i)
+                consume(s0 + (first + i) / (T - 1), (first + i) % (T - 1), logits.row_view(i));
+        }
+    }
+}
+
+}  // namespace
+
+void JobBatch::next_logits(const Tensor& normed, const NextLogits& consume) const {
+    if (!rb_) throw std::logic_error("next_logits: capture-only job");
+    project_next(*m_, *rb_, normed, consume);
+}
+
+void run_ablation_baseline(const TransformerModel& m, const Tokens& tokens, ActivationCache& cache, NameFilter filter,
+                           const NextLogits& consume) {
+    const int64_t T = std::ssize(tokens);
+    if (T <= std::min(ablation_rows(m), logits_row_limit(m))) {
+        const Tensor logits = m.run_with_cache(tokens, cache, std::move(filter));
+        for (int64_t t = 0; t < T - 1; ++t) consume(0, t, logits.row_view(t));
+        return;
+    }
+    // Keep single-pass placement and the usual final norm (including fused GPU
+    // execution), requesting only hook_final instead of the full vocabulary.
+    Segment s{.len = T, .tokens = &tokens, .captured = &cache};
+    s.pick.emplace();
+    Forward request{m, {&s, 1}, Output::logits};
+    request.kind = Forward::Kind::sequence;
+    request.capture = [&](const std::string& n) { return n == "hook_final" || !filter || filter(n); };
+    request.run();
+    const Tensor fin = std::move(cache.at("hook_final"));
+    cache.erase("hook_final");
+    project_next(m, request.rows, fin, consume);
+}
 
 void run_job(const TransformerModel& m, const Job& job, const std::function<void(JobBatch&, const Tensor& out)>& done) {
-    const Plan plan = plan_job(m, job.kind, job.items, job.rows);
+    Plan plan = plan_job(m, job.kind, job.items, job.rows);
     Weight selected;
     if (!job.logit_tokens.empty()) {
         if (job.output != Output::last_logits) throw std::logic_error("run_job: token selection requires last_logits");
@@ -36,19 +95,18 @@ void run_job(const TransformerModel& m, const Job& job, const std::function<void
     // batches, submit by block so concurrent batches can interleave their reads.
     const int threads = num_threads();
     const bool fuse = threads == 1 || std::ssize(plan.batches) <= threads;
-    parallel_for(std::ssize(plan.batches), [&](int64_t j) {
+    auto run = [&](int64_t j, JobBatch& out) {
         const PlanBatch& b = plan.batches[j];
-        JobBatch out;
         out.m_ = &m;
         out.items_ = b.items;
         out.layers_ = b.item_layers;
-        out.caches_.resize(b.items.size());
+        if (!job.captures.empty()) out.caches_.resize(b.items.size());
         std::vector<Segment> passes;
         passes.reserve(b.items.size());
         for (size_t i = 0; i < b.items.size(); ++i) {
             Segment& pass = passes.emplace_back(job.pass(b.item_layers[i], b.items[i]));
             pass.layer = b.item_layers[i];
-            pass.captured = &out.caches_[i];
+            if (!job.captures.empty()) pass.captured = &out.caches_[i];
             if (pass.len != job.rows(pass.layer, b.items[i]))
                 throw std::logic_error("run_job: a pass's rows differ from the job's");
         }
@@ -63,12 +121,17 @@ void run_job(const TransformerModel& m, const Job& job, const std::function<void
                     observed = Forward::observed(m, prefix, first);
                 });
                 for (const Segment& s : passes)
-                    if (s.start > observed->positions()) throw std::invalid_argument("run_job: prefix exceeds baseline");
+                    if (s.start > observed->positions())
+                        throw std::invalid_argument("run_job: prefix exceeds baseline");
                 rows.state.device = observed;
                 rows.fused = fuse;
             } else rows.state.host.push_back(prefix);
         }
         if (!job.captures.empty()) request.capture = [&](const std::string& n) { return job.captures.contains(n); };
+        if (job.ordered_capture_rows) {
+            request.run();
+            return;  // only the captures survive until done
+        }
         out.rb_ = &request.rows;
         if (job.logit_tokens.empty()) done(out, request.run());
         else {
@@ -76,7 +139,29 @@ void run_job(const TransformerModel& m, const Job& job, const std::function<void
             final_softcap_(m.cfg(), logits);
             done(out, logits);
         }
-    });
+    };
+    if (!job.ordered_capture_rows) {
+        parallel_for(std::ssize(plan.batches), [&](int64_t j) {
+            JobBatch out;
+            run(j, out);
+        });
+        return;
+    }
+    if (job.output != Output::none || job.items.size() != 1 || job.ordered_capture_rows < 0)
+        throw std::logic_error("run_job: ordered captures require one layer and no output");
+    // The planner packs consecutive references, then sorts by cost. Keep its
+    // placement and batch shapes, but put whole batches back in input order.
+    auto& batches = plan.batches;
+    std::ranges::sort(batches, {}, [](const PlanBatch& b) { return b.items.front(); });
+    for (int64_t j = 0; j < std::ssize(batches);) {
+        int64_t end = j + 1, rows = batches[j].rows;
+        while (end < std::ssize(batches) && rows + batches[end].rows <= job.ordered_capture_rows)
+            rows += batches[end++].rows;
+        std::vector<JobBatch> completed(end - j);
+        parallel_for(end - j, [&](int64_t i) { run(j + i, completed[i]); });
+        for (auto& batch : completed) done(batch, {});
+        j = end;
+    }
 }
 
 void prepare_ablation_jobs(const TransformerModel& m, int64_t T, const std::vector<Tokens>& reference) {
@@ -86,7 +171,7 @@ void prepare_ablation_jobs(const TransformerModel& m, int64_t T, const std::vect
     for (int64_t i = 0; i < L; ++i)
         for (int64_t h = 0; h < m.layer_cfg(i).n_heads; ++h) heads[i].push_back(h);
     std::vector<int64_t> refs(reference.size());
-    for (size_t n = 0; n < refs.size(); ++n) refs[n] = static_cast<int64_t>(n);
+    std::iota(refs.begin(), refs.end(), int64_t{0});
     plan_together(m, {{JobKind::ablation, heads}, {JobKind::ablation, {refs}}},
                   {[T](int64_t, int64_t) { return T; },
                    [&](int64_t, int64_t n) { return std::ssize(reference[n]); }});

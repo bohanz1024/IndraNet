@@ -44,6 +44,10 @@ inline Tensor unembed_cpu(const Tensor& x, const Weight& w, Unembed mode = Unemb
     return mode == Unembed::gemm ? linear_gemm(x, w) : linear(x, w);
 }
 
+// Project a tile as part of an original product of full_rows rows, including
+// the tail: preserve CPU direct vs GEMM, device placement and input precision.
+Tensor project_logits(const TransformerModel& m, const Tensor& normed, const RowBatch* batch, int64_t full_rows);
+
 // The enclosing pass owns submission and input precision (always FP32 for readouts and gradients).
 inline float* record_unembed(Gpu::Seq& seq, int src, int dst, int64_t rows, const Weight& w) {
     float* logits = seq.reserve(dst, rows * w.shape[0]);

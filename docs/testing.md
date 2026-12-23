@@ -92,8 +92,15 @@ the engine and CLI with make. The bindings tests run `make python` using the
 active interpreter and skip if CMake or nanobind is missing. The Hugging Face
 comparisons skip cases that require unavailable packages or model classes.
 
-The [C++ runner](../tests/unit/main.cpp) accepts five groups. Each has a
-corresponding source file in `tests/unit/`.
+The [program tests](../tests/unit/program.cpp) run in the core group on every
+build. They check invalid graphs, alternate legal schedules, hook order and
+the keys committed to the cache. To test the complete MLIR export and load
+path, [build the compiler](api.md#optional-offline-compiler), then run
+`python -m pytest python/tests/test_tfi.py -k offline_program`. These cases
+compare FP32 and FP16 cached decoding and exact and attribution patch effects.
+Set `TFI_COMPILER` to the executable path for a different build directory.
+
+The [C++ runner](../tests/unit/main.cpp) accepts five groups.
 
 | Group | Covers |
 |---|---|

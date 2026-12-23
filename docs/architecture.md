@@ -106,6 +106,60 @@ CMake picks up `.cpp` files in a layer's directory and one directory below it.
 It rejects sources at those depths outside the registered layers.
 `CMakeLists.txt` lists Objective-C++ sources such as `src/backend/metal/metal.mm` explicitly.
 
+## Transformer programs
+
+Previously, loading a checkpoint built tables of layer configurations, weight names
+and hook names. The CPU block and the GPU recorder each used the configurations
+to decide where to normalize, branch and add residuals. Both now consume one
+schedule bound at load time.
+
+```text
+Before
+  checkpoint → config and weights → CPU block logic or Metal recorder logic
+
+Now
+  checkpoint schema → decoder graph → optional MLIR compiler → .tfi file
+  load_program(weights, file) → verify file ─┐
+  load(weights) → decoder graph → specialize ┴→ bind → executable
+  generation / analysis / direct call → Forward → run_rows → executable → CPU or Metal
+```
+
+The [frontend](../src/model/transformer/frontend.cpp) describes the mathematics
+of each supported decoder as a graph. Each value has a stable index, input
+indices, a role, a type, a shape and any weight references. Row count and visible
+key count are separate dynamic dimensions. The graph records one residual entry
+per block, the final readout entry and the K/V outputs.
+
+The optional [offline compiler](../compiler/lowering.cpp) imports that graph
+into the [TFI dialect](../compiler/TFI.td) and verifies it before and after
+rewriting. It computes last uses, selects normalization and attention variants,
+groups sibling projections, combines a gate activation with its product and
+marks identities and contiguous head merges as aliases and views. Groups keep
+the original logical results. The [version 1 program](../src/model/transformer/program.h)
+stores the logical edges and these choices as JSON. Weights stay in the
+checkpoint. Only the compiler target links MLIR.
+
+The model layer accepts the existing decoder topology. The [verifier](../src/model/transformer/program.cpp)
+checks the resolved configuration, typed graph, weight shapes, entry points,
+K/V outputs, lifetimes and legal kernel choices before binding. A checkpoint
+with different weight values can use the same program if its schema matches.
+The ordinary constructor and `load` build the same representation in memory
+with the default schedule. See the [build and load example](api.md#optional-offline-compiler).
+
+[Binding](../src/model/transformer/binding.cpp) converts residual operations to
+steps over a small set of reusable tensor slots. Attention and MLP each retain
+their specialized kernels. The CPU executes the steps directly. The Metal
+recorder maps them to device buffers, can record a parallel MLP before attention,
+and retains its own projection, GLU and layout choices. Backward uses the bound
+block attributes and saved activations with the existing analytic derivatives.
+
+The executable is immutable. Binding maps logical roles to public hook names.
+Each call supplies its own edits, captures, cache state, placement and row plan.
+For example, editing a key changes both the key used in attention and the value
+written to the cache. A later call can use a different edit or none at all
+without recompiling. Layer Join, last-row pruning and FP16 retry stay in the
+runtime, where the request and the device are known.
+
 ## Transformer execution
 
 `TransformerModel` defines embeddings, blocks, normalization and unembedding. `detail::Forward`

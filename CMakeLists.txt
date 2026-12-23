@@ -24,6 +24,7 @@ else()
   set(tfi_tools_default OFF)
 endif()
 option(TFI_BUILD_TOOLS "Build indra, tfi_golden and tfi_tests" ${tfi_tools_default})
+option(TFI_BUILD_COMPILER "Build the offline tfi_compile tool (requires MLIR)" OFF)
 
 # The library's layers, lowest first (docs/architecture.md). A layer may use only the layers below it; tfi_deps_<layer>
 # lists them. The library is one archive of every layer; TFI_CHECK_LAYERS also builds each layer as a shared
@@ -135,6 +136,10 @@ if(TFI_BUILD_TOOLS)
     add_test(NAME layers COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_layers.py
              WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
   endif()
+endif()
+
+if(TFI_BUILD_COMPILER)
+  add_subdirectory(compiler)
 endif()
 
 # cmake --install: the library, its headers and a CMake package, so that other projects can

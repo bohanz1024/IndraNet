@@ -18,6 +18,11 @@ build/tfi_bench model.safetensors --device cpu --only forward_16,forward_64
 and runs the selected workloads on seeded inputs. `--json FILE` writes to the
 specified path. Create its parent directory first. Git ignores `bench-results/`.
 
+Add `--program model.tfi` to load a matching [offline program](../../docs/api.md#optional-offline-compiler).
+The `load` measurement includes reading and verifying the program. Compilation
+is a separate step. Use the same weights, device, precision, thread count
+and `--warmup` setting when comparing runs.
+
 Choose workloads that fit your model. The full suite includes a 1,024-token
 forward pass and analyses that use token IDs 50 and 60. Use `--only` or `--skip`
 with names from `--list`. The benchmark's `--quick` skips 128-token exact

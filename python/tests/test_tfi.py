@@ -1,6 +1,8 @@
 """The Python bindings (python/tfi): built with `make python`, checked against PyTorch and the engine's own
 invariants. Skipped when CMake or nanobind is missing."""
 import importlib.util
+import json
+import os
 import shutil
 import subprocess
 import sys
@@ -90,6 +92,60 @@ def test_forward_and_cache_match_pytorch(tfi, tmp_path, kw):
     assert sorted(part) == sorted(some)
     with pytest.raises(ValueError, match="no hook point named"):
         m.run_with_cache(TOKENS, names=["blocks.9.hook_resid_pre"])
+
+
+@pytest.fixture(scope="module")
+def compiler():
+    compiler = Path(os.environ.get("TFI_COMPILER", ROOT / "build" / "compiler" / "tfi_compile"))
+    if "TFI_COMPILER" not in os.environ and not compiler.is_file():
+        pytest.skip("build with TFI_BUILD_COMPILER=ON or set TFI_COMPILER")
+    return compiler
+
+
+@pytest.mark.parametrize("fp16", [False, True])
+def test_offline_program(tfi, compiler, tmp_path, fp16):
+    """The optional compiler should be the only process that needs MLIR."""
+    _, path = exported(tmp_path, qk_norm=True, n_kv_heads=2, layer_overrides={1: {"norm": "layernorm"}})
+    program = tmp_path / "decoder.tfi"
+    proc = subprocess.run([compiler, path, "-o", program, "--dump-mlir"], capture_output=True, text=True, check=True)
+    for op in ("tfi.project_group", "tfi.glu", "tfi.rms_norm", "tfi.layer_norm", "tfi.view"):
+        assert op in proc.stderr
+    original = program.read_bytes()
+    assert "hook_" not in proc.stderr and b"hook_" not in original
+    m = tfi.TransformerModel.load_program(str(path), str(program), fp16=fp16)
+    ref = tfi.TransformerModel.load(str(path), fp16=fp16)
+    assert m.hook_names() == ref.hook_names()
+    k = "blocks.1.attn.hook_k"
+    edits = {k: lambda x, name: x * 0.5}
+    for hooks in (None, edits, None):
+        actual, expected = tfi.KVCache(), tfi.KVCache()
+        for tokens in (TOKENS[:5], TOKENS[5:]):
+            np.testing.assert_array_equal(m.forward_cached(tokens, actual, hooks=hooks),
+                                          ref.forward_cached(tokens, expected, hooks=hooks))
+        np.testing.assert_array_equal(actual.keys(1), expected.keys(1))
+    for method in ("exact", "attribution"):
+        def effects(model):
+            return tfi.patch(model, TOKENS, CORRUPT, "heads", pos=-1, target=7, other=3, method=method)["effect"]
+        np.testing.assert_array_equal(effects(m), effects(ref))
+    assert program.read_bytes() == original
+    broken = json.loads(original)
+    broken["values"][-1]["kernel"] = "unsupported"
+    program.write_text(json.dumps(broken))
+    with pytest.raises((ValueError, RuntimeError), match="kernel"):
+        tfi.TransformerModel.load_program(str(path), str(program))
+
+
+def test_offline_program_checkpoint_mismatch(tfi, compiler, tmp_path):
+    _, path = exported(tmp_path)
+    original = path.read_bytes()
+    proc = subprocess.run([compiler, path, "-o", path], capture_output=True, text=True)
+    assert proc.returncode != 0 and "overwrite" in proc.stderr
+    assert path.read_bytes() == original
+    program = tmp_path / "decoder.tfi"
+    subprocess.run([compiler, path, "-o", program], check=True)
+    _, other = exported(tmp_path, name="other", layer_overrides={1: {"norm_eps": 0.02}})
+    with pytest.raises((ValueError, RuntimeError), match="configuration mismatch"):
+        tfi.TransformerModel.load_program(str(other), str(program))
 
 
 def test_metric_bounds(tfi):

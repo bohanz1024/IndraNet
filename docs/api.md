@@ -58,6 +58,37 @@ model = DecoderLM.from_preset("tiny").eval()
 export_model(model, "tiny.safetensors")
 ```
 
+### Optional offline compiler
+
+Use `tfi_compile` to save a reusable [transformer program](architecture.md#transformer-programs)
+for an exported checkpoint. The compiler needs matching MLIR and LLVM development
+files, including `mlir-tblgen`. This example uses MLIR 21.1.8. Point `MLIR_DIR`
+at the directory containing `MLIRConfig.cmake`.
+
+```bash
+cmake -S . -B build/compiler -DTFI_BUILD_COMPILER=ON \
+    -DMLIR_DIR=/path/to/llvm/lib/cmake/mlir
+cmake --build build/compiler --target tfi_compile --parallel
+build/compiler/tfi_compile tiny.safetensors -o tiny.tfi
+```
+
+Append `--dump-mlir` to print the rewritten graph to standard error. Keep
+the checkpoint for the weights. Load the program with either API.
+
+```cpp
+auto model = tfi::TransformerModel::load_program("tiny.safetensors", "tiny.tfi");
+```
+
+```python
+import tfi
+model = tfi.TransformerModel.load_program("tiny.safetensors", "tiny.tfi")
+```
+
+The optional precision argument works as in `load`. A mismatched checkpoint
+or unsupported program raises an error. Reuse the loaded model across analyses
+with different hooks, caches and output selections. Both loaders work without
+MLIR installed on the machine running the model.
+
 ## C++ API
 
 Save this as `app.cpp` next to the example checkpoint. The first pass captures

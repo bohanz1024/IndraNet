@@ -3,7 +3,7 @@
 // Build it with `make bench` from the repository root.
 //
 //   build/tfi_bench MODEL [--fp16 | --fp32] [--device cpu|both|gpu] [--threads N] [--only a,b] [--skip a,b]
-//                   [--quick] [--warmup] [--json FILE]
+//                   [--quick] [--warmup] [--program MODEL.tfi] [--json FILE]
 //
 // Each workload prints one line (milliseconds; a mean over its repeats); --json also writes every result with the
 // model's shape and the settings. Tokens are random (seeded), so results don't depend on a tokenizer. Workloads run in
@@ -32,6 +32,7 @@
 #include "tfi/batch.h"
 #include "tfi/device.h"
 #include "tfi/generate.h"
+#include "tfi/json.h"
 #include "tfi/transformer.h"
 
 using namespace tfi;
@@ -296,16 +297,6 @@ std::set<std::string> split_names(const std::string& s) {
     return out;
 }
 
-std::string json_str(const std::string& s) {
-    std::string o = "\"";
-    for (char c : s) {
-        if (c == '"' || c == '\\') o += '\\';
-        if (static_cast<unsigned char>(c) < 0x20) o += std::format("\\u{:04x}", static_cast<int>(c));
-        else o += c;
-    }
-    return o + "\"";
-}
-
 std::string machine_name() {
 #ifdef __APPLE__
     char buf[256] = {};
@@ -317,7 +308,7 @@ std::string machine_name() {
 
 const char* kUsage =
     "usage: tfi_bench MODEL [--fp16 | --fp32] [--device cpu|both|gpu] [--threads N]\n"
-    "                 [--only a,b] [--skip a,b] [--quick] [--warmup] [--json FILE]\n"
+    "                 [--only a,b] [--skip a,b] [--quick] [--warmup] [--program MODEL.tfi] [--json FILE]\n"
     "       tfi_bench --list\n"
     "Times the engine's main workloads on one model (random tokens). --quick leaves out the slowest\n"
     "(exact patching of 128 tokens, ablation); --warmup runs each workload but the cold ones once untimed first;\n"
@@ -337,7 +328,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     try {
-        std::string model, json, device = "both";
+        std::string model, program, json, device = "both";
         std::set<std::string> only, skip;
         bool fp16 = false, fp32 = false, quick = false, warmup = false;
         for (size_t i = 0; i < args.size(); ++i) {
@@ -355,6 +346,7 @@ int main(int argc, char** argv) {
             else if (a == "--only") only = split_names(value());
             else if (a == "--skip") skip = split_names(value());
             else if (a == "--json") json = value();
+            else if (a == "--program") program = value();
             else if (a.starts_with("--")) throw std::invalid_argument("unknown option " + a);
             else if (model.empty()) model = a;
             else throw std::invalid_argument("more than one model given: " + a);
@@ -378,7 +370,9 @@ int main(int argc, char** argv) {
             results.push_back(std::move(r));
         };
         const Clock::time_point t0 = Clock::now();
-        const TransformerModel m = TransformerModel::load(model, fp16 ? WeightFormat::fp16 : WeightFormat::fp32);
+        const auto format = fp16 ? WeightFormat::fp16 : WeightFormat::fp32;
+        const TransformerModel m = program.empty() ? TransformerModel::load(model, format)
+                                                    : TransformerModel::load_program(model, program, format);
         record({"load", ms_since(t0), 1, "run", ms_since(t0)});
         std::printf("# %s: %lld layers, d_model %lld, %.2fB parameters, %s weights, device %s, %d threads, %s\n",
                     model.c_str(), static_cast<long long>(m.cfg().n_layers), static_cast<long long>(m.cfg().d_model),
@@ -399,15 +393,17 @@ int main(int argc, char** argv) {
         if (!json.empty()) {
             std::ofstream f(json);
             if (!f) throw std::runtime_error("can't write " + json);
-            f << "{\n  \"model\": " << json_str(model) << ",\n  \"layers\": " << m.cfg().n_layers
+            f << "{\n  \"model\": " << json::quote(model);
+            if (!program.empty()) f << ",\n  \"program\": " << json::quote(program);
+            f << ",\n  \"layers\": " << m.cfg().n_layers
               << ",\n  \"d_model\": " << m.cfg().d_model << ",\n  \"parameters\": " << m.num_parameters()
-              << ",\n  \"weights\": " << json_str(fp16 ? "fp16" : "float32") << ",\n  \"device\": " << json_str(device)
-              << ",\n  \"threads\": " << num_threads() << ",\n  \"machine\": " << json_str(machine_name())
+              << ",\n  \"weights\": " << json::quote(fp16 ? "fp16" : "float32") << ",\n  \"device\": " << json::quote(device)
+              << ",\n  \"threads\": " << num_threads() << ",\n  \"machine\": " << json::quote(machine_name())
               << ",\n  \"results\": [\n";
             for (size_t i = 0; i < results.size(); ++i) {
                 const Result& r = results[i];
-                f << "    {\"name\": " << json_str(r.name) << ", \"ms\": " << std::format("{:.3f}", r.ms)
-                  << ", \"repeats\": " << r.repeats << ", \"per\": " << json_str(r.per)
+                f << "    {\"name\": " << json::quote(r.name) << ", \"ms\": " << std::format("{:.3f}", r.ms)
+                  << ", \"repeats\": " << r.repeats << ", \"per\": " << json::quote(r.per)
                   << ", \"per_ms\": " << std::format("{:.3f}", r.per_ms) << "}" << (i + 1 < results.size() ? "," : "")
                   << "\n";
             }

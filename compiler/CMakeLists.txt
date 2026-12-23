@@ -1,0 +1,20 @@
+# MLIR and LLVM are private to the offline tool. The runtime reads portable programs.
+find_package(MLIR CONFIG REQUIRED)
+list(APPEND CMAKE_MODULE_PATH "${MLIR_CMAKE_DIR}" "${LLVM_CMAKE_DIR}")
+include(AddMLIR)
+set(LLVM_TARGET_DEFINITIONS TFI.td)
+include_directories(SYSTEM ${LLVM_INCLUDE_DIRS} ${MLIR_INCLUDE_DIRS})
+mlir_tablegen(TFIOps.h.inc -gen-op-decls)
+mlir_tablegen(TFIOps.cpp.inc -gen-op-defs)
+add_custom_target(tfi_ops DEPENDS ${TABLEGEN_OUTPUT})
+
+add_executable(tfi_compile compile.cpp lowering.cpp)
+add_dependencies(tfi_compile tfi_ops)
+target_include_directories(tfi_compile PRIVATE ../src)
+target_include_directories(tfi_compile SYSTEM PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
+target_link_libraries(tfi_compile PRIVATE tfi MLIRIR)
+target_compile_options(tfi_compile PRIVATE -Wall -Wextra)
+# Keep the SDK search path on installs that link the shared LLVM library.
+set_target_properties(tfi_compile PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+                                           INSTALL_RPATH "${LLVM_LIBRARY_DIRS}")
+install(TARGETS tfi_compile RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})

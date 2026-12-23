@@ -560,6 +560,13 @@ NB_MODULE(_tfi, mod) {
                 return TransformerModel::load(path, fp16 ? WeightFormat::fp16 : WeightFormat::fp32);
             },
             "path"_a, "fp16"_a = false, "Load a model; fp16 keeps the matrices in half precision (half the memory).")
+        .def_static(
+            "load_program",
+            [](const std::string& path, const std::string& program, bool fp16) {
+                nb::gil_scoped_release release;
+                return TransformerModel::load_program(path, program, fp16 ? WeightFormat::fp16 : WeightFormat::fp32);
+            },
+            "path"_a, "program"_a, "fp16"_a = false, "Load weights with a verified offline TFI program.")
         .def_prop_ro("n_layers", [](const TransformerModel& m) { return m.cfg().n_layers; })
         .def_prop_ro("d_model", [](const TransformerModel& m) { return m.cfg().d_model; })
         .def_prop_ro("vocab_size", [](const TransformerModel& m) { return m.cfg().vocab_size; })

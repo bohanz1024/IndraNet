@@ -6,8 +6,8 @@
 #include <format>
 #include <string_view>
 
+#include "model/transformer/binding.h"
 #include "model/transformer/execution.h"
-#include "model/transformer/impl.h"
 #include "model/transformer/placement.h"
 #include "support/half.h"
 #include "support/settings.h"
@@ -103,9 +103,9 @@ void KVCache::invalidate(int64_t pos, int64_t layer) {
 void KVCache::shapes(const TransformerModel& m) {
     if (!k_.empty()) return;
     for (int64_t l = 0; l < m.cfg().n_layers; ++l) {
-        const ModelConfig& c = m.layer_cfg(l);
-        k_.push_back(Store{.H = c.kv_heads(), .D = c.head_dim()});
-        v_.push_back(Store{.H = c.kv_heads(), .D = c.head_dim()});
+        const auto& b = detail::block_program(m, l);
+        k_.push_back(Store{.H = b.kv_heads, .D = b.width});
+        v_.push_back(Store{.H = b.kv_heads, .D = b.width});
     }
 }
 
@@ -265,7 +265,7 @@ void TransformerModel::check_cache(const KVCache& cache) const {
     if (cache.len_) {  // the cache must be this model's: a tensor per layer, each with the layer's heads
         bool ok = std::ssize(cache.k_) == L;
         for (int64_t l = 0; ok && l < L; ++l)
-            ok = cache.k_[l].H == layer_cfgs_[l].kv_heads() && cache.k_[l].D == layer_cfgs_[l].head_dim();
+            ok = cache.k_[l].H == program_->blocks[l].kv_heads && cache.k_[l].D == program_->blocks[l].width;
         if (!ok) throw std::invalid_argument("forward_cached: the cache holds another model's keys and values");
     }
     // fp16 values for a model with fp16 weights; a cache keeps the precision of its first step.

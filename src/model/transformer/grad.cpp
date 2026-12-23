@@ -9,8 +9,8 @@
 #include <format>
 #include <stdexcept>
 
+#include "model/transformer/binding.h"
 #include "model/transformer/execution.h"
-#include "model/transformer/impl.h"
 #include "model/transformer/ops.h"
 #include "model/transformer/placement.h"
 #include "support/parallel.h"
@@ -94,9 +94,10 @@ static void add_from(Tensor& dst, int64_t g, const Tensor& src) {
 AttentionGrads attention_backward(const TransformerModel& m, int64_t layer, const Tensor& dz, const Tensor& q,
                                   const Tensor& k, const Tensor& v, const Tensor& P, const Tensor* q0,
                                   const Tensor* k0) {
-    const ModelConfig& c = m.layer_cfg(layer);
+    const auto& code = detail::block_program(m, layer);
+    const auto& c = code.config;
     const std::string p = layer_prefix(layer) + "attn.";
-    const int64_t H = c.n_heads, Hkv = c.kv_heads(), D = c.head_dim(), rep = H / Hkv, T = q.shape[1];
+    const int64_t H = code.heads, Hkv = code.kv_heads, D = code.width, rep = H / Hkv, T = q.shape[1];
     const float scale = static_cast<float>(c.attn_scale ? *c.attn_scale : 1.0 / std::sqrt(double(D)));
     Tensor dq({H, T, D}), dk({Hkv, T, D}), dv({Hkv, T, D}), dP({H, T, T});
     for (int64_t h = 0; h < H; ++h) {
@@ -142,11 +143,11 @@ AttentionGrads attention_backward(const TransformerModel& m, int64_t layer, cons
     r.q = dq;
     r.k = dk;
     r.v = dv;
-    if (c.rope()) {
+    if (code.rotary) {
         apply_rope_(dq, c, /*inverse=*/true);
         apply_rope_(dk, c, /*inverse=*/true);
     }
-    if (c.qk_norm) {
+    if (code.qk_norm) {
         if (!q0 || !k0) throw std::logic_error("attention_backward: qk_norm needs the projections before the norm");
         ModelConfig qc = c;
         if (!qc.has_norm()) qc.norm = "rmsnorm";
@@ -192,16 +193,16 @@ struct Backward {
 
     // dL/d(attention input) from dL/d(attention output before any sandwich norm), (T, d_model).
     Tensor attention(int64_t layer, const Tensor& dout) const {
-        const ModelConfig& c = m.layer_cfg(layer);
+        const auto& code = detail::block_program(m, layer);
         const std::string p = layer_prefix(layer) + "attn.";
         const Tensor& q = act(p + "hook_q");  // (H, T, D)
-        const int64_t H = c.n_heads, Hkv = c.kv_heads(), D = c.head_dim(), T = q.shape[1];
+        const int64_t H = code.heads, Hkv = code.kv_heads, D = code.width, T = q.shape[1];
 
         Tensor dz = linear_backward(dout, m.weight(p + "o_proj.weight"));  // (T, H*D)
         if (copies == 1) report(p + "hook_z", dz.reshape({T, H, D}));
         Tensor q0, k0;  // the projections before qk_norm
         const Tensor& x = act(layer_prefix(layer) + "hook_attn_in");
-        if (c.qk_norm) {
+        if (code.qk_norm) {
             q0 = detail::split_heads(linear(x, m.weight(p + "q_proj.weight"), m.weight_or_null(p + "q_proj.bias")), H,
                                      D);
             k0 = detail::split_heads(linear(x, m.weight(p + "k_proj.weight"), m.weight_or_null(p + "k_proj.bias")), Hkv,
@@ -236,16 +237,16 @@ struct Backward {
 
     // dL/d(MLP input) from dL/d(MLP output before any sandwich norm).
     Tensor mlp(int64_t layer, const Tensor& dout) const {
-        const ModelConfig& c = m.layer_cfg(layer);
+        const auto& code = detail::block_program(m, layer);
         const std::string p = layer_prefix(layer) + "mlp.";
-        const std::string fn = c.mlp_activation();
+        const auto& fn = code.activation;
         Tensor dpost = linear_backward(dout, m.weight(p + "down.weight"));
         report(p + "hook_post", dpost);
         const Tensor& pre = act(p + "hook_pre");
         Tensor dact = pre;
         detail::activation_grad_(dact, fn);
         dact = stacked(std::move(dact));
-        if (c.plain_mlp()) {
+        if (!code.gated) {
             Tensor dpre = mul(dpost, dact);
             report(p + "hook_pre", dpre);
             return linear_backward(dpre, m.weight(p + "up.weight"));
@@ -266,8 +267,9 @@ struct Backward {
 
     // Sandwich norms sit after each sublayer: map dL/d(normed output) back to the raw output.
     Tensor sandwich_attn(int64_t layer, const Tensor& g) const {
-        const ModelConfig& c = m.layer_cfg(layer);
-        if (!c.sandwich_norm()) return g;
+        const auto& code = detail::block_program(m, layer);
+        const auto& c = code.config;
+        if (!code.sandwich) return g;
         const std::string p = layer_prefix(layer) + "attn.";
         const Tensor& z = act(p + "hook_z");
         const int64_t T = z.shape[0];
@@ -276,8 +278,9 @@ struct Backward {
         return norm_bwd(layer_prefix(layer) + "ln1_post", c, raw, g);
     }
     Tensor sandwich_mlp(int64_t layer, const Tensor& g) const {
-        const ModelConfig& c = m.layer_cfg(layer);
-        if (!c.sandwich_norm()) return g;
+        const auto& code = detail::block_program(m, layer);
+        const auto& c = code.config;
+        if (!code.sandwich) return g;
         const std::string p = layer_prefix(layer) + "mlp.";
         const Tensor raw = linear(act(p + "hook_post"), m.weight(p + "down.weight"), m.weight_or_null(p + "down.bias"));
         return norm_bwd(layer_prefix(layer) + "ln2_post", c, raw, g);
@@ -285,9 +288,10 @@ struct Backward {
 
     // dL/d(hook_resid_pre) from dL/d(hook_resid_post), mirroring TransformerModel::block.
     Tensor block(int64_t layer, const Tensor& g_post) const {
-        const ModelConfig& c = m.layer_cfg(layer);
+        const auto& code = detail::block_program(m, layer);
+        const auto& c = code.config;
         const std::string p = layer_prefix(layer);
-        const bool post = c.post_norm();
+        const bool post = code.post;
         const Tensor& x = act(p + "hook_resid_pre");
         report(p + "hook_resid_post", g_post);
 
@@ -304,9 +308,9 @@ struct Backward {
             return d_in;
         };
 
-        if (c.parallel_residual) {  // mid = x + attn(ln1 x); out = mid + mlp(ln2 x)
+        if (code.parallel) {        // mid = x + attn(ln1 x); out = mid + mlp(ln2 x)
             Tensor g_x = g_post;    // copy: g_mid is g_post, and g_x accumulates every path
-            if (c.has_mlp()) add_(g_x, norm_bwd(p + "ln2", c, x, mlp_branch(g_post)));
+            if (code.hidden) add_(g_x, norm_bwd(p + "ln2", c, x, mlp_branch(g_post)));
             report(p + "hook_resid_mid", g_post);
             const Tensor d_attn_in = attn_branch(g_post);
             add_(g_x, post ? d_attn_in : norm_bwd(p + "ln1", c, x, d_attn_in));
@@ -316,7 +320,7 @@ struct Backward {
 
         const Tensor& mid = act(p + "hook_resid_mid");
         Tensor g_mid = g_post;
-        if (c.has_mlp()) {
+        if (code.hidden) {
             Tensor g_raw = g_post;  // gradient of mid + mlp_out
             if (post) g_raw = norm_bwd(p + "ln2", c, add(mid, act(p + "hook_mlp_out")), g_post);
             const Tensor d_mlp_in = mlp_branch(g_raw);
@@ -364,11 +368,11 @@ Tensor detail::gradient_pass(const TransformerModel& m, const Tokens& tokens,
     }
     bw.report("hook_final", g);
     const int64_t L = cfg.n_layers;
-    if (!cfg.post_norm())
+    if (Executable::get(m).final_norm)
         g = norm_backward(m, "ln_final", cfg, cache.at(layer_prefix(L - 1) + "hook_resid_post"), g);
     for (int64_t i = L - 1; i >= 0; --i) g = bw.block(i, g);
     bw.report("hook_embed", g);
-    if (cfg.embedding_positional()) bw.report("hook_pos_embed", g);
+    if (Executable::get(m).position) bw.report("hook_pos_embed", g);
     if (acts) *acts = std::move(cache);
     return logits;
 }

@@ -32,6 +32,7 @@ struct Value {
     const std::string& as_string() const;
 };
 
+std::string quote(const std::string& s);
 Value parse(const std::string& text);
 
 }  // namespace tfi::json

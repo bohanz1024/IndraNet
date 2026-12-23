@@ -7,6 +7,16 @@
 
 namespace tfi::json {
 
+std::string quote(const std::string& s) {
+    std::string out = "\"";
+    for (const char ch : s) {
+        if (ch == '"' || ch == '\\') out += '\\', out += ch;
+        else if (static_cast<unsigned char>(ch) < 0x20) out += std::format("\\u{:04x}", static_cast<unsigned char>(ch));
+        else out += ch;
+    }
+    return out + "\"";
+}
+
 const Value* Value::find(const std::string& key) const {
     if (type != Type::Object) return nullptr;
     for (size_t i = 0; i < keys.size(); ++i)

@@ -23,6 +23,8 @@
 namespace tfi {
 
 namespace detail {
+struct Executable;
+struct Program;
 struct Forward;        // internal (src/model/transformer/execution.h)
 struct RowBatch;       // internal (src/model/transformer/ops.h)
 struct GradientOptions;  // internal (src/model/transformer/ops.h)
@@ -326,8 +328,12 @@ class TransformerModel {
     // read, so the float32 copy of the whole model never exists.
     static TransformerModel load(const std::string& path, WeightFormat format = WeightFormat::fp32);
 
+    // Load the same weights and metadata with a verified offline transformer program.
+    static TransformerModel load_program(const std::string& path, const std::string& program,
+                                         WeightFormat format = WeightFormat::fp32);
+
     const ModelConfig& cfg() const { return cfg_; }
-    const ModelConfig& layer_cfg(int64_t layer) const { return layer_cfgs_.at(layer); }
+    const ModelConfig& layer_cfg(int64_t layer) const;
 
     // Logits (T, vocab) for one sequence, or with last_only just the last row's, (1, vocab): the other rows are not
     // unembedded (hook_final still sees every row). Hooks may read or overwrite activations.
@@ -496,19 +502,15 @@ class TransformerModel {
 
   private:
     friend struct detail::Forward;
-    TransformerModel(ModelConfig cfg, std::map<std::string, Weight> weights, WeightFormat format);
-    void check_shapes();
+    friend struct detail::Executable;
+    TransformerModel(ModelConfig cfg, std::map<std::string, Weight> weights, WeightFormat format,
+                     const detail::Program* program);
+    static TransformerModel load_weights(const std::string& path, WeightFormat format, const detail::Program* program);
+    void bind_program(const detail::Program* program);
 
     ModelConfig cfg_;
-    std::vector<ModelConfig> layer_cfgs_;
-    // Every block's hook point names ("blocks.3.hook_resid_pre", ...; impl.h's HookPoint order), built
-    // once: each pass names them all, and building them each time cost a decoding step of a small model
-    // several percent.
-    std::vector<std::string> hook_names_;
+    std::shared_ptr<const detail::Executable> program_;
     const std::string& hook_name(int64_t layer, int point) const;
-    // The same for each block's parameters' names ("blocks.3.attn.q_proj.weight" and ".bias"; impl.h's
-    // Param order), which the passes look up by name.
-    std::vector<std::string> param_names_;
     const std::string& param_name(int64_t layer, int param, bool bias = false) const;
     // norm() with its weight and bias tensors' names.
     Tensor norm_named(const std::string& weight_name, const std::string& bias_name, const ModelConfig& c,
@@ -519,7 +521,7 @@ class TransformerModel {
     std::vector<int64_t> eos_;
     std::shared_ptr<detail::TokenizerSlot> tokenizer_;
     mutable detail::GpuSlot gpu_;
-    double block_weights_ = 0;  // the 2-D weights of all blocks, counted once (check_shapes)
+    double block_weights_ = 0;  // the 2-D weights of all blocks, counted once (bind_program)
 
     // Attention with o_proj; with `keep`, o_proj and the result only for those rows (in that order).
     Tensor attention(int64_t layer, const Tensor& x, const Hooks* hooks, const detail::RowBatch* batch,

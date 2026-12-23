@@ -6,6 +6,7 @@
 #include <concepts>
 #include <cstdlib>
 #include <format>
+#include <fstream>
 #include <limits>
 #include <mutex>
 #include <numbers>
@@ -15,12 +16,13 @@
 #include <unistd.h>
 
 #include "backend/backend.h"
-#include "model/transformer/impl.h"
+#include "model/transformer/binding.h"
 #include "model/transformer/ops.h"
 #include "model/transformer/placement.h"
+#include "model/transformer/program.h"
 #include "support/half.h"
-#include "support/settings.h"
 #include "support/parallel.h"
+#include "support/settings.h"
 #include "support/vmath.h"
 #include "tfi/device.h"
 #include "tfi/safetensors.h"
@@ -40,20 +42,29 @@ constexpr double kSqrtHalf = std::numbers::sqrt2 / 2;  // exact: halving a doubl
 
 namespace detail {
 
-void activate_(Tensor& t, const std::string& act) {
+void activate_(Tensor& t, const std::string& act, const Tensor* up) {
+    auto apply = [&](auto fn) {
+        if (up) {
+            if (up->shape != t.shape || up->numel() != t.numel())
+                throw std::invalid_argument("GLU: gate and up projections must have the same shape");
+            for (int64_t i = 0; i < t.numel(); ++i) t.data[i] = fn(t.data[i]) * up->data[i];
+        } else {
+            for (float& v : t.data) v = fn(v);
+        }
+    };
     if (act == "relu") {
-        for (float& v : t.data) v = v > 0 ? v : 0.f;
+        apply([](float v) { return v > 0 ? v : 0.f; });
     } else if (act == "gelu") {
-        for (float& v : t.data) v = 0.5f * v * (1.f + vm::erf(v * float(kSqrtHalf)));
+        apply([](float v) { return 0.5f * v * (1.f + vm::erf(v * float(kSqrtHalf))); });
     } else if (act == "gelu_tanh") {
         const float k = std::sqrt(2.f / float(kPi));
-        for (float& v : t.data) v = 0.5f * v * (1.f + vm::tanh(k * (v + 0.044715f * v * v * v)));
+        apply([k](float v) { return 0.5f * v * (1.f + vm::tanh(k * (v + 0.044715f * v * v * v))); });
     } else if (act == "silu") {
-        for (float& v : t.data) v = v / (1.f + vm::exp(-v));
+        apply([](float v) { return v / (1.f + vm::exp(-v)); });
     } else if (act == "tanh") {
-        for (float& v : t.data) v = vm::tanh(v);
+        apply([](float v) { return vm::tanh(v); });
     } else if (act == "relu2") {
-        for (float& v : t.data) v = v > 0 ? v * v : 0.f;
+        apply([](float v) { return v > 0 ? v * v : 0.f; });
     } else {
         throw std::runtime_error("unsupported activation " + act);
     }
@@ -305,94 +316,29 @@ TransformerModel::TransformerModel(ModelConfig cfg, std::map<std::string, Tensor
     : cfg_(std::move(cfg)), format_(format) {
     for (auto it = weights.begin(); it != weights.end(); it = weights.erase(it))
         w_.emplace(it->first, make_weight(std::move(it->second), format));
-    check_shapes();
+    bind_program(nullptr);
 }
 
-TransformerModel::TransformerModel(ModelConfig cfg, std::map<std::string, Weight> weights, WeightFormat format)
+TransformerModel::TransformerModel(ModelConfig cfg, std::map<std::string, Weight> weights, WeightFormat format,
+                                   const detail::Program* program)
     : cfg_(std::move(cfg)), format_(format), w_(std::move(weights)) {
-    check_shapes();
-}
-
-void TransformerModel::check_shapes() {
-    (void)detail::knob(detail::Knob::threads);  // reads the settings' files here, so that a bad one is an error now
-    cfg_.validate();
-    if (cfg_.d_mlp == 0) cfg_.d_mlp.reset();  // same default-width sentinel as in JSON
-    for (const auto& [name, w] : w_)
-        if (w.dim() == 2 && name.starts_with("blocks.")) block_weights_ += static_cast<double>(w.numel());
-    for (int64_t i = 0; i < cfg_.n_layers; ++i) layer_cfgs_.push_back(cfg_.layer_config(i));
-    for (int64_t i = 0; i < cfg_.n_layers; ++i)
-        for (const char* suffix : kHookSuffix) hook_names_.push_back(layer_prefix(i) + suffix);
-    for (int64_t i = 0; i < cfg_.n_layers; ++i)
-        for (const char* param : kParamPrefix) {
-            param_names_.push_back(layer_prefix(i) + param + ".weight");
-            param_names_.push_back(layer_prefix(i) + param + ".bias");
-        }
-    // Every weight the forward pass reads must exist with the shape the config implies (as
-    // indranet's modules create them); nothing is read unchecked later.
-    auto expect = [&](const std::string& name, const Shape& s) {
-        const Weight* w = weight_or_null(name);
-        if (!w) throw std::runtime_error(std::format("model file is missing tensor '{}'", name));
-        if (w->shape != s)
-            throw std::runtime_error(
-                std::format("{} has shape {}, config says {}", name, shape_str(w->shape), shape_str(s)));
-    };
-    // Exactly the biases the config names (bias: all, none or its parts): a bias it doesn't name would
-    // otherwise be used unannounced, since the passes take every bias tensor present.
-    auto expect_bias = [&](const std::string& name, int64_t n, bool declared, const ModelConfig& c, const char* part) {
-        if (declared) expect(name, {n});
-        else if (weight_or_null(name))
-            throw std::runtime_error(std::format("model file has {}, but the config's bias ({}) doesn't include '{}'",
-                                                 name, c.bias.str(), part));
-    };
-    auto expect_norm = [&](const std::string& prefix, const ModelConfig& c, int64_t dim) {
-        if (!c.has_norm()) return;
-        expect(prefix + ".weight", {dim});
-        expect_bias(prefix + ".bias", dim, c.layernorm() && c.bias.has("norm"), c, "norm");
-    };
-    auto expect_linear = [&](const std::string& prefix, const ModelConfig& c, int64_t out, int64_t in,
-                             const char* part) {
-        expect(prefix + ".weight", {out, in});
-        expect_bias(prefix + ".bias", out, c.bias.has(part), c, part);
-    };
-    const int64_t d = cfg_.d_model;
-    expect("embed.weight", {cfg_.vocab_size, d});
-    if (!cfg_.tie_embeddings) expect("unembed.weight", {cfg_.vocab_size, d});
-    else if (weight_or_null("unembed.weight")) expect("unembed.weight", {cfg_.vocab_size, d});
-    if (cfg_.learned_positions()) expect("pos_embed.weight", {cfg_.max_seq_len, d});
-    for (int64_t i = 0; i < cfg_.n_layers; ++i) {
-        const ModelConfig& c = layer_cfgs_[i];
-        const std::string p = layer_prefix(i);
-        const int64_t H = c.n_heads, Hkv = c.kv_heads(), D = c.head_dim();
-        expect_norm(p + "ln1", c, d);
-        expect_linear(p + "attn.q_proj", c, H * D, d, "qkv");
-        expect_linear(p + "attn.k_proj", c, Hkv * D, d, "qkv");
-        expect_linear(p + "attn.v_proj", c, Hkv * D, d, "qkv");
-        expect_linear(p + "attn.o_proj", c, d, H * D, "o");
-        if (c.qk_norm) {
-            ModelConfig qc = c;
-            if (!qc.has_norm()) qc.norm = "rmsnorm";
-            expect_norm(p + "attn.q_norm", qc, D);
-            expect_norm(p + "attn.k_norm", qc, D);
-        }
-        if (c.sandwich_norm()) expect_norm(p + "ln1_post", c, d);
-        if (c.has_mlp()) {
-            const bool gated = !c.plain_mlp();
-            int64_t d_mlp = c.d_mlp ? *c.d_mlp : 4 * d;
-            if (gated && !c.d_mlp) {  // 8/3 d_model rounded up, as indranet's gated MLPs
-                const int64_t base = static_cast<int64_t>(8.0 * double(d) / 3.0), mult = c.mlp_multiple_of;
-                d_mlp = mult * ((base + mult - 1) / mult);
-            }
-            if (gated) expect_linear(p + "mlp.gate", c, d_mlp, d, "mlp");
-            expect_linear(p + "mlp.up", c, d_mlp, d, "mlp");
-            expect_linear(p + "mlp.down", c, d, d_mlp, "mlp");
-            expect_norm(p + "ln2", c, d);
-            if (c.sandwich_norm()) expect_norm(p + "ln2_post", c, d);
-        }
-    }
-    if (!cfg_.post_norm()) expect_norm("ln_final", cfg_, d);
+    bind_program(program);
 }
 
 TransformerModel TransformerModel::load(const std::string& path, WeightFormat format) {
+    return load_weights(path, format, nullptr);
+}
+
+TransformerModel TransformerModel::load_program(const std::string& path, const std::string& program,
+                                                WeightFormat format) {
+    std::ifstream f(program, std::ios::binary);
+    if (!f) throw std::runtime_error("cannot open " + program);
+    const auto p = detail::parse_program(std::string(std::istreambuf_iterator<char>(f), {}));
+    return load_weights(path, format, &p);
+}
+
+TransformerModel TransformerModel::load_weights(const std::string& path, WeightFormat format,
+                                                const detail::Program* program) {
     std::map<std::string, Weight> weights;
     const size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
     // Each 2-D tensor goes from the file straight into its weight's storage: read as it is when the file
@@ -444,7 +390,7 @@ TransformerModel TransformerModel::load(const std::string& path, WeightFormat fo
     auto it = st.metadata.find("config");
     if (it == st.metadata.end())
         throw std::runtime_error(path + " has no IndraNet model config; export it with indranet.export.export_model");
-    TransformerModel m(ModelConfig::from_json(it->second), std::move(weights), format);
+    TransformerModel m(ModelConfig::from_json(it->second), std::move(weights), format, program);
     auto v = st.metadata.find("vocab");
     if (v != st.metadata.end()) {
         std::vector<std::string> vocab;
@@ -563,15 +509,11 @@ const Weight& TransformerModel::weight(const std::string& name) const {
     return *t;
 }
 
-const Weight& TransformerModel::unembed() const {
-    if (const Weight* u = weight_or_null("unembed.weight")) return *u;
-    if (!cfg_.tie_embeddings) throw std::runtime_error("model file is missing tensor 'unembed.weight'");
-    return weight("embed.weight");
-}
+const Weight& TransformerModel::unembed() const { return weight(program_->unembedding); }
 
 int64_t TransformerModel::max_heads() const {
     int64_t h = 0;
-    for (const auto& c : layer_cfgs_) h = std::max(h, c.n_heads);
+    for (const auto& b : program_->blocks) h = std::max(h, b.heads);
     return h;
 }
 
@@ -595,33 +537,16 @@ std::vector<std::string> TransformerModel::fp32_weights() const {
     return out;
 }
 
-std::vector<std::string> TransformerModel::hook_names() const {
-    std::vector<std::string> names = {"hook_embed"};
-    if (cfg_.embedding_positional()) names.push_back("hook_pos_embed");
-    for (int64_t i = 0; i < cfg_.n_layers; ++i) {
-        const std::string p = layer_prefix(i);
-        for (const char* n : {"hook_resid_pre", "hook_attn_in", "attn.hook_q", "attn.hook_k", "attn.hook_v",
-                              "attn.hook_pattern", "attn.hook_z", "hook_attn_out", "hook_resid_mid"})
-            names.push_back(p + n);
-        if (layer_cfgs_[i].has_mlp()) {
-            names.push_back(p + "hook_mlp_in");
-            names.push_back(p + "mlp.hook_pre");
-            if (!layer_cfgs_[i].plain_mlp()) names.push_back(p + "mlp.hook_up");
-            names.push_back(p + "mlp.hook_post");
-            names.push_back(p + "hook_mlp_out");
-        }
-        names.push_back(p + "hook_resid_post");
-    }
-    names.push_back("hook_final");
-    return names;
-}
+std::vector<std::string> TransformerModel::hook_names() const { return program_->hooks; }
+
+const ModelConfig& TransformerModel::layer_cfg(int64_t layer) const { return program_->blocks.at(layer).config; }
 
 const std::string& TransformerModel::hook_name(int64_t layer, int point) const {
-    return hook_names_[static_cast<size_t>(layer * kHookPoints + point)];
+    return program_->blocks[layer].hooks[point];
 }
 
 const std::string& TransformerModel::param_name(int64_t layer, int param, bool bias) const {
-    return param_names_[static_cast<size_t>((layer * kParams + param) * 2 + (bias ? 1 : 0))];
+    return program_->blocks[layer].parameters[param * 2 + (bias ? 1 : 0)];
 }
 
 Tensor TransformerModel::norm(const std::string& prefix, const ModelConfig& c, const Tensor& x) const {
@@ -664,7 +589,7 @@ Tensor TransformerModel::positional_embedding(int64_t start, int64_t T) const {
 Tensor TransformerModel::positional_embedding_at(const std::vector<int64_t>& positions) const {
     const int64_t d = cfg_.d_model, T = std::ssize(positions);
     Tensor pe({T, d});
-    if (cfg_.learned_positions()) {
+    if (program_->learned) {
         const Weight& P = weight("pos_embed.weight");
         for (int64_t t = 0; t < T; ++t) {
             if (positions[t] < 0 || positions[t] >= cfg_.max_seq_len)
@@ -703,7 +628,12 @@ Tensor project(const TransformerModel& m, const Tensor& x, const std::string& we
 // (weight, bias) names: each pair as project()'s.
 std::vector<Tensor> project_many(const TransformerModel& m, const Tensor& x,
                                  std::initializer_list<std::pair<const std::string*, const std::string*>> names,
-                                 const detail::RowBatch* batch) {
+                                 const detail::RowBatch* batch, bool grouped) {
+    if (!grouped) {
+        std::vector<Tensor> outputs;
+        for (const auto& [w, b] : names) outputs.push_back(project(m, x, *w, *b, batch));
+        return outputs;
+    }
     std::vector<const Weight*> Ws, bs;
     for (const auto& [w, b] : names) {
         Ws.push_back(&m.weight(*w));
@@ -926,16 +856,19 @@ static Tensor gather_rows(const Tensor& a, const std::vector<int64_t>& rows) {
 Tensor TransformerModel::attention(int64_t layer, const Tensor& x, const Hooks* hooks, const detail::RowBatch* batch,
                         const std::vector<int64_t>* keep) const {
     auto names = [&](int param) { return std::make_pair(&param_name(layer, param), &param_name(layer, param, true)); };
-    std::vector<Tensor> qkv = project_many(*this, x, {names(kParamQ), names(kParamK), names(kParamV)}, batch);
+    const auto& b = program_->blocks[layer];
+    std::vector<Tensor> qkv =
+        project_many(*this, x, {names(kParamQ), names(kParamK), names(kParamV)}, batch, b.grouped_qkv);
     Tensor z = attend(layer, std::move(qkv[0]), std::move(qkv[1]), std::move(qkv[2]), hooks, batch);
     if (keep) z = gather_rows(z, *keep);
+    else if (!b.merge_view) z = Tensor(z);
     return project(*this, z, param_name(layer, kParamO), param_name(layer, kParamO, true), batch);
 }
 
 Tensor TransformerModel::attend(int64_t layer, Tensor q2, Tensor k2, Tensor v2, const Hooks* hooks,
                      const detail::RowBatch* batch) const {
-    const ModelConfig& c = layer_cfgs_[layer];
-    const int64_t T = q2.shape[0], Hd = c.n_heads * c.head_dim(), KVd = c.kv_heads() * c.head_dim();
+    const auto& b = program_->blocks[layer];
+    const int64_t T = q2.shape[0], Hd = b.heads * b.width, KVd = b.kv_heads * b.width;
     if (q2.dim() != 2 || q2.shape[1] != Hd || k2.shape != Shape{T, KVd} || v2.shape != Shape{T, KVd})
         throw std::invalid_argument("attend: q, k, v must be (T, H*D), (T, Hkv*D), (T, Hkv*D)");
     Tensor z({T, Hd});
@@ -998,20 +931,21 @@ static void pattern_rows(int64_t layer, const std::string& name, const ModelConf
 
 void TransformerModel::attend_into(int64_t layer, const float* q2, const float* k2, const float* v2, int64_t T,
                                    const Hooks* hooks, const detail::RowBatch* batch, float* z_out) const {
-    const ModelConfig& c = layer_cfgs_[layer];
-    const int64_t H = c.n_heads, Hkv = c.kv_heads(), D = c.head_dim(), rep = H / Hkv;
+    const auto& b = program_->blocks[layer];
+    const auto& c = b.config;
+    const int64_t H = b.heads, Hkv = b.kv_heads, D = b.width, rep = H / Hkv;
     if (batch && batch->whole) batch = nullptr;  // one whole sequence: as a single pass, hook_pattern included
 
     Tensor q = split_heads(q2, T, H, D);
     Tensor k = split_heads(k2, T, Hkv, D);
     Tensor v = split_heads(v2, T, Hkv, D);
-    if (c.qk_norm) {
+    if (b.qk_norm) {
         ModelConfig qc = c;
         if (!qc.has_norm()) qc.norm = "rmsnorm";
         q = norm_named(param_name(layer, kParamQNorm), param_name(layer, kParamQNorm, true), qc, q);
         k = norm_named(param_name(layer, kParamKNorm), param_name(layer, kParamKNorm, true), qc, k);
     }
-    if (c.rope()) {
+    if (b.rotary) {
         std::vector<int64_t> positions;
         if (batch)
             for (size_t s = 0; s < batch->start.size(); ++s)
@@ -1029,8 +963,7 @@ void TransformerModel::attend_into(int64_t layer, const float* q2, const float* 
 
     const std::vector<float> slopes = c.alibi() ? alibi_slopes(H) : std::vector<float>();
     HeadAttention ha{D, static_cast<float>(c.attn_scale ? *c.attn_scale : 1.0 / std::sqrt(double(D))),
-                     c.attn_logit_softcap ? static_cast<float>(*c.attn_logit_softcap) : 0.f, 0.f,
-                     c.sliding_window ? *c.sliding_window : 0};
+                     c.attn_logit_softcap ? static_cast<float>(*c.attn_logit_softcap) : 0.f, 0.f, b.window};
     // z goes straight to z_out, unless a hook needs it as a tensor first.
     const bool hook_z = hooks && hooks->matches(hook_name(layer, kHookZ));
     Tensor zt = hook_z ? Tensor({T, H, D}) : Tensor();
@@ -1068,8 +1001,6 @@ void TransformerModel::attend_into(int64_t layer, const float* q2, const float* 
             }
         }
         hook(hooks, pattern_name, pattern);
-        if (pattern.numel() != H * T * nk)
-            throw std::runtime_error(pattern_name + ": a hook changed the activation's size");
         std::vector<float> out(GR * D);
         for (int64_t g = 0; g < Hkv; ++g) {
             ha.apply_rows(pattern.ptr() + g * GR * nk, GR, first, T, nk, prefix_of(pv, g), v.ptr() + g * T * D,
@@ -1156,17 +1087,15 @@ void TransformerModel::attend_into(int64_t layer, const float* q2, const float* 
     }
     if (hook_z) {
         hook(hooks, hook_name(layer, kHookZ), zt);
-        if (zt.numel() != T * H * D)
-            throw std::runtime_error(hook_name(layer, kHookZ) + " changed the activation's size");
         std::copy_n(zt.ptr(), T * H * D, z_out);
     }
 }
 
 Tensor TransformerModel::mlp(int64_t layer, const Tensor& x, const Hooks* hooks, const detail::RowBatch* batch) const {
-    const ModelConfig& c = layer_cfgs_[layer];
-    const std::string act = c.mlp_activation();
+    const auto& b = program_->blocks[layer];
+    const auto& act = b.activation;
     Tensor post;
-    if (c.plain_mlp()) {
+    if (!b.gated) {
         Tensor pre = project(*this, x, param_name(layer, kParamUp), param_name(layer, kParamUp, true), batch);
         hook(hooks, hook_name(layer, kHookPre), pre);
         post = std::move(pre);
@@ -1175,12 +1104,12 @@ Tensor TransformerModel::mlp(int64_t layer, const Tensor& x, const Hooks* hooks,
         auto names = [&](int param) {
             return std::make_pair(&param_name(layer, param), &param_name(layer, param, true));
         };
-        std::vector<Tensor> gate_up = project_many(*this, x, {names(kParamGate), names(kParamUp)}, batch);
+        std::vector<Tensor> gate_up = project_many(*this, x, {names(kParamGate), names(kParamUp)}, batch, b.grouped_up);
         hook(hooks, hook_name(layer, kHookPre), gate_up[0]);
         hook(hooks, hook_name(layer, kHookUp), gate_up[1]);
         post = std::move(gate_up[0]);
-        activate_(post, act);
-        post = mul(post, gate_up[1]);
+        activate_(post, act, b.glu ? &gate_up[1] : nullptr);
+        if (!b.glu) post = mul(post, gate_up[1]);
     }
     hook(hooks, hook_name(layer, kHookPost), post);
     return project(*this, post, param_name(layer, kParamDown), param_name(layer, kParamDown, true), batch);
@@ -1188,49 +1117,40 @@ Tensor TransformerModel::mlp(int64_t layer, const Tensor& x, const Hooks* hooks,
 
 Tensor TransformerModel::block(int64_t layer, Tensor x, const Hooks* hooks, const detail::RowBatch* batch,
                     const std::vector<int64_t>* keep) const {
-    const ModelConfig& c = layer_cfgs_[layer];
-    auto norm_ = [&](int param, const Tensor& t) {
-        return norm_named(param_name(layer, param), param_name(layer, param, true), c, t);
-    };
-    const bool post = c.post_norm(), sandwich = c.sandwich_norm();
-    hook(hooks, hook_name(layer, kHookResidPre), x);
-
-    Tensor attn_in = post ? x : norm_(kParamLn1, x);
-    hook(hooks, hook_name(layer, kHookAttnIn), attn_in);
-    Tensor attn_out = attention(layer, attn_in, hooks, batch, keep);
-    if (keep) x = gather_rows(x, *keep);
-    if (sandwich) attn_out = norm_(kParamLn1Post, attn_out);
-    hook(hooks, hook_name(layer, kHookAttnOut), attn_out);
-
-    auto run_mlp = [&](Tensor mlp_in) {
-        hook(hooks, hook_name(layer, kHookMlpIn), mlp_in);
-        Tensor out = mlp(layer, mlp_in, hooks, batch);
-        if (sandwich) out = norm_(kParamLn2Post, out);
-        hook(hooks, hook_name(layer, kHookMlpOut), out);
-        return out;
-    };
-
-    if (c.parallel_residual) {
-        Tensor mid = add(x, attn_out);
-        hook(hooks, hook_name(layer, kHookResidMid), mid);
-        Tensor out = c.has_mlp() ? add(mid, run_mlp(norm_(kParamLn2, x))) : mid;
-        hook(hooks, hook_name(layer, kHookResidPost), out);
-        return out;
+    using detail::Step;
+    const auto& b = program_->blocks[layer];
+    std::array<Tensor, detail::BlockProgram::slots> slots;
+    slots[0] = std::move(x);
+    hook(hooks, b.hooks[kHookResidPre], slots[0]);
+    for (const auto& step : b.steps) {
+        const Tensor& src = slots[step.src];
+        Tensor& dst = slots[step.dst];
+        switch (step.op) {
+            case Step::alias:
+            case Step::copy:
+                if (step.src != step.dst) dst = src;
+                break;
+            case Step::normalize:
+                dst = norm_named(param_name(layer, step.parameter), param_name(layer, step.parameter, true), b.config,
+                                 src);
+                break;
+            case Step::attention:
+                dst = attention(layer, src, hooks, batch, keep);
+                if (keep) slots[0] = gather_rows(slots[0], *keep);
+                break;
+            case Step::mlp: dst = mlp(layer, src, hooks, batch); break;
+            case Step::add:
+                if (step.src != step.dst) dst = src;
+                add_(dst, slots[step.rhs]);
+                break;
+        }
+        if (step.point != kHookPoints) hook(hooks, b.hooks[step.point], dst);
     }
-
-    add_(x, attn_out);
-    if (post) x = norm_(kParamLn1, x);
-    hook(hooks, hook_name(layer, kHookResidMid), x);
-    if (c.has_mlp()) {
-        add_(x, run_mlp(post ? x : norm_(kParamLn2, x)));
-        if (post) x = norm_(kParamLn2, x);
-    }
-    hook(hooks, hook_name(layer, kHookResidPost), x);
-    return x;
+    return std::move(slots[b.result]);
 }
 
 Tensor TransformerModel::final_norm(const Tensor& resid) const {
-    if (cfg_.post_norm()) return resid;  // post-norm blocks already end in a norm
+    if (!program_->final_norm) return resid;  // post-norm blocks already end in a norm
     return norm("ln_final", cfg_, resid);
 }
 
@@ -1271,16 +1191,16 @@ Tensor TransformerModel::embed_at(const Tokens& tokens, const std::vector<int64_
                                   const Hooks* hooks) const {
     const int64_t T = std::ssize(tokens), d = cfg_.d_model;
     if (T == 0) throw std::invalid_argument("forward needs at least one token");
-    const Weight& E = weight("embed.weight");
+    const Weight& E = weight(program_->embedding);
     Tensor x({T, d});
     for (int64_t t = 0; t < T; ++t) {
         if (tokens[t] < 0 || tokens[t] >= cfg_.vocab_size)
             throw std::out_of_range(std::format("token {} is outside the vocabulary", tokens[t]));
         E.read_rows(tokens[t], tokens[t] + 1, x.ptr() + t * d);
     }
-    if (cfg_.embed_scale) x = scale(x, static_cast<float>(std::sqrt(double(d))));
+    if (program_->scale) x = scale(x, static_cast<float>(std::sqrt(double(d))));
     hook(hooks, "hook_embed", x);
-    if (cfg_.embedding_positional()) {
+    if (program_->position) {
         Tensor pe = positional_embedding_at(positions);
         hook(hooks, "hook_pos_embed", pe);
         add_(x, pe);

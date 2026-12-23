@@ -25,7 +25,8 @@ struct CaptureRows;
 class Gpu;     // backend/backend.h
 struct GpuKV;  // model/transformer/kv.h: a KVCache's copy on the GPU
 
-void activate_(Tensor& t, const std::string& act);
+// An optional GLU up projection multiplies the activation in the same pass.
+void activate_(Tensor& t, const std::string& act, const Tensor* up = nullptr);
 // d act(x) / dx, elementwise, for the pre-activation x.
 void activation_grad_(Tensor& x, const std::string& act);
 Tensor split_heads(const Tensor& x, int64_t H, int64_t D);            // (T, H*D) -> (H, T, D)

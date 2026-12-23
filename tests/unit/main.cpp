@@ -64,6 +64,7 @@ int main(int argc, char** argv) {
         std::printf("%s %s\n", g_failures == before ? "ok  " : "FAIL", name.c_str());
     };
     run("core", "json", test_json);
+    run("core", "transformer program verification, scheduling and edited KV", test_program);
     run("core", "safetensors written = read back", test_save_safetensors);
     run("core", "messages about limited precision", test_numeric_messages);
     run("core", "reshape + linear", test_reshape_and_linear);

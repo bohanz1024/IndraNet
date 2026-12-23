@@ -181,18 +181,6 @@ SafeTensors load_safetensors(const std::string& path, const TensorSink& take, co
     return out;
 }
 
-namespace {
-std::string quoted(const std::string& s) {
-    std::string out = "\"";
-    for (const char ch : s) {
-        if (ch == '"' || ch == '\\') out += '\\', out += ch;
-        else if (static_cast<unsigned char>(ch) < 0x20) out += std::format("\\u{:04x}", static_cast<unsigned char>(ch));
-        else out += ch;
-    }
-    return out + "\"";
-}
-}  // namespace
-
 void save_safetensors(const std::string& path, const std::vector<TensorOut>& tensors,
                       const std::map<std::string, std::string>& metadata) {
     auto size_of = [&](const TensorOut& t) {
@@ -201,7 +189,7 @@ void save_safetensors(const std::string& path, const std::vector<TensorOut>& ten
     };
     std::string header = "{\"__metadata__\":{";
     for (bool comma = false; const auto& [k, v] : metadata) {
-        header += (comma ? "," : "") + quoted(k) + ":" + quoted(v);
+        header += (comma ? "," : "") + json::quote(k) + ":" + json::quote(v);
         comma = true;
     }
     header += "}";
@@ -210,7 +198,7 @@ void save_safetensors(const std::string& path, const std::vector<TensorOut>& ten
         std::string shape;
         for (const int64_t d : t.shape) shape += (shape.empty() ? "" : ",") + std::to_string(d);
         const uint64_t n = size_of(t);
-        header += std::format(",{}:{{\"dtype\":\"{}\",\"shape\":[{}],\"data_offsets\":[{},{}]}}", quoted(t.name),
+        header += std::format(",{}:{{\"dtype\":\"{}\",\"shape\":[{}],\"data_offsets\":[{},{}]}}", json::quote(t.name),
                               t.dtype, shape, offset, offset + n);
         offset += n;
     }

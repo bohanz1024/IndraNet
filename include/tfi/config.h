@@ -25,6 +25,7 @@ struct RopeScaling {
     bool truncate = true;                                  // yarn
     std::vector<double> short_factor;                      // longrope
 
+    bool operator==(const RopeScaling&) const = default;
     static RopeScaling from_json(const json::Value& v);
 };
 

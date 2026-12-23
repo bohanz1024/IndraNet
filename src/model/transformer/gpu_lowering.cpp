@@ -2,7 +2,7 @@
 // the blocks, the residual stream kept on the GPU where placement.h says so; otherwise block by block, linear layers on
 // the GPU only where they are large) and TransformerModel::gradients_rows (forward and backward passes on the GPU, for
 // attribution patching and run_with_gradients). GpuBlocks records each block's work, and its backward pass, as
-// Gpu::Seq operations (backend/backend.h), from the same weights and config as the CPU's TransformerModel::block
+// Gpu::Seq operations (backend/backend.h), from the same bound program as the CPU's TransformerModel::block
 // (transformer.cpp) and Backward::block (grad.cpp), which the tests hold it to.
 #include <algorithm>
 #include <array>
@@ -15,9 +15,9 @@
 
 #include "backend/backend.h"
 #include "core/buffers.h"
+#include "model/transformer/binding.h"
 #include "model/transformer/execution.h"
 #include "model/transformer/kv.h"
-#include "model/transformer/impl.h"
 #include "model/transformer/ops.h"
 #include "model/transformer/placement.h"
 #include "model/transformer/planner.h"
@@ -147,17 +147,10 @@ struct LayerSlots {
 };
 
 // Inference: block `layer` reads slot `cur` and writes `next`, everything else in scratch slots.
-LayerSlots inference_slots(const ModelConfig& c, int64_t layer, int cur, int next) {
+LayerSlots inference_slots(const detail::BlockProgram& b, int64_t layer, int cur, int next) {
     const int par = kPar0 + static_cast<int>(layer & 1);  // must survive from before to after attention
-    const bool sandwich = c.sandwich_norm();
-    return {cur,
-            next,
-            kAttnOut,
-            next,
-            kGate,
-            kUp,
-            c.parallel_residual && !sandwich ? par : kMlpRaw,
-            c.parallel_residual ? par : kMlpOut};
+    const bool sandwich = b.sandwich;
+    return {cur, next, kAttnOut, next, kGate, kUp, b.parallel && !sandwich ? par : kMlpRaw, b.parallel ? par : kMlpOut};
 }
 
 // Gradient passes: every activation the backward pass needs has a slot of its own.
@@ -204,17 +197,17 @@ struct PassSlots {
     }
     LayerSlots layer(int64_t l) const {
         LayerSlots ls = saved_slots(l);
-        if (m.layer_cfg(l).pre_norm()) {
+        if (const auto& b = detail::block_program(m, l); !b.post && !b.sandwich) {
             ls.attn_raw = raw;
             ls.mlp_raw = mlp_raw;
         }
         return ls;
     }
     AttnLayerSlots attn(int64_t l) const {
-        const ModelConfig& c = m.layer_cfg(l);
+        const auto& b = detail::block_program(m, l);
         AttnLayerSlots a = attn_slots(l);
-        if (c.rope()) {
-            if (!c.qk_norm) a.q0 = q, a.k0 = k;
+        if (b.rotary) {
+            if (!b.qk_norm) a.q0 = q, a.k0 = k;
             a.qn = qn;
             a.kn = kn;
         }
@@ -226,8 +219,7 @@ struct PassSlots {
     }
 };
 
-// The GPU half of each block (everything but attention) for a batched pass, built from the same
-// weights and config as TransformerModel::block, and its backward pass (as grad.cpp's Backward::block).
+// Bind the block instructions to GPU slots for batched forward and backward passes.
 struct GpuBlocks {
     const TransformerModel& m;
     detail::Gpu::Seq& s;
@@ -345,7 +337,6 @@ struct GpuBlocks {
         const float* src = s.data(slot);
         Tensor t = view_of(src, R, width, view, D);
         hook(hooks, name, t);
-        if (t.numel() != n) throw std::runtime_error(name + ": a hook changed the activation's size");
         const Tensor back = view == View::Heads ? detail::merge_heads(t) : std::move(t);
         if (in_place && !keep) {
             std::copy_n(back.ptr(), n, s.data(slot));
@@ -534,15 +525,16 @@ struct GpuBlocks {
     // runs.
     void write_layer_inputs(int64_t layer) { write_layer_inputs(layer, inv_freq, slopes); }
     void write_layer_inputs(int64_t layer, int freq_slot, int slopes_slot) {
-        const ModelConfig& c = m.layer_cfg(layer);
-        if (c.rope()) {  // as apply_rope_
+        const auto& code = detail::block_program(m, layer);
+        const auto& c = code.config;
+        if (code.rotary) {  // as apply_rope_
             const detail::RopeTable t = detail::rope_table(c);
             detail::check_rope_length(c, t, n_positions);
             std::ranges::copy(t.inv_freq, s.reserve(freq_slot, t.rot / 2));
         }
         if (c.alibi()) {
-            const std::vector<float> sl = alibi_slopes(c.n_heads);
-            std::ranges::copy(sl, s.reserve(slopes_slot, c.n_heads));
+            const std::vector<float> sl = alibi_slopes(code.heads);
+            std::ranges::copy(sl, s.reserve(slopes_slot, code.heads));
         }
     }
 
@@ -552,7 +544,7 @@ struct GpuBlocks {
     void pattern_hook(int64_t l, int q, int k, int lse_slot, int v, int z, int P) {
         const std::string name = layer_prefix(l) + "attn.hook_pattern";
         const detail::Gpu::Seq::AttnShape shape = attn_shape(l, 0);
-        const int64_t H = m.layer_cfg(l).n_heads, n = H * R * R;
+        const int64_t H = detail::block_program(m, l).heads, n = H * R * R;
         const int sl = shape.has_slopes ? slopes : lse_slot;
         if (!hooks->changes(name)) {
             const int dst = capture_slot(n);
@@ -566,12 +558,10 @@ struct GpuBlocks {
         finish();  // earlier captures first, as at()
         Tensor t({H, R, R}, std::vector<float>(s.data(P), s.data(P) + n));
         hook(hooks, name, t);
-        if (t.numel() != n) throw std::runtime_error(name + ": a hook changed the activation's size");
         std::copy_n(t.ptr(), n, s.data(P));
         s.attention_apply(P, v, z, shape);
     }
 
-    static bool normed_sandwich(const ModelConfig& c) { return c.sandwich_norm() && c.has_norm(); }
 
     // norm(prefix, c, x) of slot `src` into `dst`; with norm "none", returns `src` unchanged.
     int norm(const std::string& name, const ModelConfig& c, int src, int dst) {
@@ -584,67 +574,114 @@ struct GpuBlocks {
         s.norm(src, dst, R, w, b ? &b->f32() : nullptr, layernorm, static_cast<float>(c.norm_eps));
         return dst;
     }
-    // out = norm(name, a + b)
-    void add_norm(const std::string& name, const ModelConfig& c, int a, int b, int out) {
-        s.reserve(out, R * d);
-        if (!c.has_norm()) {
-            s.add(a, b, out, R * d);
-            return;
-        }
-        s.reserve(kTmp, R * d);
-        s.add(a, b, kTmp, R * d);
-        norm(name, c, kTmp, out);
-    }
-    void linear(int x, int y, const std::string& name) {
-        const Weight& W = m.weight(name + ".weight");
-        if (W.dim() != 2) throw std::invalid_argument("linear weight must be 2-D");
+    void linear(const detail::BlockProgram& b, int param, int x, int y) {
+        const Weight& W = m.weight(b.parameters[2 * param]);
         s.reserve(y, R * W.shape[0]);
-        s.linear(x, y, R, W, m.weight_or_null(name + ".bias"));
+        s.linear(x, y, R, W, m.weight_or_null(b.parameters[2 * param + 1]));
     }
-    // TransformerModel::mlp (with sandwich's ln2_post) of slot `in`; returns the slot holding the result.
-    int mlp(int64_t layer, int in, const LayerSlots& ls) {
-        const ModelConfig& c = m.layer_cfg(layer);
-        const std::string p = layer_prefix(layer) + "mlp.";
-        const GpuAct act = gpu_act(c.mlp_activation());
-        const bool glu = !c.plain_mlp();
-        in = at(layer_prefix(layer) + "hook_mlp_in", in, d, View::Rows, 0, /*keep=*/in != kMlpIn);  // else the residual
-        linear(in, ls.pre, p + (glu ? "gate" : "up"));
-        const int64_t width = m.weight(p + (glu ? "gate" : "up") + ".weight").shape[0], n = R * width;
-        const int pre = at(p + "hook_pre", ls.pre, width);
+
+    int mlp(const detail::BlockProgram& b, int in, const LayerSlots& ls) {
+        const auto act = gpu_act(b.activation);
+        const int64_t width = b.hidden, n = R * width;
+        linear(b, b.gated ? kParamGate : kParamUp, in, ls.pre);
+        const int pre = at(b.hooks[kHookPre], ls.pre, width);
         s.reserve(kGate, n);
-        if (pre != kGate) s.copy(pre, kGate, n);  // keep the pre-activation
-        if (glu) {
-            linear(in, ls.up, p + "up");
-            s.glu(kGate, at(p + "hook_up", ls.up, width), n, act);
-        } else {
-            s.activate(kGate, n, act);
-        }
-        linear(at(p + "hook_post", kGate, width), ls.mlp_raw, p + "down");
-        const int out =
-            normed_sandwich(c) ? norm(layer_prefix(layer) + "ln2_post", c, ls.mlp_raw, ls.mlp_out) : ls.mlp_raw;
-        return par_out = at(layer_prefix(layer) + "hook_mlp_out", out, d);
+        if (pre != kGate) s.copy(pre, kGate, n);  // keep the pre-activation for backward
+        if (b.gated) {
+            linear(b, kParamUp, in, ls.up);
+            s.glu(kGate, at(b.hooks[kHookUp], ls.up, width), n, act);
+        } else s.activate(kGate, n, act);
+        linear(b, kParamDown, at(b.hooks[kHookPost], kGate, width), ls.mlp_raw);
+        return ls.mlp_raw;
     }
-    // Block `layer` up to the attention projections (into qs, ks, vs); a parallel-residual MLP also
-    // runs here, since it reads the block's input. A hook on hook_resid_pre moves ls.x.
-    void before_attention(int64_t layer, LayerSlots&& ls) { before_attention(layer, ls); }  // no hooks to move ls.x
+
+    // Bind a range of the same instructions used by the CPU to recorder slots.
+    // A logical register can change physical location after a hook, a norm or
+    // a pinned backward value. Only the residual crosses the attention split.
+    int record(const detail::BlockProgram& b, const LayerSlots& ls, size_t begin, size_t end, int z = -1) {
+        using detail::Step;
+        std::array<int, detail::BlockProgram::slots> slots{ls.x};
+        for (size_t i = begin; i < end; ++i) {
+            if (b.parallel && i == b.mlp_begin && z >= 0) {
+                i = b.mlp_end - 1;
+                slots[b.steps[i].dst] = par_out;
+                continue;
+            }
+            const auto& op = b.steps[i];
+            const int src = slots[op.src];
+            int dst = src;
+            switch (op.op) {
+                case Step::alias:
+                case Step::copy:
+                    // Keep a saved mid or output distinct, even for an identity.
+                    if (op.point == kHookResidPost) dst = ls.out;
+                    else if (op.point == kHookResidMid) dst = ls.mid;
+                    if (dst != src) {
+                        s.reserve(dst, R * d);
+                        s.copy(src, dst, R * d);
+                    }
+                    break;
+                case Step::normalize: {
+                    switch (op.parameter) {
+                        case kParamLn1: dst = op.point == kHookAttnIn ? kAttnIn : ls.mid; break;
+                        case kParamLn2: dst = op.point == kHookMlpIn ? kMlpIn : ls.out; break;
+                        case kParamLn1Post: dst = kAttnNormed; break;
+                        case kParamLn2Post: dst = ls.mlp_out; break;
+                    }
+                    const auto& w = m.weight(b.parameters[2 * op.parameter]).f32();
+                    const auto* bias = m.weight_or_null(b.parameters[2 * op.parameter + 1]);
+                    s.reserve(dst, R * d);
+                    s.norm(src, dst, R, w, bias ? &bias->f32() : nullptr, b.config.layernorm(),
+                           static_cast<float>(b.config.norm_eps));
+                    break;
+                }
+                case Step::attention:
+                    linear(b, kParamO, z, ls.attn_raw);
+                    dst = ls.attn_raw;
+                    break;
+                case Step::mlp: dst = mlp(b, src, ls); break;
+                case Step::add: {
+                    const bool raw = op.point == kHookPoints;
+                    const int point = raw ? b.steps[i + 1].point : op.point;
+                    dst = raw && b.config.has_norm() ? kTmp : point == kHookResidMid && !b.parallel ? ls.mid : ls.out;
+                    s.reserve(dst, R * d);
+                    s.add(src, slots[op.rhs], dst, R * d);
+                    break;
+                }
+            }
+            if (op.point != kHookPoints) {
+                const bool keep = (op.point == kHookAttnIn || op.point == kHookMlpIn) && src == dst;
+                dst = at(b.hooks[op.point], dst, d, View::Rows, 0, keep);
+            }
+            slots[op.dst] = dst;
+        }
+        return slots[b.steps[end - 1].dst];
+    }
+
+    // A parallel MLP can run beside the projections, before the attention
+    // kernel (possibly on the CPU). It reads only the entry residual.
+    void before_attention(int64_t layer, LayerSlots&& ls) { before_attention(layer, ls); }
     void before_attention(int64_t layer, LayerSlots& ls) {
-        const ModelConfig& c = m.layer_cfg(layer);
-        const std::string p = layer_prefix(layer);
-        ls.x = at(p + "hook_resid_pre", ls.x, d);
-        const int src = c.post_norm() ? ls.x : norm(p + "ln1", c, ls.x, kAttnIn);
-        const int in = at(p + "hook_attn_in", src, d, View::Rows, 0, /*keep=*/src == ls.x);
-        linear(in, qs, p + "attn.q_proj");
-        linear(in, ks, p + "attn.k_proj");
-        linear(in, vs, p + "attn.v_proj");
-        if (c.parallel_residual && c.has_mlp()) mlp(layer, norm(p + "ln2", c, ls.x, kMlpIn), ls);
+        const auto& b = detail::block_program(m, layer);
+        ls.x = at(b.hooks[kHookResidPre], ls.x, d);
+        const int in = record(b, ls, 0, b.attention);
+        linear(b, kParamQ, in, qs);
+        linear(b, kParamK, in, ks);
+        linear(b, kParamV, in, vs);
+        if (b.parallel) par_out = record(b, ls, b.mlp_begin, b.mlp_end);
+    }
+    int after_attention(int64_t layer, const LayerSlots& ls, int z = -1) {
+        const auto& b = detail::block_program(m, layer);
+        return record(b, ls, b.attention, b.steps.size(), z < 0 ? zs : z);
     }
     // Block `layer`'s qk_norm and RoPE of q and k (in slots q, k) on the GPU; returns the slots that
     // hold the results. RoPE needs kMeta and kInvFreq written.
     std::pair<int, int> qk(int64_t layer, int q, int k) {
-        const ModelConfig& c = m.layer_cfg(layer);
+        const auto& code = detail::block_program(m, layer);
+        const auto& c = code.config;
         const std::string p = layer_prefix(layer) + "attn.";
-        const int64_t H = c.n_heads, Hkv = c.kv_heads(), D = c.head_dim();
-        if (c.qk_norm) {
+        const int64_t H = code.heads, Hkv = code.kv_heads, D = code.width;
+        if (code.qk_norm) {
             ModelConfig qc = c;
             if (!qc.has_norm()) qc.norm = "rmsnorm";
             const bool layernorm = qc.layernorm();
@@ -660,7 +697,7 @@ struct GpuBlocks {
             q = qn;
             k = kn;
         }
-        if (c.rope()) {
+        if (code.rotary) {
             const detail::RopeTable t = detail::rope_table(c);
             s.reserve(qr, R * H * D);
             s.reserve(kr, R * Hkv * D);
@@ -672,14 +709,15 @@ struct GpuBlocks {
         return {q, k};
     }
     detail::Gpu::Seq::AttnShape attn_shape(int64_t layer, int64_t Tp) const {
-        const ModelConfig& c = m.layer_cfg(layer);
-        const int64_t D = c.head_dim();
+        const auto& code = detail::block_program(m, layer);
+        const auto& c = code.config;
+        const int64_t D = code.width;
         return {R,
-                c.n_heads,
-                c.kv_heads(),
+                code.heads,
+                code.kv_heads,
                 D,
                 Tp,
-                c.sliding_window ? *c.sliding_window : 0,
+                code.window,
                 static_cast<float>(c.attn_scale ? *c.attn_scale : 1.0 / std::sqrt(double(D))),
                 c.attn_logit_softcap ? static_cast<float>(*c.attn_logit_softcap) : 0.f,
                 c.alibi(),
@@ -701,7 +739,7 @@ struct GpuBlocks {
     void attention_masks(int64_t layer, int q, int k, int v, int64_t Tp, const detail::RowBatch& b) {
         const std::string name = layer_prefix(layer) + "attn.hook_pattern";
         if (!hooks || hooks->masks(name).empty()) return;
-        const int64_t H = m.layer_cfg(layer).n_heads;
+        const int64_t H = detail::block_program(m, layer).heads;
         std::map<std::pair<int64_t, int64_t>, std::vector<uint32_t>> keys;  // (row, head) -> its spans' ends
         for (size_t sg = 0, count = b.segments_at(layer); sg < count; ++sg)
             for (const detail::MaskedKeys& mk :
@@ -729,7 +767,7 @@ struct GpuBlocks {
         if (!hooks) return;
         std::vector<Hooks::PatternRowsStep> want = hooks->pattern_rows(name);
         if (want.empty()) return;
-        const int64_t H = m.layer_cfg(layer).n_heads;
+        const int64_t H = detail::block_program(m, layer).heads;
         struct Part {
             const HookFn* fn;
             int64_t segment, first, n, nq, at;  // at: where its (H, nq, first + n) weights start in the slot
@@ -785,13 +823,14 @@ struct GpuBlocks {
     // (dL/dpattern) into slot dp and scratch of the same size in slot ds.
     void attention_backward(int64_t layer, const AttnLayerSlots& a, int q, int k, int dz, int pattern = -1,
                             int dp = -1, int ds = -1) {
-        const ModelConfig& c = m.layer_cfg(layer);
+        const auto& code = detail::block_program(m, layer);
+        const auto& c = code.config;
         const detail::Gpu::Seq::AttnShape shape = attn_shape(layer, 0);
         const int64_t H = shape.H, Hkv = shape.Hkv, D = shape.D;
-        const bool rope = c.rope();
+        const bool rope = code.rotary;
         // Each step writes the next slot; the last writes kDQ / kDK.
-        int dq = c.qk_norm && rope ? kDQ2 : c.qk_norm || rope ? kDQ1 : kDQ;
-        int dk = c.qk_norm && rope ? kDK2 : c.qk_norm || rope ? kDK1 : kDK;
+        int dq = code.qk_norm && rope ? kDQ2 : code.qk_norm || rope ? kDQ1 : kDQ;
+        int dk = code.qk_norm && rope ? kDK2 : code.qk_norm || rope ? kDK1 : kDK;
         s.reserve(kDelta, R * H);
         s.reserve(dq, R * H * D);
         s.reserve(dk, R * Hkv * D);
@@ -811,7 +850,7 @@ struct GpuBlocks {
         report(p + "hook_v", kDV, Hkv * D, View::Heads, D);
         if (rope) {
             const detail::RopeTable t = detail::rope_table(c);
-            const int nq = c.qk_norm ? kDQ1 : kDQ, nk = c.qk_norm ? kDK1 : kDK;
+            const int nq = code.qk_norm ? kDQ1 : kDQ, nk = code.qk_norm ? kDK1 : kDK;
             s.reserve(nq, R * H * D);
             s.reserve(nk, R * Hkv * D);
             s.rope(dq, nq, R, H, D, t.rot, inv_freq, kMeta, /*inverse=*/true, t.factor);
@@ -819,7 +858,7 @@ struct GpuBlocks {
             dq = nq;
             dk = nk;
         }
-        if (c.qk_norm) {
+        if (code.qk_norm) {
             const bool layernorm = c.layernorm();
             const float eps = static_cast<float>(c.norm_eps);
             s.reserve(kDQ, R * H * D);
@@ -828,38 +867,6 @@ struct GpuBlocks {
             s.norm_backward(a.k0, dk, kDK, R * Hkv, m.weight(p + "k_norm.weight").f32(), layernorm, eps);
         }
     }
-    // The rest of block `layer` from z (slot z, or zs if z < 0): o_proj, residual adds, norms and the
-    // MLP. Returns the slot of the block's output (ls.out, unless hook_resid_post moved it).
-    int after_attention(int64_t layer, const LayerSlots& ls, int z = -1) {
-        const ModelConfig& c = m.layer_cfg(layer);
-        const std::string p = layer_prefix(layer);
-        const bool post = c.post_norm();
-        linear(z < 0 ? zs : z, ls.attn_raw, p + "attn.o_proj");
-        const int attn =
-            at(p + "hook_attn_out",
-               c.sandwich_norm() ? norm(p + "ln1_post", c, ls.attn_raw, kAttnNormed) : ls.attn_raw, d);
-        s.reserve(ls.out, R * d);
-        if (c.parallel_residual) {
-            s.add(ls.x, attn, ls.out, R * d);
-            const int mid = at(p + "hook_resid_mid", ls.out, d);
-            if (c.has_mlp()) s.add(mid, par_out, ls.out, R * d);
-            else if (mid != ls.out) s.copy(mid, ls.out, R * d);
-            return at(p + "hook_resid_post", ls.out, d);
-        }
-        s.reserve(ls.mid, R * d);
-        if (post) add_norm(p + "ln1", c, ls.x, attn, ls.mid);
-        else s.add(ls.x, attn, ls.mid, R * d);
-        const int mid = at(p + "hook_resid_mid", ls.mid, d);
-        if (!c.has_mlp()) {
-            if (mid != ls.out) s.copy(mid, ls.out, R * d);
-            return at(p + "hook_resid_post", ls.out, d);
-        }
-        const int o = mlp(layer, post ? mid : norm(p + "ln2", c, mid, kMlpIn), ls);
-        if (post) add_norm(p + "ln2", c, mid, o, ls.out);
-        else s.add(mid, o, ls.out, R * d);
-        return at(p + "hook_resid_post", ls.out, d);
-    }
-
     // --- backward ---
     // norm_backward(name, c, x, dy) into `dst`; with norm "none", returns `dy`.
     int norm_bwd(const std::string& name, const ModelConfig& c, int x, int dy, int dst) {
@@ -877,16 +884,16 @@ struct GpuBlocks {
     }
     // dL/d(MLP input) into kDMlpIn from dL/d(MLP output, after any sandwich norm) in g_out.
     int mlp_bwd(int64_t layer, int g_out, const LayerSlots& ls) {
-        const ModelConfig& c = m.layer_cfg(layer);
+        const auto& code = detail::block_program(m, layer);
+        const auto& c = code.config;
         const std::string p = layer_prefix(layer) + "mlp.";
-        const GpuAct act = gpu_act(c.mlp_activation());
-        const int g =
-            c.sandwich_norm() ? norm_bwd(layer_prefix(layer) + "ln2_post", c, ls.mlp_raw, g_out, kTmpD) : g_out;
+        const GpuAct act = gpu_act(code.activation);
+        const int g = code.sandwich ? norm_bwd(layer_prefix(layer) + "ln2_post", c, ls.mlp_raw, g_out, kTmpD) : g_out;
         linear_t(g, kDPost, p + "down");
-        const int64_t width = m.weight(p + "down.weight").shape[1], n = R * width;
+        const int64_t width = code.hidden, n = R * width;
         report(p + "hook_post", kDPost, width);
         s.reserve(kDPre, n);
-        if (c.plain_mlp()) {
+        if (!code.gated) {
             s.act_backward(kDPost, ls.pre, kDPre, n, act);
             report(p + "hook_pre", kDPre, width);
             linear_t(kDPre, kDMlpIn, p + "up");
@@ -909,14 +916,15 @@ struct GpuBlocks {
     // Block `layer`'s backward pass from dL/d(hook_resid_post) in `g_post` down to dL/dz (into kDZ).
     // Returns the slot that dL/d(hook_resid_pre) adds the attention path to (backward_after).
     int backward_before(int64_t layer, const LayerSlots& ls, const GradSlots& gs, int g_post, Reported& rep) {
-        const ModelConfig& c = m.layer_cfg(layer);
+        const auto& code = detail::block_program(m, layer);
+        const auto& c = code.config;
         const std::string p = layer_prefix(layer);
-        const bool post = c.post_norm();
+        const bool post = code.post;
         int base, gx;
-        if (c.parallel_residual) {  // mid = x + attn(ln1 x); out = mid + mlp(ln2 x)
+        if (code.parallel) {  // mid = x + attn(ln1 x); out = mid + mlp(ln2 x)
             rep.mid = rep.attn_out = g_post;
             base = gx = g_post;
-            if (c.has_mlp()) {
+            if (code.hidden) {
                 rep.mlp_out = g_post;
                 const int t = norm_bwd(p + "ln2", c, ls.x, mlp_bwd(layer, g_post, ls), kTmpB);
                 s.reserve(gs.mid, R * d);
@@ -925,7 +933,7 @@ struct GpuBlocks {
             }
         } else {
             int g_mid = g_post;
-            if (c.has_mlp()) {
+            if (code.hidden) {
                 int g_raw = g_post;  // gradient of mid + mlp_out
                 if (post) {
                     s.reserve(kTmp, R * d);
@@ -949,15 +957,16 @@ struct GpuBlocks {
             rep.attn_out = gx;
             base = gx;
         }
-        const int g = c.sandwich_norm() ? norm_bwd(p + "ln1_post", c, ls.attn_raw, gx, kTmpD) : gx;
+        const int g = code.sandwich ? norm_bwd(p + "ln1_post", c, ls.attn_raw, gx, kTmpD) : gx;
         linear_t(g, dzs, p + "attn.o_proj");
-        report(p + "attn.hook_z", dzs, c.n_heads * c.head_dim(), View::RowsHeads, c.head_dim());
+        report(p + "attn.hook_z", dzs, code.heads * code.width, View::RowsHeads, code.width);
         return base;
     }
     // The rest of block `layer`'s backward pass from the q, k, v projections' gradients (kDQ, kDK,
     // kDV): dL/d(hook_resid_pre) = base + the attention path, into gs.resid_pre.
     void backward_after(int64_t layer, const LayerSlots& ls, const GradSlots& gs, int base) {
-        const ModelConfig& c = m.layer_cfg(layer);
+        const auto& code = detail::block_program(m, layer);
+        const auto& c = code.config;
         const std::string p = layer_prefix(layer);
         linear_t(kDQ, kDIn, p + "attn.q_proj");
         linear_t(kDK, kTmpB, p + "attn.k_proj");
@@ -965,7 +974,7 @@ struct GpuBlocks {
         linear_t(kDV, kTmpB, p + "attn.v_proj");
         s.add(kDIn, kTmpB, kDIn, R * d);
         report(p + "hook_attn_in", kDIn, d);
-        const int t = c.post_norm() ? kDIn : norm_bwd(p + "ln1", c, ls.x, kDIn, kTmpC);
+        const int t = code.post ? kDIn : norm_bwd(p + "ln1", c, ls.x, kDIn, kTmpC);
         s.reserve(gs.resid_pre, R * d);
         s.add(base, t, gs.resid_pre, R * d);
     }
@@ -1049,8 +1058,8 @@ Tensor TransformerModel::run_rows(int64_t layer, Tensor x, const detail::RowBatc
         // What layer l's attention reads besides q, k, v: RoPE frequencies, ALiBi slopes and the earlier
         // positions' keys and values (Hkv, Tp, D). Written between runs. Returns Tp (0: none needed).
         auto attention_inputs = [&](int64_t l) {
-            const ModelConfig& c = layer_cfgs_[l];
-            const int64_t Hkv = c.kv_heads(), D = c.head_dim();
+            const auto& code = program_->blocks[l];
+            const int64_t Hkv = code.kv_heads, D = code.width;
             if (single_run) {  // the layer's own slots, written before the pass (below): nothing to copy
                 gb.inv_freq = inv_freq_slot(l);
                 gb.slopes = slopes_slot(l);
@@ -1118,7 +1127,8 @@ Tensor TransformerModel::run_rows(int64_t layer, Tensor x, const detail::RowBatc
         gb.R_most = R;
         if (joins && gpu_attention) {  // avoid growing an input slot across a hook or capture flush
             int64_t widest = 0;
-            for (int64_t l = layer; l < L; ++l) widest = std::max(widest, layer_cfgs_[l].n_heads * layer_cfgs_[l].head_dim());
+            for (int64_t l = layer; l < L; ++l)
+                widest = std::max(widest, program_->blocks[l].heads * program_->blocks[l].width);
             for (int slot : {kQ, kK, kV, kQ2, kK2, kV2, kQn, kKn, kQr, kKr, kZ}) s.reserve(slot, R * widest);
         }
         // Attention's segments at layer l: those joined by it.
@@ -1130,14 +1140,14 @@ Tensor TransformerModel::run_rows(int64_t layer, Tensor x, const detail::RowBatc
         };
         int64_t block_run = gb.runs;
         int cur = kResid0;
-        LayerSlots ls = inference_slots(layer_cfgs_[layer], layer, cur, out_slot(cur));
+        LayerSlots ls = inference_slots(program_->blocks[layer], layer, cur, out_slot(cur));
         use_qkv(layer);
         gb.before_attention(layer, ls);
         if (!gpu_attention) gb.run();
         for (int64_t l = layer; l < L; ++l) {
-            const ModelConfig& c = layer_cfgs_[l];
+            const auto& code = program_->blocks[l];
             const std::string p = layer_prefix(l) + "attn.";
-            const int64_t H = c.n_heads, Hkv = c.kv_heads(), D = c.head_dim();
+            const int64_t H = code.heads, Hkv = code.kv_heads, D = code.width;
             const int q0 = qkv[l & 1][0], k0 = qkv[l & 1][1], v0 = qkv[l & 1][2];
             int z = kZ;
             if (gpu_attention) {
@@ -1176,7 +1186,7 @@ Tensor TransformerModel::run_rows(int64_t layer, Tensor x, const detail::RowBatc
             }
             if (l == L - 1 && !keep.empty()) {  // the last rows of z, the residual stream and a parallel MLP's output
                 const int64_t Hd = H * D;
-                const bool par = c.parallel_residual && c.has_mlp();
+                const bool par = code.parallel;
                 s.reserve(kZLast, S * Hd);
                 s.reserve(kXLast, S * d);
                 if (par) s.reserve(kParLast, S * d);
@@ -1199,7 +1209,7 @@ Tensor TransformerModel::run_rows(int64_t layer, Tensor x, const detail::RowBatc
                 gb.R = to;
             }
             if (l + 1 < L) {
-                ls = inference_slots(layer_cfgs_[l + 1], l + 1, cur, out_slot(cur));
+                ls = inference_slots(program_->blocks[l + 1], l + 1, cur, out_slot(cur));
                 use_qkv(l + 1);
                 gb.before_attention(l + 1, ls);
             }
@@ -1208,8 +1218,7 @@ Tensor TransformerModel::run_rows(int64_t layer, Tensor x, const detail::RowBatc
         int64_t n_logits = -1;  // rows unembedded, when this pass does it
         if (single_run && logits) {  // the final norm (every row, for hook_final) and the unembedding, in the same run
             const int fin =
-                gb.at("hook_final",
-                      cfg_.post_norm() ? cur : gb.norm("ln_final", cfg_, cur, kFinal), d);
+                gb.at("hook_final", !program_->final_norm ? cur : gb.norm("ln_final", cfg_, cur, kFinal), d);
             int src = fin;
             n_logits = logit_rows ? std::ssize(*logit_rows) : R;  // the rows asked for, or every row
             bool every = n_logits == R;  // the rows in order (e.g. one row each): unembed `fin` itself
@@ -1348,9 +1357,9 @@ std::vector<ActivationCache> TransformerModel::gradients_rows(const Tensor& x0, 
     gb.before_attention(0, layer_slots(0));
     if (!gpu_attention) gb.run();
     for (int64_t l = 0; l < L; ++l) {
-        const ModelConfig& c = layer_cfgs_[l];
+        const auto& code = program_->blocks[l];
         const std::string p = layer_prefix(l) + "attn.";
-        const int64_t H = c.n_heads, Hkv = c.kv_heads(), D = c.head_dim();
+        const int64_t H = code.heads, Hkv = code.kv_heads, D = code.width;
         if (gpu_attention) {  // one run per block, attention's inputs and outputs kept per layer
             const AttnLayerSlots a = attn_of(l);
             gb.write_layer_inputs(l);
@@ -1382,7 +1391,7 @@ std::vector<ActivationCache> TransformerModel::gradients_rows(const Tensor& x0, 
             const float* q2 = s.data(kQ) + off * H * D;
             const float* k2 = s.data(kK) + off * Hkv * D;
             const float* v2 = s.data(kV) + off * Hkv * D;
-            if (c.qk_norm) {
+            if (code.qk_norm) {
                 a.q0 = detail::split_heads(q2, n, H, D);
                 a.k0 = detail::split_heads(k2, n, Hkv, D);
             }
@@ -1408,7 +1417,7 @@ std::vector<ActivationCache> TransformerModel::gradients_rows(const Tensor& x0, 
     if (opt.all_rows) {
         // Every row: the final norm (hook_final among the hook points) and the unembedding on the GPU, the
         // gradient on the logits back through them there.
-        const bool post = cfg_.post_norm();
+        const bool post = !program_->final_norm;
         const int fin_slot = next_slot++, fgrad = next_slot++;
         int fin = post ? final_resid : gb.norm("ln_final", cfg_, final_resid, fin_slot);
         fin = gb.at("hook_final", fin, d, GpuBlocks::View::Rows, 0, /*keep=*/fin == final_resid);
@@ -1454,7 +1463,7 @@ std::vector<ActivationCache> TransformerModel::gradients_rows(const Tensor& x0, 
             s.linear_t(lg, fin, n, unembed());
             gb.run();
             Tensor gr({n, d}, std::vector<float>(s.data(fin), s.data(fin) + n * d));
-            if (!cfg_.post_norm()) gr = detail::norm_backward(*this, "ln_final", cfg_, x, gr);
+            if (program_->final_norm) gr = detail::norm_backward(*this, "ln_final", cfg_, x, gr);
             for (int64_t i = 0; i < n; ++i) std::copy_n(gr.ptr() + i * d, d, top + last(first + i) * d);
         }
     } else {  // only each segment's last row, from the CPU
@@ -1466,7 +1475,7 @@ std::vector<ActivationCache> TransformerModel::gradients_rows(const Tensor& x0, 
             Tensor dl = dmetric(g, logits);
             detail::final_softcap_grad_(cfg_, logits, dl);
             Tensor gr = matmul(dl, unembed());
-            if (!cfg_.post_norm()) gr = detail::norm_backward(*this, "ln_final", cfg_, x, gr);
+            if (program_->final_norm) gr = detail::norm_backward(*this, "ln_final", cfg_, x, gr);
             std::copy_n(gr.ptr(), d, top + r * d);
             if (opt.logits) (*opt.logits)[static_cast<size_t>(g)] = std::move(logits);
         }
@@ -1484,9 +1493,9 @@ std::vector<ActivationCache> TransformerModel::gradients_rows(const Tensor& x0, 
     base[L - 1] = gb.backward_before(L - 1, layer_slots(L - 1), gslots(L - 1), g_post(L - 1), rep[L - 1]);
     if (!gpu_attention) gb.run();
     for (int64_t l = L - 1; l >= 0; --l) {
-        const ModelConfig& c = layer_cfgs_[l];
+        const auto& code = program_->blocks[l];
         const std::string p = layer_prefix(l) + "attn.";
-        const int64_t H = c.n_heads, Hkv = c.kv_heads(), D = c.head_dim();
+        const int64_t H = code.heads, Hkv = code.kv_heads, D = code.width;
         if (gpu_attention) {
             const AttnLayerSlots a = attn_of(l);
             const bool want_pattern = S == 1 && wanted(p + "hook_pattern");  // (a whole sequence's pattern)
@@ -1520,8 +1529,9 @@ std::vector<ActivationCache> TransformerModel::gradients_rows(const Tensor& x0, 
             const int64_t off = batch.offset[g], n = batch.len[g];
             // dF/dz of this segment, straight from its GPU buffer.
             Tensor dzg({n, H * D}, std::vector<float>(s.data(kDZ) + off * H * D, s.data(kDZ) + (off + n) * H * D));
-            detail::AttentionGrads ag = detail::attention_backward(
-                *this, l, dzg, a.q, a.k, a.v, a.pattern, c.qk_norm ? &a.q0 : nullptr, c.qk_norm ? &a.k0 : nullptr);
+            detail::AttentionGrads ag =
+                detail::attention_backward(*this, l, dzg, a.q, a.k, a.v, a.pattern, code.qk_norm ? &a.q0 : nullptr,
+                                           code.qk_norm ? &a.k0 : nullptr);
             for (auto [name, t] : {std::pair{"hook_pattern", &ag.pattern}, std::pair{"hook_q", &ag.q},
                                    std::pair{"hook_k", &ag.k}, std::pair{"hook_v", &ag.v}})
                 if (wanted(p + name)) out[g][p + name] = std::move(*t);
@@ -1548,7 +1558,7 @@ std::vector<ActivationCache> TransformerModel::gradients_rows(const Tensor& x0, 
         put(p + "hook_mlp_out", rep[l].mlp_out);
     }
     put("hook_embed", gslots(0).resid_pre);
-    if (cfg_.embedding_positional()) put("hook_pos_embed", gslots(0).resid_pre);
+    if (program_->position) put("hook_pos_embed", gslots(0).resid_pre);
     for (const Kept& k : kept) {
         const float* src = s.data(k.slot);
         for (int64_t g = 0; g < S; ++g) {

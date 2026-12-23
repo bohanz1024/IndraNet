@@ -17,7 +17,10 @@
 namespace tfi::detail {
 
 inline void hook(const Hooks* hooks, const std::string& name, Tensor& act) {
-    if (hooks) hooks->run(name, act);
+    if (!hooks) return;
+    const int64_t n = act.numel();
+    hooks->run(name, act);
+    if (act.numel() != n) throw std::runtime_error(name + ": a hook changed the activation's size");
 }
 
 inline std::string layer_prefix(int64_t layer) { return std::format("blocks.{}.", layer); }
@@ -122,7 +125,7 @@ bool pull_back_on_gpu(const TransformerModel& m, const Tokens& tokens, const Ten
 // Names of a block's hook points and parameters, by index (`using namespace detail::names` brings them in).
 namespace names {
 
-// A block's hook points, in the order of TransformerModel::hook_names_.
+// A block's hook points, in the order of BlockProgram::hooks.
 enum HookPoint {
     kHookResidPre,
     kHookAttnIn,
@@ -145,7 +148,7 @@ inline constexpr const char* kHookSuffix[kHookPoints] = {
     "hook_resid_pre",    "hook_attn_in",    "hook_attn_out", "hook_mlp_in",  "hook_mlp_out",
     "hook_resid_mid",    "hook_resid_post", "attn.hook_q",   "attn.hook_k",  "attn.hook_v",
     "attn.hook_pattern", "attn.hook_z",     "mlp.hook_pre",  "mlp.hook_up", "mlp.hook_post"};
-// A block's parameters, in the order of TransformerModel::param_names_.
+// A block's parameters, in the order of BlockProgram::parameters.
 enum Param {
     kParamQ,
     kParamK,

@@ -18,15 +18,30 @@ build/tfi_bench model.safetensors --device cpu --only forward_16,forward_64
 and runs the selected workloads on seeded inputs. `--json FILE` writes to the
 specified path. Create its parent directory first. Git ignores `bench-results/`.
 
-Add `--program model.tfi` to load a matching [offline program](../../docs/api.md#optional-offline-compiler).
-The `load` measurement includes reading and verifying the program. Compilation
-is a separate step. Use the same weights, device, precision, thread count
-and `--warmup` setting when comparing runs.
-
 Choose workloads that fit your model. The full suite includes a 1,024-token
 forward pass and analyses that use token IDs 50 and 60. Use `--only` or `--skip`
 with names from `--list`. The benchmark's `--quick` skips 128-token exact
 patching and head ablation unless explicitly selected with `--only`.
+
+## Compare the two loaders
+
+After [compiling the tiny checkpoint](../../docs/api.md#optional-offline-compiler),
+run the same workloads with and without `--program` from the repository root.
+
+```bash
+mkdir -p bench-results
+build/tfi_bench tiny.safetensors --device cpu --fp32 --threads 4 --warmup \
+    --only forward_16,forward_last_128,patch_resid_32 --json bench-results/direct.json
+build/tfi_bench tiny.safetensors --device cpu --fp32 --threads 4 --warmup \
+    --only forward_16,forward_last_128,patch_resid_32 --json bench-results/program.json \
+    --program tiny.tfi
+```
+
+The direct run builds its schedule from the checkpoint. The second run reads
+and verifies the saved program. Both costs appear in `load`. Offline compilation
+is separate. Compare `per_ms` for the same workload and unit in each file.
+Repeat the pair in alternating order to check how much timings vary. Only the
+second JSON file includes the `program` path.
 
 ## Tuning
 

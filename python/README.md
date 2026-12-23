@@ -142,9 +142,13 @@ float32 exactly, and `indra --fp16` converts it to fp16.
 Pretrained Hugging Face checkpoints don't go through `indranet`: the separate converter in
 [indranet_hf/](indranet_hf/README.md) writes the same file format from them, with numpy only.
 
-Then `build/indra info model.safetensors` from the repository root. Only built-in components can
-be exported; `indranet.export.export_reference` writes the PyTorch activations the golden tests
-compare against.
+Run `build/indra info model.safetensors` from the repository root to inspect
+the export. Only built-in components can be exported. The golden tests use
+`indranet.export.export_reference` to save PyTorch activations for comparison.
+
+Load the checkpoint directly with `tfi.TransformerModel.load("model.safetensors")`.
+The [optional offline compiler](../docs/api.md#optional-offline-compiler) can
+also save a program to reuse across [compatible training checkpoints](../docs/models.md#when-to-reuse-a-program).
 
 ## Training
 

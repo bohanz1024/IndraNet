@@ -24,6 +24,11 @@ from indranet_hf import convert, translate_config
 summary = convert("path/to/checkpoint", "model.safetensors", dtype="auto")
 ```
 
+To save a [transformer program](../../docs/models.md#transformer-program-files),
+run the [offline compiler](../../docs/api.md#optional-offline-compiler) on
+the converted `model.safetensors`. It reads the IndraNet configuration added
+during conversion. Keep that file with the program for inference.
+
 ## Supported models
 
 | `model_type` | Models | Notes |

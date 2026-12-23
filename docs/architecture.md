@@ -2,11 +2,11 @@
 
 [Back to the README](../README.md)
 
-The engine, tfi, is one library built from layers. Each layer may use only the layers below it.
-The command line (`tools/indra.cpp`) and the Python bindings (`python/tfi/_tfi.cpp`) are thin
-drivers over the public API in `include/tfi/`. `TransformerModel::load` reads a safetensors file with
-the model config in its metadata, written by `indranet.export` or the Hugging Face converter
-(`python/indranet_hf`). C++ callers can also construct a `TransformerModel` from a config and a map of tensors.
+The `tfi` library has seven layers. The [CLI](../tools/indra.cpp) and
+[Python bindings](../python/tfi/_tfi.cpp) call the public API in `include/tfi/`.
+The optional [offline compiler](../compiler/) is a separate executable. It
+uses the model layer's graph representation and writes a [transformer program](#transformer-programs).
+The library can load and run that program without linking LLVM or MLIR.
 
 ## Layers
 
@@ -16,7 +16,7 @@ the model config in its metadata, written by `indranet.export` or the Hugging Fa
 | text | `src/text/` | UTF-8, Unicode tables, the split-pattern regex, tokenizers | support |
 | core | `src/core/` | tensors, the float32 matrix multiply and symmetric eigen-decomposition (`gemm.h`), the memory kept for captures (`buffers.h`), weights (fp32 and fp16, memory mapping), configs, safetensors files | support |
 | backend | `src/backend/` | GPU interface (`backend.h`), shared operations (`backend.cpp`), Metal implementation (`metal/`), chunked GPU work, device selection (`device.cpp`) | core, support |
-| model | `src/model/` | Transformer inference and gradients (`transformer/`), sparse autoencoders and transcoders (`sparse/`), linear probes (`probe/`) | backend, core, text, support |
+| model | `src/model/` | Transformer graphs, program binding, inference and gradients (`transformer/`), sparse autoencoders and transcoders (`sparse/`), linear probes (`probe/`) | backend, core, text, support |
 | analysis | `src/analysis/` | logit lens, Jacobian lens (`jlens.cpp`), DLA, patching, attribution and mixed patching, ablation, circuits | model and below |
 | generation | `src/generation/` | sampling, `generate`, speculative decoding, the prompt-cache runtime | analysis and below |
 
@@ -91,8 +91,9 @@ original prompt index for the seed even after earlier streams finish.
 Both checks read the layers from `CMakeLists.txt` (`TFI_LAYERS`, `tfi_deps_<layer>`).
 
 - **Include checks** in `tools/check_layers.py` (the CTest test `layers`) verify that each local include in
-  `src/` and `include/tfi/` stays within its layer or below. They also reject direct
-  includes of transformer planner and placement headers in analysis.
+  `src/` and `include/tfi/` stays within its layer or below. They also reject
+  direct references to execution and placement internals in analysis,
+  even through a transitive include.
 - **Link checks** use `-DTFI_CHECK_LAYERS=ON`. CMake builds each layer as a shared library linked
   only to the layers below it. A call into a layer above then fails to link, even when the caller
   declared the function itself. CI builds this on pushes to `main` and on pull requests.
@@ -108,27 +109,32 @@ It rejects sources at those depths outside the registered layers.
 
 ## Transformer programs
 
-Previously, loading a checkpoint built tables of layer configurations, weight names
-and hook names. The CPU block and the GPU recorder each used the configurations
-to decide where to normalize, branch and add residuals. Both now consume one
-schedule bound at load time.
+The CPU block and Metal recorder share one schedule for normalization,
+residual branches and additions. The model binds this schedule once when
+it loads. A caller can supply a [saved program](models.md#transformer-program-files)
+or let the model construct one from the checkpoint.
 
 ```text
-Before
-  checkpoint → config and weights → CPU block logic or Metal recorder logic
+Offline, optional
+  checkpoint schema → decoder graph → MLIR rewrites → model.tfi
 
-Now
-  checkpoint schema → decoder graph → optional MLIR compiler → .tfi file
-  load_program(weights, file) → verify file ─┐
-  load(weights) → decoder graph → specialize ┴→ bind → executable
-  generation / analysis / direct call → Forward → run_rows → executable → CPU or Metal
+At load time
+  load(checkpoint)                    → build graph → specialize ┐
+  load_program(checkpoint, model.tfi) → verify graph and choices ┴→ bind weights and steps
+
+Per forward pass
+  tokens or residuals + hooks + history + outputs
+    → Forward → run_rows → bound blocks → CPU kernels or Metal recorder
 ```
+
+### From configuration to program
 
 The [frontend](../src/model/transformer/frontend.cpp) describes the mathematics
 of each supported decoder as a graph. Each value has a stable index, input
 indices, a role, a type, a shape and any weight references. Row count and visible
 key count are separate dynamic dimensions. The graph records one residual entry
-per block, the final readout entry and the K/V outputs.
+per block, the final readout entry and the K/V outputs. A C++ caller constructing
+`TransformerModel` from a config and a map of tensors uses this same frontend.
 
 The optional [offline compiler](../compiler/lowering.cpp) imports that graph
 into the [TFI dialect](../compiler/TFI.td) and verifies it before and after
@@ -138,6 +144,8 @@ marks identities and contiguous head merges as aliases and views. Groups keep
 the original logical results. The [version 1 program](../src/model/transformer/program.h)
 stores the logical edges and these choices as JSON. Weights stay in the
 checkpoint. Only the compiler target links MLIR.
+
+### From program to execution
 
 The model layer accepts the existing decoder topology. The [verifier](../src/model/transformer/program.cpp)
 checks the resolved configuration, typed graph, weight shapes, entry points,
@@ -153,12 +161,19 @@ recorder maps them to device buffers, can record a parallel MLP before attention
 and retains its own projection, GLU and layout choices. Backward uses the bound
 block attributes and saved activations with the existing analytic derivatives.
 
-The executable is immutable. Binding maps logical roles to public hook names.
-Each call supplies its own edits, captures, cache state, placement and row plan.
-For example, editing a key changes both the key used in attention and the value
-written to the cache. A later call can use a different edit or none at all
-without recompiling. Layer Join, last-row pruning and FP16 retry stay in the
-runtime, where the request and the device are known.
+### How hooks survive projection grouping
+
+Consider the first block of the [tiny example](api.md#example-checkpoint).
+The compiler groups the query, key and value projections because they read
+the same input. The group still produces three results. The key then passes
+through the head reshape and rotary embedding. Binding maps the resulting
+`key` role to `blocks.0.attn.hook_k`. The compiler never needs the hook name.
+
+On a cached pass an edit at that hook changes both the key used by attention
+and the key written to the cache. A later call without the edit uses the
+same immutable executable. Previously cached rows keep their earlier values.
+Use a fresh cache to compare against a fully unedited sequence. Layer Join,
+last-row pruning, placement and FP16 retry remain runtime decisions.
 
 ## Transformer execution
 

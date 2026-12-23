@@ -1,5 +1,5 @@
 # The tfi Python module (the engine's bindings), built from this repository with CMake and nanobind:
-#   pip install git+https://github.com/SDUzbh/IndraNet     or, in a checkout,   pip install .
+#   pip install git+https://github.com/bohanz1024/IndraNet.git     or, in a checkout,   pip install .
 # The indranet package (PyTorch models, training, export) is python/pyproject.toml: pip install ./python
 [build-system]
 requires = ["scikit-build-core>=0.11", "nanobind>=2.0"]

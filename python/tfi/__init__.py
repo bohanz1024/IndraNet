@@ -1,30 +1,31 @@
-"""tfi: Python bindings for IndraNet's C++ interpretability engine.
+"""Python bindings for IndraNet's C++ interpretability engine.
 
-Install them with ``pip install git+https://github.com/SDUzbh/IndraNet`` (or ``pip install .`` in a checkout;
-needs CMake and a C++20 compiler), then::
+Install with ``python -m pip install .`` in the repository root. The build needs
+CMake and a C++20 compiler. For a checkpoint exported by indranet or converted
+by indranet_hf, the following example uses integer token IDs.
 
     import tfi
 
-    model = tfi.TransformerModel.load("model.safetensors")            # indranet.export or indranet_hf files
-    tokens = model.tokenize("The capital of France is")
-    logits, cache = model.run_with_cache(tokens, names=["blocks.0.attn.hook_pattern"])
-    cache["blocks.0.attn.hook_pattern"].shape                # (heads, T, T), float32 numpy
+    model = tfi.TransformerModel.load("model.safetensors")
+    clean = [5, 17, 3, 5, 17]
+    corrupt = [5, 17, 8, 5, 17]
+    site = "blocks.0.attn.hook_z"
+    logits, cache = model.run_with_cache(clean, names=[site])
+    head_dim = cache[site].shape[-1]
+    ablate = tfi.Intervention.set_head(0, head_dim)
+    edited = model.forward(clean, hooks={site: ablate})
 
-    def zero_head_3(z, name):                                # hooks may edit activations
-        z[:, 3, :] = 0                                       # hook_z is (T, heads, d_head)
-    model.forward(tokens, hooks={"blocks.0.attn.hook_z": zero_head_3})
-    model.forward(tokens, hooks={"blocks.0.attn.hook_z": tfi.Intervention.set_head(3, d_head)})  # the same, made by
-                                                                                    # the pass itself (on the GPU)
+    lens = tfi.lens_grid(model, clean)
+    patch = tfi.patch(model, clean, corrupt, "resid_pre", pos=-1,
+                      target=3, other=9, method="attribution")
+    new_ids = tfi.generate(model, clean, max_new_tokens=3)
 
-    tfi.lens_grid(model, tokens)                             # logit lens, every position
-    tfi.direct_logit_attribution(model, tokens, pos=-1, target=model.tokenize(" Paris", False)[0])
-    tfi.patch(model, clean, corrupt, "resid_pre", pos=-1, target=t, other=o, method="attribution")
+If you saved a program with ``tfi_compile``, use
+``tfi.TransformerModel.load_program("model.safetensors", "model.tfi")``.
+Both loaders accept ``fp16=True`` and work without MLIR at runtime.
 
-    new = tfi.generate(model, "The capital of France is", max_new_tokens=20)   # KV cache; hooks= apply
-    model.decode(new)                                                          # at every step
-
-Arrays come back as float32 numpy arrays (no copy of the engine's buffers); results of the analyses are
-dicts of arrays and lists. Engine calls release the GIL. The functions mirror include/tfi/analysis.h.
+Logits and activations are float32 NumPy arrays. Native passes release the
+GIL and Python callbacks reacquire it. See docs/api.md for more examples.
 """
 try:
     from ._tfi import (  # noqa: F401

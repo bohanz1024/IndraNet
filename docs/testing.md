@@ -92,19 +92,11 @@ the engine and CLI with make. The bindings tests run `make python` using the
 active interpreter and skip if CMake or nanobind is missing. The Hugging Face
 comparisons skip cases that require unavailable packages or model classes.
 
-The [program tests](../tests/unit/program.cpp) run in the core group on every
-build. They check invalid graphs, alternate legal schedules, hook order and
-the keys committed to the cache. To test the complete MLIR export and load
-path, [build the compiler](api.md#optional-offline-compiler), then run
-`python -m pytest python/tests/test_tfi.py -k offline_program`. These cases
-compare FP32 and FP16 cached decoding and exact and attribution patch effects.
-Set `TFI_COMPILER` to the executable path for a different build directory.
-
 The [C++ runner](../tests/unit/main.cpp) accepts five groups.
 
 | Group | Covers |
 |---|---|
-| `core` | JSON, settings, safetensors, tokenizer, tensors, math, planner, attention and sampler |
+| `core` | JSON, settings, safetensors, transformer programs, tokenizer, tensors, math, planner, attention and sampler |
 | `analysis` | Hooks, caches, batching, generation, logit lens, DLA, patching, ablation and circuits |
 | `grad` | Finite differences, attribution and mixed patching, pullbacks and Jacobian lens |
 | `fp16` | Conversion, weights, KV precision and analysis invariants with fp16 weights |
@@ -127,6 +119,29 @@ cmake --build build-cmake --parallel
 ctest --test-dir build-cmake --output-on-failure
 ctest --test-dir build-cmake -R unit_gpu
 ```
+
+### Transformer program checks
+
+The [C++ tests](../tests/unit/program.cpp) run without MLIR. They reject
+invalid programs, load a legal alternative schedule, check capture and edit
+order, and compare the edited keys with the cache. Run this case alone with
+`make test GROUPS=core FILTER="program verification"`.
+
+For an end-to-end check, [build the compiler](api.md#optional-offline-compiler)
+and run the [Python integration tests](../python/tests/test_tfi.py).
+
+```bash
+TFI_COMPILER="$PWD/build/compiler/tfi_compile" \
+    python -m pytest -q python/tests/test_tfi.py -k offline_program
+```
+
+These tests inspect the rewritten MLIR, compare both loaders for FP32 and
+FP16 cached decoding and patching, and check that an incompatible checkpoint
+or illegal kernel fails. They also check that the compiler refuses to write
+over its input. Set `TFI_COMPILER` to the executable you want to test.
+If the variable is unset, pytest looks in `build/compiler/` and skips these
+cases when the tool is absent. The default CI builds exercise the runtime
+without building the optional compiler.
 
 ## CI and releases
 

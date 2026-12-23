@@ -1,6 +1,6 @@
 # Building and the APIs
 
-[Back to the README](../README.md) · [C++](#c-api) · [Python](#python-bindings) · [Hook shapes](#hook-shapes) · [Batches](#batches-and-prefixes) · [Analysis](#analysis)
+[Back to the README](../README.md) · [Offline compiler](#optional-offline-compiler) · [C++](#c-api) · [Python](#python-bindings) · [Hook shapes](#hook-shapes) · [Batches](#batches-and-prefixes) · [Analysis](#analysis)
 
 Use `tfi` to run and inspect an exported model. The separate
 [`indranet` package](../python/README.md) builds and trains PyTorch models.
@@ -43,7 +43,7 @@ Use `--device` with the CLI, `tfi.set_device` in Python or `set_device` from
 
 ### Example checkpoint
 
-Both examples use the same two-layer model and integer token IDs. Install
+The examples use the same two-layer model and integer token IDs. Install
 `python -m pip install -e python` for this export step. The weights are random,
 so use this example to check shapes and calls. For text, use a checkpoint
 with a [tokenizer or vocabulary](models.md#text-input).
@@ -60,34 +60,76 @@ export_model(model, "tiny.safetensors")
 
 ### Optional offline compiler
 
-Use `tfi_compile` to save a reusable [transformer program](architecture.md#transformer-programs)
-for an exported checkpoint. The compiler needs matching MLIR and LLVM development
-files, including `mlir-tblgen`. This example uses MLIR 21.1.8. Point `MLIR_DIR`
-at the directory containing `MLIRConfig.cmake`.
+Ordinary `TransformerModel.load` calls build a program in memory. To inspect
+the compiler's choices or reuse a saved program across runs, build
+`tfi_compile` and use `load_program`. Both loaders return the same model type.
+Only the offline tool needs LLVM and MLIR. The default build leaves
+`TFI_BUILD_COMPILER` off.
+
+The compiler needs matching LLVM and MLIR development packages. If you already
+have them, set `MLIR_DIR` to the directory containing `MLIRConfig.cmake` and
+skip the installation step. A working `clang` alone does not establish that
+the MLIR headers, libraries and TableGen tool are present.
+
+For example, this local installation was tested on Apple silicon. Run it once
+from the repository root with micromamba available.
+
+```bash
+micromamba create -p "$PWD/build/mlir" --override-channels -c conda-forge mlir=21.1.8
+```
+
+To check that installation, run the following commands. Both tools should
+report the same version.
+
+```bash
+test -f build/mlir/lib/cmake/mlir/MLIRConfig.cmake
+build/mlir/bin/llvm-config --version
+build/mlir/bin/mlir-tblgen --version
+```
+
+Build the tool in its own directory and compile the [example checkpoint](#example-checkpoint).
+The default path below uses that local installation without changing your shell's
+compiler or search path.
 
 ```bash
 cmake -S . -B build/compiler -DTFI_BUILD_COMPILER=ON \
-    -DMLIR_DIR=/path/to/llvm/lib/cmake/mlir
+    -DMLIR_DIR="${MLIR_DIR:-$PWD/build/mlir/lib/cmake/mlir}"
 cmake --build build/compiler --target tfi_compile --parallel
-build/compiler/tfi_compile tiny.safetensors -o tiny.tfi
+build/compiler/tfi_compile tiny.safetensors -o tiny.tfi --dump-mlir 2>tiny.mlir
 ```
 
-Append `--dump-mlir` to print the rewritten graph to standard error. Keep
-the checkpoint for the weights. Load the program with either API.
+The [program file](models.md#transformer-program-files) is `tiny.tfi`.
+The optional `--dump-mlir` prints the rewritten graph to standard error.
+The command above saves it in `tiny.mlir` for inspection. Keep the LLVM
+installation available to the compiler if it links a shared LLVM library.
+To run the model elsewhere, take the checkpoint and the `.tfi` file with you.
+
+In C++, replace the load line in the [example below](#c-api) with this call.
 
 ```cpp
-auto model = tfi::TransformerModel::load_program("tiny.safetensors", "tiny.tfi");
+auto m = tfi::TransformerModel::load_program("tiny.safetensors", "tiny.tfi");
 ```
+
+In Python, reuse one model to capture a head's output, ablate it and measure
+the change in the last row's logits. The edit applies to one call.
 
 ```python
+import numpy as np
 import tfi
-model = tfi.TransformerModel.load_program("tiny.safetensors", "tiny.tfi")
+
+m = tfi.TransformerModel.load_program("tiny.safetensors", "tiny.tfi")
+tokens = [5, 17, 3, 5, 17]
+site = "blocks.0.attn.hook_z"
+base, acts = m.run_with_cache(tokens, names=[site], last_only=True)
+zero = tfi.Intervention.set_head(0, acts[site].shape[-1])
+edited = m.forward(tokens, hooks={site: zero}, last_only=True)
+print(np.max(np.abs(edited - base)))
+np.testing.assert_allclose(m.forward(tokens, last_only=True), base, rtol=1e-4, atol=1e-5)
 ```
 
-The optional precision argument works as in `load`. A mismatched checkpoint
-or unsupported program raises an error. Reuse the loaded model across analyses
-with different hooks, caches and output selections. Both loaders work without
-MLIR installed on the machine running the model.
+For FP16 weights, pass `fp16=True` in Python or `tfi::WeightFormat::fp16` as
+the third argument in C++. The [benchmark](../tools/bench/README.md#compare-the-two-loaders)
+accepts `--program tiny.tfi`. The `indra` CLI always loads the checkpoint directly.
 
 ## C++ API
 
@@ -154,7 +196,7 @@ link `tfi::tfi` for the include path, C++20 and platform libraries.
 
 ```cmake
 include(FetchContent)
-FetchContent_Declare(indranet GIT_REPOSITORY https://github.com/SDUzbh/IndraNet GIT_TAG main)
+FetchContent_Declare(indranet GIT_REPOSITORY https://github.com/bohanz1024/IndraNet.git GIT_TAG main)
 FetchContent_MakeAvailable(indranet)
 add_executable(app app.cpp)
 target_link_libraries(app PRIVATE tfi::tfi)
@@ -172,7 +214,7 @@ With `make install` and `pkg-config` installed, compile directly with
 
 | Header | API |
 |---|---|
-| [transformer.h](../include/tfi/transformer.h) | `TransformerModel::load`, `forward`, `forward_from`, `run_with_cache`, `run_with_gradients`, hooks and KV caches |
+| [transformer.h](../include/tfi/transformer.h) | `TransformerModel::load`, [`load_program`](#optional-offline-compiler), `forward`, `forward_from`, `run_with_cache`, `run_with_gradients`, hooks and KV caches |
 | [batch.h](../include/tfi/batch.h) | `BatchOptions`, `BatchRows`, `run_batch` and `prefill` |
 | [analysis.h](../include/tfi/analysis.h) | Lenses, attribution, patching, head scores, ablation and weight analysis |
 | [jlens.h](../include/tfi/jlens.h) | `JacobianLens`, fit and merge operations and token vectors |
@@ -195,8 +237,11 @@ for [row selection and captures](#batches-and-prefixes) across suffixes.
 
 ## Python bindings
 
-The Python snippets below run in order after the example export. Load with
-`fp16=True` to request [half-precision storage](models.md#file-formats).
+The Python snippets below run in order after the [example export](#example-checkpoint).
+If you compiled the checkpoint, replace the load call below with
+`tfi.TransformerModel.load_program("tiny.safetensors", "tiny.tfi")`.
+Both loaders accept `fp16=True` for
+[half-precision storage](models.md#file-formats).
 Use `help(tfi.TransformerModel.run_batch)` or `help(tfi.patch)` for installed signatures.
 
 ```python

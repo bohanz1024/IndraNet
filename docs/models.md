@@ -49,6 +49,46 @@ aligns matrices on 16 KiB boundaries. For FP16 inference, matching
 those matrices. BF16 matrices require conversion. Memory-mapped pages still
 contribute to resident memory as the model reads them.
 
+## Transformer program files
+
+The checkpoint is sufficient for normal use. The [offline compiler](api.md#optional-offline-compiler)
+can also save a program for a supported decoder. Each file has a different role.
+
+| File | Contents | Used by |
+|---|---|---|
+| `model.safetensors` | Model configuration, weights and any vocabulary or tokenizer | `load`, `load_program`, `indra` and `tfi_compile` |
+| `model.tfi` | A versioned JSON description of the decoder and its execution choices | `load_program` and `tfi_bench --program`, alongside the checkpoint |
+| `model.mlir` | Optional text dump of the rewritten graph from `--dump-mlir` | People inspecting the compiler output |
+
+### When to reuse a program
+
+You can keep one program across prompts, batch sizes, hooks, analyses, CPU
+and Metal execution, and FP32 or FP16 weight loading. You can also use it
+with new training checkpoints if the model configuration and weight layout
+still match. The file contains no learned values, captured activations or
+live KV cache.
+
+Recompile after changing the decoder, even when the tensor dimensions stay
+the same. For example, changing a layer's normalization epsilon affects the
+computation. The loader checks the resolved configuration, including layer
+overrides, and rejects incompatible files. It also checks the graph and
+the weight names and shapes.
+
+### Reading version 1
+
+The top-level `format` is `tfi.program` and `version` is `1`. The `config`
+field holds the original configuration as a JSON string. The `weights` table
+maps required tensor names to shapes. Indices refer to the `values` array.
+
+| Field | Meaning |
+|---|---|
+| `values` | Each result has an operation, a logical role (`port`), a layer, input indices, weight names, shape, type, kernel, group and last use. In a shape, `-1` means query rows and `-2` means visible keys. |
+| `entries` | One residual input index per block, followed by the input to the final readout. |
+| `state` | The key and value result indices for each block. The current request determines whether to store those tensors. |
+
+Version 1 covers the [decoder operations supported by TFI](architecture.md#transformer-programs).
+Sparse autoencoders, transcoders and probes keep their own safetensors loaders.
+
 ## Converting Hugging Face checkpoints
 
 Check the converter's [supported model types](../python/indranet_hf/README.md#supported-models)

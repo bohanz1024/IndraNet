@@ -1761,6 +1761,30 @@ void test_gpu_batch() {
     CHECK_THROWS(batch.floats(c1));
 }
 
+void test_gpu_edges() {
+    const auto cfg = tiny([](ModelConfig& c) {
+        c.n_layers = 3;
+        c.n_kv_heads = 2;
+        c.qk_norm = true;
+    });
+    const std::vector<CircuitEdge> edges{{0, 1, 2, 2, "k"}, {1, 2, 2, 2, "k"}, {0, 1, 2, 3, "v"},
+                                         {0, 1, 0, 4, "mlp"}, {0, 2, 1, 1, "q"}, {1, 0, 2, 2, "mlp"}};
+    const Tokens clean = seq(9, 7), corrupt = seq(9, 4);
+    const auto previous = device();
+    for (auto format : {WeightFormat::fp32, WeightFormat::fp16}) {
+        const TransformerModel m = random_model(cfg, 42, format);
+        if (!m.gpu()) return;
+        for (bool joint : {false, true}) {
+            set_device(Device::Cpu);
+            const auto expected = patch_edges(m, clean, corrupt, edges, 7, 1, 2, joint);
+            set_device(Device::Gpu);
+            const auto got = patch_edges(m, clean, corrupt, edges, 7, 1, 2, joint);
+            set_device(previous);
+            CHECK(max_abs_diff(got.effect, expected.effect) < tol_for(m, 1e-4));
+        }
+    }
+}
+
 // circuits on the GPU = on the CPU: composition scores to float rounding (a different but equal
 // formula), OV copying and two-head paths exactly but for near-ties. Splitting the work into
 // smaller command buffers or runs changes nothing; a command buffer that fails is run again, with

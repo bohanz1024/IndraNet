@@ -50,6 +50,8 @@ Commands
   heads      attention-head pattern scores on repeated text    [--seg 24] [--samples 8] [--seed 0]
   patch      activation patching, clean -> corrupted           --clean --corrupt --target [--other] [--pos]
                                                                [--site resid_pre|resid_mid|resid_post|attn_out|mlp_out|heads]
+             direct edge tests instead of --site               --edges "0,1,1,2,k;1,2,1,10,mlp" [--joint]
+             each edge: writer layer, head, reader layer, head or unit, q|k|v|mlp
                                                                [--raw: show patched - corrupted instead of normalizing]
                                                                [--method exact (default)|attribution|mixed] [--steps 1]
                                                                [--verify 10] [--compare]
@@ -172,7 +174,7 @@ const std::map<std::string, std::set<std::string>>& command_options() {
             {"heads", {"seg", "samples", "seed"}},
             {"patch",
              {"clean", "clean-text", "corrupt", "corrupt-text", "no-special-tokens", "pos", "target", "other", "site",
-              "raw", "method", "steps", "verify", "compare"}},
+              "raw", "method", "steps", "verify", "compare", "edges", "joint"}},
             {"ablate", with_input({"mode", "reference", "reference-text", "reference-file", "reference-random"})},
             {"circuits", {"top", "tokens-sampled"}},
             {"attn", with_input({"layer", "head", "top", "pos"})},
@@ -284,11 +286,13 @@ std::string opt_str(const std::optional<double>& v) {
 void print_matrix(const Tensor& t, const std::vector<std::string>& rows, const std::vector<std::string>& cols,
                   const char* fmt = "%7.3f", const std::vector<uint8_t>* marks = nullptr) {
     const char* col = marks ? "%7s " : "%7s";  // a mark takes one more character per entry
-    std::printf("%8s", "");
+    int width = 8;
+    for (const auto& row : rows) width = std::max(width, static_cast<int>(row.size()));
+    std::printf("%*s", width, "");
     for (const auto& c : cols) std::printf(col, c.c_str());
     std::printf("\n");
     for (size_t r = 0; r < rows.size(); ++r) {
-        std::printf("%8s", rows[r].c_str());
+        std::printf("%*s", width, rows[r].c_str());
         for (size_t c = 0; c < cols.size(); ++c) {
             const size_t i = r * cols.size() + c;
             const float v = t.data[i];
@@ -618,16 +622,39 @@ int cmd_heads(const Args& a, const TransformerModel& m) {
     return 0;
 }
 
+std::vector<CircuitEdge> parse_edges(const std::string& text) {
+    if (text.empty() || text.back() == ';') throw std::invalid_argument("empty circuit edge");
+    std::istringstream input(text);
+    std::vector<CircuitEdge> edges;
+    for (std::string s; std::getline(input, s, ';');) {
+        std::istringstream row(s);
+        CircuitEdge e;
+        char a, b, c, d;
+        std::string extra;
+        if (!(row >> e.writer_layer >> a >> e.writer_head >> b >> e.reader_layer >> c >> e.reader >> d >> e.port) ||
+            a != ',' || b != ',' || c != ',' || d != ',' || row >> extra)
+            throw std::invalid_argument("expected an edge like 0,1,1,2,k");
+        edges.push_back(std::move(e));
+    }
+    return edges;
+}
+
 int cmd_patch(const Args& a, const TransformerModel& m) {
     const Tokens clean = input_tokens(a, m, "clean"), corrupt = input_tokens(a, m, "corrupt");
     const int64_t pos = resolve_pos(a, clean);
     const int64_t target = parse_token(m, a.require("target")), other = token_opt(a, m, "other", -1);
-    const std::string site = a.get("site", "resid_pre"), method = a.get("method", "exact");
+    const bool edges = a.has("edges");
+    const std::string site = edges ? "edges" : a.get("site", "resid_pre"), method = a.get("method", "exact");
+    if (edges && (a.has("site") || method != "exact" || a.has("steps") || a.has("verify") || a.has("compare")))
+        throw std::invalid_argument("--edges runs exact patching without --site, --steps, --verify or --compare");
+    if (!edges && a.has("joint")) throw std::invalid_argument("--joint requires --edges");
     if (method != "exact" && method != "attribution" && method != "mixed")
         throw std::invalid_argument(std::format("--method must be exact, attribution or mixed, not '{}'", method));
     const int64_t steps = a.get_int("steps", 1), verify = a.get_int("verify", 10);
     const bool heads = site == "heads";
     auto run = [&](const std::string& how) {
+        if (edges)
+            return patch_edges(m, clean, corrupt, parse_edges(a.get("edges")), pos, target, other, a.has("joint"));
         if (how == "attribution")
             return heads ? attribution_patch_heads(m, clean, corrupt, pos, target, other, steps)
                          : attribution_patch_residual(m, clean, corrupt, site, pos, target, other, steps);

@@ -114,6 +114,11 @@ void run_job(const TransformerModel& m, const Job& job, const std::function<void
                 throw std::logic_error("run_job: a pass's rows differ from the job's");
         }
         Forward request{m, passes, job.logit_tokens.empty() ? job.output : Output::last_final};
+        if (job.capture_stop >= 0) {
+            if (job.output != Output::none || job.captures.empty() || b.shared() || job.capture_stop <= b.layer)
+                throw std::logic_error("run_job: invalid capture range");
+            request.rows.stop = job.capture_stop;
+        }
         request.rows.gpu = plan.gpu;
         if (job.baseline && std::ranges::any_of(passes, [](const Segment& s) { return s.start > 0; })) {
             RowBatch& rows = request.rows;

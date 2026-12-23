@@ -1,5 +1,71 @@
 # Algorithms
 
+## Discover a circuit
+
+[circuits.py](circuits.py) searches for direct attention-head connections to
+other heads and individual MLP units. It needs the [Python bindings](../docs/api.md#build).
+For an in-place build, set `PYTHONPATH=python:.` at the repository root.
+
+Use a JSONL panel with one aligned pair of token sequences per line. The
+optional `pos` defaults to the final predictor. Omit `other` to measure the
+log probability of `target` instead of a logit difference.
+
+```json
+{"clean":[5,17,3,5,17],"corrupt":[5,17,8,5,17],"target":3,"other":8}
+```
+
+For the two-layer [induction example](../examples/induction_heads.py), allow
+all eight heads and no MLP units. Supply separate prompts for evaluation.
+
+```bash
+python -m algo.circuits induction.safetensors train.jsonl --holdout test.jsonl \
+  --heads 8 --units 0 --top 8 --retain 0.95 --dot circuit.dot > circuit.json
+```
+
+The JSON includes the exact signed effect of every candidate on every row,
+the initial and retained edge lists, and scores before and after pruning.
+The DOT file shows the retained topology. Each edge is an array of writer
+block, writer head, reader block, reader index and port (`q`, `k`, `v` or
+`mlp`). A node like `L3M12` is unit 12 of block 3.
+
+```python
+from algo.circuits import Circuit, discover
+
+initial, ranked = discover(model, train_rows, heads=6, units=8, top=10)
+graph = initial.prune(model, train_rows, retain=0.95)
+held_out = graph.evaluate(model, test_rows)
+fixed = Circuit(saved_json["edges"])
+shared = graph.compare(fixed)["shared"]
+```
+
+1. **Screen nodes.** For each head and unit, sum the activation difference
+   times the corrupted metric gradient across positions and head dimensions.
+   Rank by mean absolute effect across examples. The head and unit budgets
+   apply globally. The screen can miss interacting nodes. Supply an explicit
+   list such as `candidates=[(0, 2, 1, 0, "v")]` to bypass screening.
+2. **Measure edges.** Enumerate valid connections between selected nodes and
+   run [exact edge patching](../docs/methods.md#direct-edge-patching). Keep
+   up to `top` nonzero edges by mean absolute effect. Inspect the signed
+   effects to distinguish suppression from restoration.
+3. **Prune.** Restore the selected receivers together. Reverse the prompts
+   while scoring the same tokens to measure damage to clean behavior.
+   Try removing edges from weakest to strongest, keeping at least one.
+   With `retain=0.95`, a removal must keep the sum of absolute changes within
+   5% of the original graph's total absolute effect in **each** direction.
+   This is a greedy search. The budget applies to the initial graph, so it
+   cannot guarantee 95% recovery of model behavior.
+4. **Evaluate on new examples.** For clean minus corrupted gaps `g`, let `x`
+   be the restored minus corrupted metric, or clean minus reverse-patched
+   metric. Each fidelity is `1 - sum(abs(g - x)) / sum(abs(g))`. Perfect
+   recovery scores 1, no change scores 0, and a larger error can score
+   below 0. All-zero gaps give `null`. Inspect the raw gaps for weak contrasts.
+
+Use separate discovery and evaluation panels. Compare graphs only on the
+same checkpoint. Overlapping edges are candidates for a shared mechanism.
+Evaluate a fixed graph on each task to test its contribution. Other paths
+remain active during replay, so these tests alone cannot prove that the
+graph is necessary or sufficient in isolation.
+
 ## Find commitment for a chosen factor
 
 [commit.py](commit.py) asks when changing the predictor's residual makes a

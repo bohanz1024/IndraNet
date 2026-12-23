@@ -402,6 +402,54 @@ void test_patching(const TransformerModel& m) {
         if (!std::isnan(r.effect.data[i])) CHECK_NEAR(r.values.data[i], r.effect.data[i] / r.gap(), 1e-5);
 }
 
+void test_patch_edges(const TransformerModel& m) {
+    // An independent reference. Run whole prompts and keep the reader's siblings fixed,
+    // including heads sharing its K/V. Only the writer's direct residual path is open.
+    const Tokens clean = seq(7, 8), corrupt = seq(7, 9);
+    const int64_t T = std::ssize(clean), h = m.layer_cfg(1).n_heads - 1;
+    const auto& c = m.layer_cfg(1);
+    ActivationCache a, b, induced;
+    const float good = logit_metric(m.run_with_cache(clean, a), T - 1, 1, 2);
+    const float bad = logit_metric(m.run_with_cache(corrupt, b), T - 1, 1, 2);
+    Hooks isolate;
+    isolate.add("blocks.0.attn.hook_z", [&](const std::string& name, Tensor& z) {
+        for (int64_t t = 0; t < T; ++t)
+            for (int64_t d = 0; d < z.shape[2]; ++d) z.at({t, 1, d}) = a.at(name).at({t, 1, d});
+    });
+    for (const auto* name : {"blocks.0.hook_mlp_out", "blocks.1.hook_attn_out"})
+        if (b.contains(name)) isolate.add(name, [&](const std::string& n, Tensor& x) { x = b.at(n); });
+    m.run_with_cache(corrupt, induced, nullptr, &isolate);
+    std::vector<CircuitEdge> edges{{0, 1, 1, h, "q"}, {0, 1, 1, h, "k"}, {0, 1, 1, h, "v"}};
+    if (c.has_mlp()) edges.push_back({0, 1, 1, 2, "mlp"});
+    if (m.layer_cfg(0).has_mlp() && !m.layer_cfg(0).parallel_residual) edges.push_back({0, 1, 0, 3, "mlp"});
+    const PatchResult r = patch_edges(m, clean, corrupt, edges, T - 1, 1, 2);
+    CHECK_NEAR(r.clean_metric, good, 1e-5);
+    CHECK_NEAR(r.corrupt_metric, bad, 1e-5);
+    CHECK(r.effect.shape == (Shape{std::ssize(edges), 1}));
+    for (size_t i = 0; i < edges.size(); ++i) {
+        const auto& e = edges[i];
+        Hooks read;
+        if (e.port == "mlp") {
+            read.add(std::format("blocks.{}.mlp.hook_post", e.reader_layer), [&](const std::string& name, Tensor& x) {
+                for (int64_t t = 0; t < T; ++t) x.at({t, e.reader}) = induced.at(name).at({t, e.reader});
+            });
+        } else {
+            read.add("blocks.1.attn.hook_" + e.port, [&](const std::string& name, Tensor& x) {
+                const int64_t j = e.port == "q" ? h : c.kv_heads() - 1;
+                for (int64_t t = 0; t < T; ++t)
+                    for (int64_t d = 0; d < x.shape[2]; ++d) x.at({j, t, d}) = induced.at(name).at({j, t, d});
+            });
+            read.add("blocks.1.attn.hook_z", [&](const std::string& name, Tensor& x) {
+                for (int64_t t = 0; t < T; ++t)
+                    for (int64_t j = 0; j < h; ++j)
+                        for (int64_t d = 0; d < x.shape[2]; ++d) x.at({t, j, d}) = b.at(name).at({t, j, d});
+            });
+        }
+        const float effect = logit_metric(m.forward(corrupt, &read), T - 1, 1, 2) - bad;
+        CHECK_NEAR(r.effect.data[i], effect, 2e-5);
+    }
+}
+
 void test_patching_edge_cases(const TransformerModel& m) {
     const bool has_mlp = m.layer_cfg(0).has_mlp();
     // Identical inputs: zero gap. No NaN effects, values undefined (all NaN), nothing claims to restore.

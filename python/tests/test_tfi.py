@@ -127,12 +127,107 @@ def test_offline_program(tfi, compiler, tmp_path, fp16):
         def effects(model):
             return tfi.patch(model, TOKENS, CORRUPT, "heads", pos=-1, target=7, other=3, method=method)["effect"]
         np.testing.assert_array_equal(effects(m), effects(ref))
+    edges = [(0, 1, 1, 2, "k"), (0, 3, 0, 4, "mlp")]
+    for joint in (False, True):
+        def replay(model):
+            return tfi.patch_edges(model, TOKENS, CORRUPT, edges, -1, 7, 3, joint=joint)["effect"]
+        np.testing.assert_array_equal(replay(m), replay(ref))
     assert program.read_bytes() == original
     broken = json.loads(original)
     broken["values"][-1]["kernel"] = "unsupported"
     program.write_text(json.dumps(broken))
     with pytest.raises((ValueError, RuntimeError), match="kernel"):
         tfi.TransformerModel.load_program(str(path), str(program))
+
+
+def test_joint_edges(tfi, tmp_path):
+    """Two writers converge on one key. The sibling sharing this key reads a different value edit."""
+    _, path = exported(tmp_path, n_layers=3, n_kv_heads=2, qk_norm=True)
+    m = tfi.TransformerModel.load(str(path))
+    edges = [(0, 1, 2, 2, "k"), (1, 2, 2, 2, "k"), (0, 1, 2, 3, "v"), (0, 1, 0, 4, "mlp")]
+    donor, clean = m.run_with_cache(TOKENS[:-1])
+    base, corrupt = m.run_with_cache(CORRUPT[:-1])
+
+    def run(edits):
+        hooks = {k: (lambda x, name: edits[name]) for k in edits}
+        return m.run_with_cache(CORRUPT[:-1], hooks=hooks)
+
+    def replace(name, i):
+        z = corrupt[name].copy()
+        z[:, i] = clean[name][:, i]
+        return z
+
+    edits = {"blocks.0.attn.hook_z": replace("blocks.0.attn.hook_z", 1),
+             "blocks.0.hook_mlp_out": corrupt["blocks.0.hook_mlp_out"],
+             "blocks.1.hook_mlp_out": corrupt["blocks.1.hook_mlp_out"],
+             "blocks.1.hook_attn_out": corrupt["blocks.1.hook_attn_out"]}
+    _, first = run(edits)
+    del edits["blocks.1.hook_attn_out"]
+    edits["blocks.1.attn.hook_z"] = replace("blocks.1.attn.hook_z", 2)
+    _, both = run(edits)
+    z, post = "blocks.2.attn.hook_z", "blocks.0.mlp.hook_post"
+    out = {name: corrupt[name].copy() for name in (z, post)}
+    for h, port, cache in [(2, "k", both), (3, "v", first)]:
+        name = "blocks.2.attn.hook_" + port
+        _, changed = run({name: cache[name]})
+        out[z][:, h] = changed[z][:, h]
+    out[post][:, 4] = first[post][:, 4]
+    # The unselected heads in block 2 still see the earlier MLP edit.
+    def readers(x, name):
+        x[:, 2:] = out[name][:, 2:]
+
+    patched = m.forward(CORRUPT[:-1], hooks={post: lambda x, name: out[name], z: readers})
+    for other in (-1, 3):
+        def metric(logits):
+            return tfi.logit_metric(logits, -1, 7, other)
+        for order in (edges, list(reversed(edges))):
+            r = tfi.patch_edges(m, TOKENS, CORRUPT, order, -2, 7, other, joint=True)
+            assert r["row_labels"] == ["joint"]
+            assert r["clean_metric"] == pytest.approx(metric(donor), abs=1e-6)
+            assert r["corrupt_metric"] == pytest.approx(metric(base), abs=1e-6)
+            assert r["effect"][0, 0] == pytest.approx(metric(patched) - metric(base), abs=1e-6)
+            assert r["values"][0, 0] == pytest.approx(r["effect"][0, 0] /
+                                                       (r["clean_metric"] - r["corrupt_metric"]), rel=1e-5)
+    same = tfi.patch_edges(m, TOKENS, CORRUPT, edges, 1, 7)
+    assert not same["normalized"] and np.isnan(same["values"]).all() and not same["effect"].any()
+
+
+def test_invalid_edges(tfi, tmp_path):
+    _, path = exported(tmp_path, parallel_residual=True, layer_overrides={1: {"mlp": "none"}})
+    m = tfi.TransformerModel.load(str(path))
+    assert m.layer_parallel_residual == [True, True]
+    for edge in [(1, 0, 0, 1, "q"), (0, 1, 0, 1, "k"), (0, 1, 0, 3, "mlp"), (0, 0, 1, 1, "mlp"),
+                 (0, 0, 1, 1, "x"), (0, -1, 1, 0, "v"), (0, 0, 1, 4, "k"), (0, 0, 2, 0, "q")]:
+        with pytest.raises((ValueError, IndexError)):
+            tfi.patch_edges(m, TOKENS, CORRUPT, [edge], -1, 7)
+    for edges in ([], [(0, 1, 1, 0, "v")] * 2):
+        with pytest.raises(ValueError):
+            tfi.patch_edges(m, TOKENS, CORRUPT, edges, -1, 7)
+
+
+def test_circuit_discovery(tfi, tmp_path):
+    from algo.circuits import Circuit, discover
+
+    _, path = exported(tmp_path, n_layers=3, n_kv_heads=2, layer_overrides={1: {"parallel_residual": True}})
+    m = tfi.TransformerModel.load(str(path))
+    panel = [dict(clean=TOKENS, corrupt=CORRUPT, target=7, other=3),
+             dict(clean=TOKENS, corrupt=CORRUPT, target=5, pos=-2)]
+    graph, scores = discover(m, panel, heads=12, units=3, top=5)
+    assert len(graph.edges) == 5
+    assert [s["mean_abs"] for s in scores] == sorted((s["mean_abs"] for s in scores), reverse=True)
+    edges = [s["edge"] for s in scores]
+    assert {e.port for e in edges} == {"q", "k", "v", "mlp"}
+    assert all(e.writer_layer != 1 or e.reader_layer > 1 for e in edges)
+    exact = tfi.patch_edges(m, TOKENS, CORRUPT, edges, -1, 7, 3)
+    np.testing.assert_allclose(exact["effect"][:, 0], [s["effects"][0] for s in scores], atol=1e-6)
+    pruned = graph.prune(m, panel)
+    before, after = graph.evaluate(m, panel), pruned.evaluate(m, panel)
+    for key in ("restoration", "damage"):
+        error = np.abs(np.subtract(before[key], after[key])).sum()
+        assert error <= 0.05 * np.abs(before[key]).sum() + 1e-8
+    held_out = [dict(clean=[1, 2, 3, 1], corrupt=[1, 7, 3, 1], target=2, other=7)]
+    fixed = Circuit(json.loads(json.dumps(pruned.edges)))
+    assert len(fixed.evaluate(m, held_out)["restoration"]) == 1
 
 
 def test_offline_program_checkpoint_mismatch(tfi, compiler, tmp_path):

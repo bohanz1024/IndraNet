@@ -15,6 +15,7 @@
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/pair.h>
 #include <nanobind/stl/string.h>
+#include <nanobind/stl/tuple.h>
 #include <nanobind/stl/vector.h>
 
 #include <algorithm>
@@ -24,6 +25,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "tfi/analysis.h"
@@ -580,6 +582,14 @@ NB_MODULE(_tfi, mod) {
                 return h;
             },
             "Number of attention heads of each layer.")
+        .def_prop_ro(
+            "layer_parallel_residual",
+            [](const TransformerModel& m) {
+                std::vector<bool> parallel;
+                for (int64_t i = 0; i < m.cfg().n_layers; ++i) parallel.push_back(m.layer_cfg(i).parallel_residual);
+                return parallel;
+            },
+            "Whether each block's MLP and attention read the same residual input.")
         .def_prop_ro("num_parameters", &TransformerModel::num_parameters)
         .def_prop_ro("weight_bytes", &TransformerModel::weight_bytes)
         .def_prop_ro("fp16", [](const TransformerModel& m) { return m.weight_format() == WeightFormat::fp16; })
@@ -1157,6 +1167,25 @@ NB_MODULE(_tfi, mod) {
         "Activation patching clean -> corrupted. site: resid_pre, resid_mid, resid_post, attn_out, mlp_out (rows "
         "layers, "
         "columns positions) or heads (rows layers, columns heads). method: exact, attribution or mixed.");
+
+    using Edge = std::tuple<int64_t, int64_t, int64_t, int64_t, std::string>;
+    mod.def(
+        "patch_edges",
+        [](const TransformerModel& m, const Tokens& clean, const Tokens& corrupt, const std::vector<Edge>& edges,
+           int64_t pos, int64_t target, int64_t other, bool joint) {
+            PatchResult r;
+            {
+                nb::gil_scoped_release release;
+                std::vector<CircuitEdge> sites;
+                for (const auto& [l, h, reader, i, port] : edges) sites.push_back({l, h, reader, i, port});
+                r = patch_edges(m, clean, corrupt, sites, resolve_pos(clean, pos), target, other, joint);
+            }
+            return patch_dict(std::move(r));
+        },
+        "model"_a, "clean"_a, "corrupt"_a, "edges"_a, "pos"_a, "target"_a, "other"_a = -1,
+        "joint"_a = false,
+        "Restore direct edges (writer layer, head, reader layer, head or unit, q/k/v/mlp). "
+        "Returns patch metrics with one row per edge, or one joint receiver restoration.");
 
     auto activation_rows = []<class Model>(Tensor (Model::*method)(const Tensor&) const) {
         return [method](const Model& m, const FloatIn& input) {

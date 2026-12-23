@@ -441,10 +441,46 @@ print(result["effect"][measured])
 | Attribute a logit or gap | `direct_logit_attribution`, `direct_logit_attribution_batch` |
 | Inspect heads | `head_scores`, `head_weights`, `head_ablation`. Mean ablation needs reference sequences. |
 | Inspect weight paths | `composition_scores`, `composition_random_baseline`, `ov_copying_scores` |
+| Test direct connections | [`patch_edges`](methods.md#direct-edge-patching) for query, key, value and MLP unit effects |
 | Fit and read a [Jacobian lens](methods.md#jacobian-lens) | `fit_jacobian_lens`, `JacobianLens.load`, `jacobian_lens` |
 | Get token directions | `lens.token_vector(model, layer, token)` or `lens.token_vectors(model, layer, token_ids)` from a fitted lens, `jacobian_token_vectors` directly from prompts |
 | Inspect files and text | `read_metadata`, `Tokenizer.from_json` |
 | Configure execution | `device`, `set_device`, `num_threads`, `set_num_threads` and the [settings API](settings.md) |
+
+### Edge patching
+
+Use equal-length clean and corrupted prompts. Each edge gives the writer's
+block and head, the reader's block and head or unit, and the input to test.
+All indices are zero-based. For a two-block model with at least two heads
+in block 1 and a sequential MLP in block 0, the following requests test a
+key and an MLP unit.
+
+```python
+edges = [(0, 0, 1, 1, "k"), (0, 0, 0, 2, "mlp")]
+result = tfi.patch_edges(m, clean, corrupt, edges, pos=-1, target=3, other=9)
+for name, effect in zip(result["row_labels"], result["effect"][:, 0]):
+    print(name, effect)
+joint = tfi.patch_edges(m, clean, corrupt, edges, -1, 3, 9, joint=True)
+```
+
+```cpp
+std::vector<tfi::CircuitEdge> edges{{0, 0, 1, 1, "k"}, {0, 0, 0, 2, "mlp"}};
+auto result = tfi::patch_edges(m, clean, corrupt, edges, clean.size() - 1, 3, 9);
+```
+
+The return type is the same as for exact patching. The `effect` and `values`
+matrices have shape `(number of edges, 1)` in input order, or `(1, 1)` with
+`joint=True`. Omit `other` to measure log probability. The C++ predictor
+position must be nonnegative. An empty request, duplicates, invalid indices
+and impossible connections are errors.
+
+The ports `q`, `k` and `v` name a later attention head by **query head**
+index, even with grouped or multi-query attention. The `mlp` port names a
+unit of `mlp.hook_post`. It may be in a later block or the writer's own
+block when that block has a sequential MLP. Python exposes the per-block
+flags as `m.layer_parallel_residual`.
+
+### Lens grid
 
 `lens_grid(model, tokens, k=5)` reads every predictor at every logit-lens stage.
 Python returns a dictionary. C++ returns a `tfi::LensGrid` with flat arrays in

@@ -72,6 +72,40 @@ two-head OV path copying (writer OV, then reader OV):
 Five methods, two of them weight-only, agree on one mechanism: lag-9 heads (L0H0, L0H2) shift each
 token's information forward, and layer-1 heads match on it and copy the answer.
 
+## Direct edge patching
+
+To test whether a writer contributes through a particular receiver, compare
+aligned prompts and name the edges. This example uses the induction model.
+
+```bash
+build/indra patch induction.safetensors --clean 5,17,3,5,17 --corrupt 5,17,8,5,17 \
+  --target 3 --other 8 --edges '0,2,1,0,k;0,2,1,0,v' --raw
+```
+
+This tests the key and value paths from L0H2 to L1H0 separately. Add
+`--joint` to restore the two paths together. On a sequential MLP model,
+`0,2,0,10,mlp` tests the path into unit 10 of block 0.
+
+1. Replace the writer's `attn.hook_z` with its clean values at every
+   position through the predictor. Hold intervening attention and MLP
+   writes at their corrupted values. Residual normalization still runs.
+2. For an attention reader, take the induced Q, K or V after any QK norm
+   and RoPE, recompute attention from the original corrupted inputs and
+   retain just that query head's output. For an MLP, take the induced
+   post-activation unit, including its gate when present.
+3. Insert only those receiver outputs into a fresh corrupted execution.
+   Other components can respond to the edits. Report the change in the
+   target metric and its fraction of the clean minus corrupted gap.
+
+With joint restoration, writers feeding the same port are changed together
+before normalization. Ports feeding the same head are recomputed together.
+Each selected receiver is then fixed to its induced output, including when
+receivers span several depths. If the graph contains A → B and B → C,
+the second intervention uses the clean B as its writer. This measures
+simultaneous restoration and does not trace an uninterrupted A → B → C
+signal. Effects can interact, have either sign or exceed the clean gap.
+See the [API](api.md#edge-patching) and [graph search](../algo/README.md#discover-a-circuit).
+
 ## Attribution and mixed patching
 
 `indra patch` requires equal-length token sequences. The metric at `--pos`

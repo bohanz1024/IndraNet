@@ -186,6 +186,14 @@ def test_cli_commands(tools, tmp_path, opts):
         r = subprocess.run([str(tools / "indra"), cmd, str(path), *args], capture_output=True, text=True)
         assert r.returncode == 0, f"{cmd}: {r.stderr}"
         assert expected in r.stdout, f"{cmd}: {r.stdout}"
+    edge_cmd = [str(tools / "indra"), "patch", str(path), "--clean", toks, "--corrupt", corrupt, "--target", "7",
+                "--edges", "0,1,1,2,k;0,0,0,3,mlp"]
+    output = subprocess.check_output(edge_cmd, text=True)
+    assert "L0H1 -> L1H2.k" in output and "L0H0 -> L0M3" in output
+    assert "joint" in subprocess.check_output(edge_cmd + ["--joint"], text=True)
+    for extra in (["--site", "heads"], ["--method", "mixed"]):
+        bad = subprocess.run(edge_cmd + extra, capture_output=True, text=True)
+        assert bad.returncode == 1 and "--edges" in bad.stderr
     bad = subprocess.run([str(tools / "indra"), "dla", str(path), "--tokens", toks], capture_output=True, text=True)
     assert bad.returncode == 1 and "missing --target" in bad.stderr
     # An option the command doesn't read is an error, not silently ignored.

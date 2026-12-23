@@ -87,6 +87,7 @@ int main(int argc, char** argv) {
     for (const auto& [name, cfg] : configs()) {
         const TransformerModel m = random_model(cfg, 42);
         run("analysis", "cache/hooks/causality: " + name, [&] { test_cache_and_hooks(name, m); });
+        run("analysis", "edge patching vs full hook runs: " + name, [&] { test_patch_edges(m); });
         run("analysis", "logit lens: " + name, [&] { test_logit_lens(m); });
         run("analysis", "direct logit attribution: " + name, [&] { test_dla(m); });
         run("analysis", "activation patching: " + name, [&] { test_patching(m); });
@@ -163,6 +164,7 @@ int main(int argc, char** argv) {
             test_logit_lens(m16);
             test_dla(m16);
             test_patching(m16);
+            test_patch_edges(m16);
             test_optimized_patching_matches_naive(m16);
         });
         run("fp16", "fp16 weights: gradients, attribution, mixed, circuits: " + name, [&] {
@@ -201,6 +203,7 @@ int main(int argc, char** argv) {
         for (const auto& [name, cfg] : gpu_block_configs())
             run("gpu", "circuits on the GPU = CPU, chunked, retried, falling back: " + name,
                 [&] { test_gpu_circuits(random_model(cfg, 46)); });
+        run("gpu", "direct and joint edge effects with shared K/V", test_gpu_edges);
         run("gpu", "GPU block operations", test_gpu_seq);
         for (const auto& [name, cfg] : gpu_block_configs())
             run("gpu", "GPU-resident batched passes = per-layer and plain: " + name,

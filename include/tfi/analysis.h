@@ -1,7 +1,7 @@
 // Post-training reverse-engineering tools.
 //
 // Activation-based (need inputs): logit lens, direct logit attribution, attention-head
-// pattern scores, activation patching, head ablation.
+// pattern scores, activation and edge patching, head ablation.
 // Weight-based (no inputs): per-head QK/OV matrices, Q/K/V composition scores between
 // heads, OV copying scores, positional QK patterns.
 #pragma once
@@ -123,6 +123,20 @@ PatchResult patch_residual(const TransformerModel& model, const Tokens& clean, c
 // Patch each head's output (hook_z, all positions). Rows are layers, columns heads.
 PatchResult patch_heads(const TransformerModel& model, const Tokens& clean, const Tokens& corrupt, int64_t pos,
                         int64_t target, int64_t other = -1);
+
+// A direct residual connection from one attention head to a later head's q, k or v
+// or to an MLP unit ("mlp", post-activation). A sequential MLP can read its own block.
+struct CircuitEdge {
+    int64_t writer_layer, writer_head, reader_layer, reader;
+    std::string port;
+};
+// Measure each edge in order (one row per edge, one column), or restore the selected
+// receivers together (one row). At every position through pos, substitute clean writer
+// outputs with other residual writes fixed, then replay only the induced receiver
+// outputs in a fresh corrupt run. K/V edits affect only the named query head, even in GQA.
+PatchResult patch_edges(const TransformerModel& model, const Tokens& clean, const Tokens& corrupt,
+                        const std::vector<CircuitEdge>& edges, int64_t pos, int64_t target, int64_t other = -1,
+                        bool joint = false);
 
 // --- attribution patching ----------------------------------------------------------------
 // d logit_metric(pos, target, other) / d(activation) for every hook point the filter accepts

@@ -71,6 +71,7 @@ below keep token policy and analysis metrics separate from how a pass runs.
 | Patch selected sites or ablate heads | `patching.cpp`, `ablation.cpp` | `run_job` → planned segments → `Forward` |
 | Estimate patch effects from gradients | `patching.cpp` | `run_gradient_job` → individual or stacked gradient passes |
 | Score attention paths or weight circuits | `attention.cpp`, `circuits.cpp` | Captured patterns or weight products through `run_weights_job` |
+| Measure direct edges | `edges.cpp` | Capture-only jobs through the reader block, then a patch job for the metric |
 
 In [analysis](../src/analysis/), `analysis.cpp` holds common metrics and
 per-prompt row selection. Each algorithm chooses its hook points, interventions,
@@ -415,6 +416,17 @@ stages it once per GPU call in a `Gpu::Batch` outside the model's weight cache.
 Both projections keep FP32 inputs and outputs with either FP16 or FP32 weights.
 
 ### Attention and circuits
+
+[`patch_edges`](../src/analysis/edges.cpp) shares the patch metric, normalization
+and input checks with ordinary patching. Destinations with identical writers
+share one intervention pass. A second pass isolates each attention reader,
+including readers that share K/V. The model executor bounds these capture
+jobs by an exclusive stop block and splits captures on their token axis.
+The final job starts at the first selected receiver, can join passes at
+different blocks and requests only the two vocabulary rows for a logit
+difference. The [search algorithm](../algo/circuits.py) chooses candidates,
+evaluates joint restoration and prunes the graph in Python. The compiler
+and model program contain no task-specific edge choices.
 
 Two-hop head scoring packs the writer and reader attention probabilities
 for each intermediate position into tiles. The CPU multiplies these tiles

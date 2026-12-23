@@ -35,6 +35,12 @@ inline void check_token(const TransformerModel& m, int64_t t, const char* what) 
 
 inline bool same_floats(std::span<const float> a, const float* b) { return std::memcmp(a.data(), b, a.size_bytes()) == 0; }
 
+void check_patch_inputs(const TransformerModel& m, const Tokens& clean, const Tokens& corrupt, int64_t pos,
+                        int64_t target, int64_t other);
+float patch_metric(const TransformerModel& m, const Tokens& prefix, ActivationCache& cache, NameFilter filter,
+                   int64_t target, int64_t other);
+void normalize_patch(PatchResult& r);
+
 int64_t per_prompt(const std::vector<int64_t>& v, size_t i, size_t n, int64_t fill, const char* what);
 std::vector<ActivationCache> rows_at(const TransformerModel& m, const std::vector<Tokens>& prompts,
                                      const std::vector<int64_t>& pos, const std::vector<std::string>& points,

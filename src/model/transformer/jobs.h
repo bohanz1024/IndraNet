@@ -32,9 +32,10 @@ struct Job {
     Output output = Output::last_logits;
     // For last_logits, project just these vocabulary rows in order. Empty means the full vocabulary.
     Tokens logit_tokens{};
-    // Activations to capture, each pass's rows of them (JobBatch::captured). Names of activations with the rows
-    // first (not attn.hook_q, hook_k, hook_v or hook_pattern).
+    // Activations to capture, split on each hook's token axis (excludes hook_pattern).
     std::set<std::string> captures{};
+    // Exclusive end for capture-only passes starting in the same block. No later hooks run.
+    int64_t capture_stop = -1;
     // For capture-only jobs on one layer: retain at most this many rows or one larger
     // batch, delivering consecutive batches in item order on the calling thread.
     int64_t ordered_capture_rows = 0;

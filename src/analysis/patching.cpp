@@ -12,11 +12,14 @@
 
 namespace tfi {
 
+using detail::check_patch_inputs;
 using detail::check_pos;
 using detail::check_token;
 using detail::kNaN;
 using detail::lp;
+using detail::normalize_patch;
 using detail::only;
+using detail::patch_metric;
 using detail::same_floats;
 
 // --- activation patching ----------------------------------------------------------------
@@ -27,19 +30,25 @@ bool PatchResult::normalized() const {
 }
 
 // Fill `values` from `effect`, or leave it all NaN when the gap is (numerically) zero.
-static void normalize_patch(PatchResult& r) {
+void detail::normalize_patch(PatchResult& r) {
     r.values = Tensor(r.effect.shape, kNaN);
     if (!r.normalized()) return;
     for (int64_t i = 0; i < r.effect.numel(); ++i) r.values.data[i] = r.effect.data[i] / r.gap();
 }
 
-static void check_patch_inputs(const TransformerModel& m, const Tokens& clean, const Tokens& corrupt, int64_t pos,
-                               int64_t target, int64_t other) {
+void detail::check_patch_inputs(const TransformerModel& m, const Tokens& clean, const Tokens& corrupt, int64_t pos,
+                                int64_t target, int64_t other) {
     if (clean.size() != corrupt.size())
         throw std::invalid_argument("clean and corrupted inputs must have the same length");
     check_pos(clean, pos);
     check_token(m, target, "target");
     if (other >= 0) check_token(m, other, "other");
+}
+
+// Both prefixes end at the predictor. Preserve all requested rows and unembed only the last.
+float detail::patch_metric(const TransformerModel& m, const Tokens& prefix, ActivationCache& cache, NameFilter filter,
+                           int64_t target, int64_t other) {
+    return logit_metric(m.run_with_cache(prefix, cache, std::move(filter), nullptr, true), 0, target, other);
 }
 
 // Exact patching needs one patched forward pass per site. It is made cheap in ways that change
@@ -69,13 +78,6 @@ struct PatchRuns {
     ActivationCache clean_cache, corrupt_cache;  // inputs cut to positions 0..pos
     PatchResult result;
 };
-
-// The two patch inputs end at the predictor. Preserve every activation but unembed only
-// that position, with the same multiply shape for exact, attribution and mixed patching.
-float patch_metric(const TransformerModel& m, const Tokens& prefix, ActivationCache& cache, NameFilter filter,
-                   int64_t target, int64_t other) {
-    return logit_metric(m.run_with_cache(prefix, cache, std::move(filter), nullptr, true), 0, target, other);
-}
 
 // The clean and corrupted runs, caching `clean_hooks` and `corrupt_hooks` (plus every layer's input
 // for the corrupted run).

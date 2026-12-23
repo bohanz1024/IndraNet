@@ -34,6 +34,10 @@
   Two-hop scores are checked against explicit sums over
   intermediate tokens, including tied pairs. Paired patch readouts are checked
   against full logits with softcaps, identical token IDs and both weight formats.
+  Direct edge tests use independent whole-prompt hooks for Q, K, V and MLP
+  units. Joint tests cover shared keys, multiple writers, partial prompts,
+  input order and agreement with offline programs. Graph tests check both
+  directions of the pruning budget against the original joint measurement.
 - **GPU tests** compare resident passes with CPU and per-layer execution across
   [the GPU model configurations](../tests/unit/common.h), including post-norm
   and per-layer sizes. They compare batched gradients, attribution and mixed patching

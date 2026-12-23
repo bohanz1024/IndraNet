@@ -223,7 +223,8 @@ Tensor Forward::blocks(const TransformerModel& m, int64_t layer, Tensor x, const
             if (c.rope() && c.rope_scaling) check_rope_length(c, rope_table(c), end);
         }
         if (rows.stop > layer) m.run_rows(layer, std::move(x), rows, hooks);
-        for (const Segment& s : segments) *s.result = Tensor({0, m.cfg().vocab_size});
+        for (const Segment& s : segments)
+            if (s.result) *s.result = Tensor({0, m.cfg().vocab_size});
         return {};
     }
     const bool logits = output == Output::logits;

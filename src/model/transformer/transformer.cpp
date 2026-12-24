@@ -1,7 +1,6 @@
 #include "tfi/transformer.h"
 
 #include <algorithm>
-#include <bit>
 #include <cmath>
 #include <concepts>
 #include <cstdlib>
@@ -13,9 +12,9 @@
 #include <optional>
 #include <stdexcept>
 #include <string_view>
-#include <unistd.h>
 
 #include "backend/backend.h"
+#include "model/loading.h"
 #include "model/transformer/binding.h"
 #include "model/transformer/ops.h"
 #include "model/transformer/placement.h"
@@ -61,6 +60,8 @@ void activate_(Tensor& t, const std::string& act, const Tensor* up) {
         apply([k](float v) { return 0.5f * v * (1.f + vm::tanh(k * (v + 0.044715f * v * v * v))); });
     } else if (act == "silu") {
         apply([](float v) { return v / (1.f + vm::exp(-v)); });
+    } else if (act == "sigmoid") {
+        apply([](float v) { return 1.f / (1.f + vm::exp(-v)); });
     } else if (act == "tanh") {
         apply([](float v) { return vm::tanh(v); });
     } else if (act == "relu2") {
@@ -87,6 +88,11 @@ void activation_grad_(Tensor& t, const std::string& act) {
         for (float& v : t.data) {
             const float s = 1.f / (1.f + vm::exp(-v));
             v = s * (1.f + v * (1.f - s));
+        }
+    } else if (act == "sigmoid") {
+        for (float& v : t.data) {
+            const float s = 1.f / (1.f + vm::exp(-v));
+            v = s * (1.f - s);
         }
     } else if (act == "tanh") {
         for (float& v : t.data) {
@@ -281,41 +287,10 @@ using detail::split_heads;
 
 // --- model -----------------------------------------------------------------------
 
-namespace {
-// One weight in `format`: with fp16, 2-D weights whose values fit become half precision.
-Weight make_weight(Tensor t, WeightFormat format) {
-    if (format == WeightFormat::fp16 && t.dim() == 2 && Weight::fits_fp16(t)) return Weight::fp16(t);
-    return Weight(std::move(t));
-}
-
-// A float tensor's values (F32, F16 or BF16) as float32, a block at a time:
-// fn(first index, values, count).
-void for_each_block(const RawTensor& t, const std::function<void(int64_t, const float*, int64_t)>& fn) {
-    constexpr int64_t kBlock = int64_t(1) << 20;  // values per block: 4 MB as float32
-    const int64_t n = shape_numel(t.shape);
-    const bool f32 = t.dtype == "F32";
-    std::vector<float> values(static_cast<size_t>(std::min(kBlock, n)));
-    std::vector<uint16_t> bits(f32 ? 0 : values.size());
-    for (int64_t i = 0; i < n; i += kBlock) {
-        const int64_t m = std::min(kBlock, n - i);
-        if (f32) {
-            t.read(static_cast<uint64_t>(i) * 4, static_cast<uint64_t>(m) * 4, values.data());
-        } else {
-            t.read(static_cast<uint64_t>(i) * 2, static_cast<uint64_t>(m) * 2, bits.data());
-            if (t.dtype == "F16") detail::halves_to_floats(bits.data(), values.data(), m);
-            else
-                for (int64_t j = 0; j < m; ++j)  // BF16: the top half of a float32
-                    values[j] = std::bit_cast<float>(uint32_t(bits[j]) << 16);
-        }
-        fn(i, values.data(), m);
-    }
-}
-}  // namespace
-
 TransformerModel::TransformerModel(ModelConfig cfg, std::map<std::string, Tensor> weights, WeightFormat format)
     : cfg_(std::move(cfg)), format_(format) {
     for (auto it = weights.begin(); it != weights.end(); it = weights.erase(it))
-        w_.emplace(it->first, make_weight(std::move(it->second), format));
+        w_.emplace(it->first, detail::make_weight(std::move(it->second), format));
     bind_program(nullptr);
 }
 
@@ -340,53 +315,7 @@ TransformerModel TransformerModel::load_program(const std::string& path, const s
 TransformerModel TransformerModel::load_weights(const std::string& path, WeightFormat format,
                                                 const detail::Program* program) {
     std::map<std::string, Weight> weights;
-    const size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
-    // Each 2-D tensor goes from the file straight into its weight's storage: read as it is when the file
-    // holds the type kept in memory, otherwise converted a block at a time as it is read. A tensor of
-    // that type starting on a page boundary of the memory-mapped file (as indranet_hf writes them) is
-    // not even copied: the weight uses the mapping in place, and so does the GPU.
-    const RawSink straight = [&](const std::string& name, const RawTensor& t) {
-        if (t.shape.size() != 2) return false;
-        const int64_t n = shape_numel(t.shape);
-        const bool to_fp16 = format == WeightFormat::fp16;
-        auto read_all = [&](void* dst) { t.read(0, t.bytes, dst); };
-        if (t.dtype == (to_fp16 ? "F16" : "F32") && t.mapped && t.bytes > 0 &&
-            reinterpret_cast<uintptr_t>(t.mapped) % page == 0 &&
-            (!to_fp16 || detail::all_finite_halves(static_cast<const uint16_t*>(t.mapped), n))) {
-            const size_t capacity =
-                (static_cast<size_t>(t.bytes) + page - 1) / page * page;  // within the mapping's last page
-            weights.emplace(name, Weight::borrowed(t.shape, to_fp16, t.mapped, capacity, t.mapping));
-            return true;
-        }
-        if (t.dtype == (to_fp16 ? "F16" : "F32")) {
-            Weight w = Weight::filled(t.shape, to_fp16, read_all);
-            if (!to_fp16 || detail::all_finite_halves(w.f16(), n)) {
-                weights.emplace(name, std::move(w));
-                return true;
-            }  // an fp16 infinity or NaN: kept as float32, below
-        } else if (to_fp16) {  // F32 or BF16 -> fp16, unless a value doesn't fit (then float32, below)
-            int64_t bad = 0;
-            Weight w = Weight::filled(t.shape, true, [&](void* dst) {
-                for_each_block(t, [&](int64_t first, const float* v, int64_t count) {
-                    bad += detail::floats_to_halves(v, static_cast<uint16_t*>(dst) + first, count);
-                });
-            });
-            if (bad == 0) {
-                weights.emplace(name, std::move(w));
-                return true;
-            }
-        }
-        weights.emplace(name, Weight::filled(t.shape, false, [&](void* dst) {  // -> float32
-                            if (t.dtype == "F32") return read_all(dst);
-                            for_each_block(t, [&](int64_t first, const float* v, int64_t count) {
-                                std::copy_n(v, count, static_cast<float*>(dst) + first);
-                            });
-                        }));
-        return true;
-    };
-    SafeTensors st = load_safetensors(
-        path, [&](const std::string& name, Tensor&& t) { weights.emplace(name, make_weight(std::move(t), format)); },
-        straight);
+    SafeTensors st = detail::load_weights(path, format, weights);
     auto it = st.metadata.find("config");
     if (it == st.metadata.end())
         throw std::runtime_error(path + " has no IndraNet model config; export it with indranet.export.export_model");
@@ -559,13 +488,15 @@ Tensor TransformerModel::norm_named(const std::string& weight_name, const std::s
     if (!c.has_norm()) return x;
     const Tensor& w = weight(weight_name).f32();
     const Weight* b = weight_or_null(bias_name);
+    if (w.numel() != x.size(-1)) throw std::runtime_error(weight_name + " does not match the normalized size");
+    return detail::normalize(x, w, b ? &b->f32() : nullptr, c.layernorm(), static_cast<float>(c.norm_eps));
+}
+
+Tensor detail::normalize(const Tensor& x, const Tensor& w, const Tensor* b, bool layernorm, float eps) {
     const int64_t d = x.size(-1), n = x.numel() / d;
-    if (w.numel() != d) throw std::runtime_error(weight_name + " does not match the normalized size");
-    const float eps = static_cast<float>(c.norm_eps);
     Tensor y(x.shape);
     const float* wp = w.ptr();
-    const bool layernorm = c.layernorm();
-    const float* bp = layernorm && b ? b->f32().ptr() : nullptr;  // rmsnorm has no bias
+    const float* bp = layernorm && b ? b->ptr() : nullptr;  // rmsnorm has no bias
     for (int64_t r = 0; r < n; ++r) {
         const std::span<const float> xi = x.row_view(r);
         float* yi = y.ptr() + r * d;

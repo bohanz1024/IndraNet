@@ -32,6 +32,9 @@ struct Program {
     std::vector<std::pair<int64_t, int64_t>> state;  // key and value per block
 };
 
+struct CheckpointSchema;
+Program decoder_graph(const CheckpointSchema& schema, const ModelConfig& cfg, const std::string& source = {});
+
 // The logical graph has no kernel, group or lifetime decisions. An exporter
 // supplies the original configuration JSON along with the lowered values.
 Program build_program(const ModelConfig& cfg, bool separate_unembed);

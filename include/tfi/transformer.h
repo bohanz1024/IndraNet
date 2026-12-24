@@ -52,6 +52,9 @@ struct GpuSlot {
 }  // namespace detail
 
 using Tokens = std::vector<int64_t>;
+// Return the decoder's portable JSON program from its safetensors header.
+std::string decoder_program(const std::string& checkpoint);
+
 using ActivationCache = std::map<std::string, Tensor>;
 // Gives every activation's memory back for later captures (recycle, tfi/tensor.h); the cache is left empty.
 void recycle(ActivationCache&& cache);
@@ -191,6 +194,7 @@ class Hooks {
 
   private:
     friend struct detail::Forward;
+    friend class GraphModel;
     void from_layer(int64_t layer);  // skip per-segment hooks until the segment joins
     struct Entry {
         NameFilter filter;
@@ -200,7 +204,7 @@ class Hooks {
         std::shared_ptr<Intervention> edit = nullptr;  // add_intervention's (fn unused)
         int64_t segment = -1;                 // a mask's or pattern rows' segment (add_segments)
         std::shared_ptr<const std::vector<int64_t>> positions = nullptr;  // add_pattern_rows' (not run() by run)
-        std::string name{};  // exact-name interventions can be combined across disjoint segments
+        std::string name{};  // exact name, empty for filters
     };
     std::vector<Entry> entries_;
 };

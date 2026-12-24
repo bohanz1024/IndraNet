@@ -29,24 +29,26 @@ GIL and Python callbacks reacquire it. See docs/api.md for more examples.
 """
 try:
     from ._tfi import (  # noqa: F401
-        Intervention, JacobianLens, KVCache, ProbeModel, PromptCache, SparseModel, Tokenizer, TransformerModel,
-        composition_random_baseline, composition_scores, device,
+        GraphModel, Intervention, JacobianLens, KVCache, ProbeModel, PromptCache, SparseModel, Tokenizer, TransformerModel,
+        composition_random_baseline, composition_scores, decoder_program, device,
         direct_logit_attribution, direct_logit_attribution_batch, fit_jacobian_lens, generate, generate_batch,
         head_ablation, head_scores, head_weights, jacobian_lens, jacobian_token_vectors, lens_grid, logit_lens,
         logit_lens_batch, logit_metric, metric_gradients, next_token_loss, num_threads, ov_copying_scores, patch, patch_edges,
         read_metadata, reload_settings, reset_setting, set_device, set_num_threads, set_settings, setting, settings,
-        settings_json,
+        settings_json, verify_graph_program,
     )
 except ImportError as e:  # pragma: no cover - depends on the build
     raise ImportError(f"the tfi bindings are not built ({e}); run `pip install .` in the repository root, "
                       "or `make python` to build them in place (needs CMake and `pip install nanobind`)") from e
 
 __all__ = [
-    "Intervention", "JacobianLens", "KVCache", "ProbeModel", "PromptCache", "SparseModel", "Tokenizer", "TransformerModel",
-    "composition_random_baseline", "composition_scores", "device", "direct_logit_attribution",
+    "GraphModel", "Intervention", "JacobianLens", "KVCache", "ProbeModel", "PromptCache", "SparseModel", "Tokenizer",
+    "TransformerModel", "composition_random_baseline", "composition_scores", "decoder_program", "device",
+    "direct_logit_attribution",
     "direct_logit_attribution_batch", "fit_jacobian_lens",
     "generate", "generate_batch", "head_ablation", "head_scores", "head_weights", "jacobian_lens",
     "jacobian_token_vectors", "lens_grid", "logit_lens", "logit_lens_batch", "logit_metric", "metric_gradients",
     "next_token_loss", "num_threads", "ov_copying_scores", "patch", "patch_edges", "read_metadata", "reload_settings",
     "reset_setting", "set_device", "set_num_threads", "set_settings", "setting", "settings", "settings_json",
+    "verify_graph_program",
 ]

@@ -8,7 +8,9 @@
 #include <stdexcept>
 #include <tuple>
 
+#include "model/loading.h"
 #include "tfi/json.h"
+#include "tfi/transformer.h"
 
 namespace tfi::detail {
 
@@ -203,4 +205,30 @@ void verify_program(const Program& p, const ModelConfig& cfg, bool separate_unem
     schedule(p, cfg, nullptr);
 }
 
+Program decoder_graph(const CheckpointSchema& schema, const ModelConfig& cfg, const std::string& source) {
+    const bool unembed = schema.weights.contains("unembed.weight");
+    Program program;
+    if (source.empty()) {
+        program = build_program(cfg, unembed);
+        program.config = schema.config;
+    } else {
+        program = parse_program(source);
+        verify_program(program, cfg, unembed);
+    }
+    verify_weights(program, [&](const std::string& key) {
+        const auto w = schema.weights.find(key);
+        return w == schema.weights.end() ? nullptr : &w->second;
+    });
+    return program;
+}
+
 }  // namespace tfi::detail
+
+std::string tfi::decoder_program(const std::string& checkpoint) {
+    const auto schema = detail::inspect_checkpoint(checkpoint);
+    if (schema.config.empty()) throw std::runtime_error(checkpoint + " has no IndraNet model config");
+    const auto cfg = ModelConfig::from_json(schema.config);
+    auto program = detail::decoder_graph(schema, cfg);
+    detail::specialize_program(program, cfg);
+    return detail::program_json(program);
+}

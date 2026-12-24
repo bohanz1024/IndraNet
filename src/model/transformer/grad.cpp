@@ -42,8 +42,11 @@ Tensor norm_backward(const TransformerModel& m, const std::string& prefix, const
                      const Tensor& dy) {
     if (!c.has_norm()) return dy;
     const Tensor& w = m.weight(prefix + ".weight").f32();
+    return norm_backward(x, dy, w, c.layernorm(), static_cast<float>(c.norm_eps));
+}
+
+Tensor norm_backward(const Tensor& x, const Tensor& dy, const Tensor& w, bool layernorm, float eps) {
     const int64_t d = x.size(-1), n = x.numel() / d;
-    const float eps = static_cast<float>(c.norm_eps);
     Tensor dx(x.shape);
     std::vector<float> g(d);
     for (int64_t r = 0; r < n; ++r) {
@@ -51,7 +54,7 @@ Tensor norm_backward(const TransformerModel& m, const std::string& prefix, const
         const float* dyi = dy.ptr() + r * d;
         float* dxi = dx.ptr() + r * d;
         for (int64_t j = 0; j < d; ++j) g[j] = dyi[j] * w.data[j];
-        if (c.layernorm()) {
+        if (layernorm) {
             // y = xhat * w + b, xhat = (x - mean) * inv:  dx = inv * (g - mean(g) - xhat * mean(g * xhat))
             double mean = 0, var = 0;
             for (int64_t j = 0; j < d; ++j) mean += xi[j];

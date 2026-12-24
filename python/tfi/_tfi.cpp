@@ -31,6 +31,7 @@
 #include "tfi/analysis.h"
 #include "tfi/batch.h"
 #include "tfi/generate.h"
+#include "tfi/graph.h"
 #include "tfi/jlens.h"
 #include "tfi/transformer.h"
 #include "tfi/safetensors.h"
@@ -98,18 +99,20 @@ nb::dict cache_to_dict(ActivationCache&& cache) {
 
 // One Python call owns the callbacks and checks names lazily across all its prompt dictionaries.
 struct HookContext {
-    const TransformerModel& model;
+    template <class Model>
+    explicit HookContext(const Model& model) : names([&model] { return model.hook_names(); }) {}
+    std::function<std::vector<std::string>()> names;
     mutable std::set<std::string> known{};
     std::vector<nb::object> callbacks{};
 
     void check(const std::string& name) const {
         if (known.empty()) {
-            const auto all = model.hook_names();
+            const auto all = names();
             known.insert(all.begin(), all.end());
         }
         if (!known.contains(name))
             throw std::invalid_argument(
-                std::format("no hook point named '{}' (TransformerModel.hook_names() lists them)", name));
+                std::format("no hook point named '{}' (model.hook_names() lists them)", name));
     }
 };
 
@@ -192,6 +195,39 @@ std::optional<Hooks> python_hooks(HookContext& ctx, const std::optional<nb::dict
                           });
         });
     return h;
+}
+
+// Preserve the input's integer/float distinction. The native binder checks
+// the declared dtype as well as the shape of every argument.
+GraphInputs graph_inputs(const nb::dict& inputs) {
+    using IntegerIn = nb::ndarray<const int64_t, nb::c_contig, nb::device::cpu>;
+    GraphInputs result;
+    nb::object asarray = nb::module_::import_("numpy").attr("asarray");
+    for (auto [key, value] : inputs) {
+        auto name = nb::cast<std::string>(key);
+        nb::object array = asarray(value);
+        const auto dtype = nb::cast<nb::ndarray<nb::ro, nb::device::cpu>>(array).dtype();
+        if (dtype == nb::dtype<int64_t>()) {
+            auto x = nb::cast<IntegerIn>(array);
+            Shape shape;
+            for (size_t i = 0; i < x.ndim(); ++i) shape.push_back(x.shape(i));
+            result.emplace(name, IntTensor{std::move(shape), std::vector<int64_t>(x.data(), x.data() + x.size())});
+        } else if (dtype.code == static_cast<uint8_t>(nb::dlpack::dtype_code::Float))
+            result.emplace(name, from_numpy(nb::cast<FloatIn>(array)));
+        else throw std::invalid_argument("expected float or int64 input for " + name);
+    }
+    return result;
+}
+
+ActivationCache graph_floats(const std::optional<nb::dict>& values) {
+    ActivationCache result;
+    if (values)
+        for (auto& [name, value] : graph_inputs(*values)) {
+            auto* tensor = std::get_if<Tensor>(&value);
+            if (!tensor) throw std::invalid_argument("expected float tensor for " + name);
+            result.emplace(name, std::move(*tensor));
+        }
+    return result;
 }
 
 // Decoded bytes as a Python str; bytes that aren't valid UTF-8 (a character cut off) become U+FFFD.
@@ -553,6 +589,73 @@ NB_MODULE(_tfi, mod) {
             "layer"_a, "Sequence i's values in layer (kv_heads, positions, d_head), as hook_v gave them.");
 
     // --- model ---------------------------------------------------------------------------
+    // --- portable model graphs ------------------------------------------------------------
+    mod.def("verify_graph_program", &verify_graph_program, "text"_a, nb::call_guard<nb::gil_scoped_release>());
+    mod.def("decoder_program", &decoder_program, "checkpoint"_a, nb::call_guard<nb::gil_scoped_release>());
+    nb::class_<GraphModel>(mod, "GraphModel", "A verified, bound, immutable model graph.")
+        .def_static(
+            "from_json",
+            [](const std::string& text, std::optional<nb::dict> weights, bool fp16) {
+                auto params = graph_floats(weights);
+                nb::gil_scoped_release release;
+                return GraphModel::from_json(text, std::move(params), fp16 ? WeightFormat::fp16 : WeightFormat::fp32);
+            },
+            "text"_a, "weights"_a = nb::none(), "fp16"_a = false)
+        .def_static(
+            "load",
+            [](const std::string& checkpoint, const std::string& program, bool fp16) {
+                return GraphModel::load(checkpoint, program, fp16 ? WeightFormat::fp16 : WeightFormat::fp32);
+            },
+            "checkpoint"_a, "program"_a, "fp16"_a = false, nb::call_guard<nb::gil_scoped_release>())
+        .def("hook_names", &GraphModel::hook_names)
+        .def_prop_ro("half_counts", [](const GraphModel& m) {
+            const auto counts = m.half_counts();
+            return std::make_pair(counts.runs, counts.fell_back);
+        })
+        .def(
+            "forward",
+            [](const GraphModel& m, const nb::dict& inputs, std::optional<nb::dict> state,
+               std::optional<nb::dict> hooks, std::optional<std::vector<std::string>> names,
+               std::optional<nb::dict> captures) {
+                HookContext ctx{m};
+                auto args = graph_inputs(inputs);
+                auto history = graph_floats(state);
+                auto h = python_hooks(ctx, hooks, captures);
+                ActivationCache cache;
+                if (!names || !names->empty()) {
+                    if (!h) h.emplace();
+                    h->add_store(names_filter(ctx, names), cache);
+                }
+                GraphResult result;
+                {
+                    nb::gil_scoped_release release;
+                    result = m.forward(args, history, h ? &*h : nullptr);
+                }
+                return nb::make_tuple(cache_to_dict(std::move(result.outputs)), cache_to_dict(std::move(result.state)),
+                                      cache_to_dict(std::move(cache)));
+            },
+            "inputs"_a, "state"_a = nb::none(), "hooks"_a = nb::none(), "names"_a = std::vector<std::string>{},
+            "captures"_a = nb::none(),
+            "Return (outputs, next_state, captures). names=None stores every observable after edits.")
+        .def(
+            "gradients",
+            [](const GraphModel& m, const nb::dict& inputs, const nb::dict& seeds, std::optional<nb::dict> state,
+               std::optional<nb::dict> hooks) {
+                HookContext ctx{m};
+                auto args = graph_inputs(inputs);
+                auto history = graph_floats(state);
+                auto directions = graph_floats(seeds);
+                auto h = python_hooks(ctx, hooks);
+                ActivationCache result;
+                {
+                    nb::gil_scoped_release release;
+                    result = m.gradients(args, directions, history, h ? &*h : nullptr);
+                }
+                return cache_to_dict(std::move(result));
+            },
+            "inputs"_a, "seeds"_a, "state"_a = nb::none(), "hooks"_a = nb::none(),
+            "Derivatives at named float values, including parameters. Seed by output name.");
+
     nb::class_<TransformerModel>(mod, "TransformerModel",
                                  "A transformer loaded from a safetensors file (indranet.export or indranet_hf).")
         .def_static(
@@ -1367,7 +1470,7 @@ NB_MODULE(_tfi, mod) {
         "metric_gradients",
         [](const TransformerModel& m, const Tokens& tokens, int64_t pos, int64_t target, int64_t other,
            std::optional<std::vector<std::string>> names) {
-            NameFilter filter = names_filter({m}, names);
+            NameFilter filter = names_filter(HookContext{m}, names);
             ActivationCache grads;
             float metric;
             {

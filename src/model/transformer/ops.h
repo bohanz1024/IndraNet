@@ -29,6 +29,8 @@ struct GpuKV;  // model/transformer/kv.h: a KVCache's copy on the GPU
 void activate_(Tensor& t, const std::string& act, const Tensor* up = nullptr);
 // d act(x) / dx, elementwise, for the pre-activation x.
 void activation_grad_(Tensor& x, const std::string& act);
+Tensor normalize(const Tensor& x, const Tensor& w, const Tensor* bias, bool layernorm, float eps);
+Tensor norm_backward(const Tensor& x, const Tensor& dy, const Tensor& w, bool layernorm, float eps);
 Tensor split_heads(const Tensor& x, int64_t H, int64_t D);            // (T, H*D) -> (H, T, D)
 Tensor split_heads(const float* x, int64_t T, int64_t H, int64_t D);  // the same from a row-major (T, H*D) array
 Tensor merge_heads(const Tensor& x);                                  // (H, T, D) -> (T, H*D)

@@ -18,6 +18,7 @@ namespace tfi {
 
 Hooks& Hooks::add(const std::string& name, HookFn fn) {
     entries_.push_back({[name](const std::string& n) { return n == name; }, std::move(fn), false});
+    entries_.back().name = name;
     return *this;
 }
 
@@ -470,7 +471,7 @@ Hooks& Hooks::add_segments(const std::vector<const Hooks*>& per, const std::vect
             placed = own->at_positions(start ? (*start)[sg] : 0, n);
             own = &placed;
         }
-        const bool independent = own->entries_.size() == 1 && !own->entries_[0].name.empty() &&
+        const bool independent = own->entries_.size() == 1 && own->entries_[0].edit && !own->entries_[0].name.empty() &&
                                  own->entries_[0].edit->op != Intervention::Op::mask &&
                                  own->entries_[0].edit->positions.empty();
         for (const Entry& e : own->entries_) {
@@ -495,7 +496,7 @@ Hooks& Hooks::add_segments(const std::vector<const Hooks*>& per, const std::vect
                     bool merged = false;
                     for (size_t i = merge_from; i < entries_.size(); ++i) {
                         Entry& prev = entries_[i];
-                        if (prev.name != e.name || !combine(*prev.edit, *moved)) continue;
+                        if (!prev.edit || prev.name != e.name || !combine(*prev.edit, *moved)) continue;
                         merged = true;
                         break;
                     }

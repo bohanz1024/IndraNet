@@ -104,8 +104,9 @@ def test_text_only(checkpoint, tfi):
     # Cached FP16 execution rounds K/V, including the current rows.
     full = tfi.KVCache()
     reference = model.forward_cached(TOKENS, full)
-    np.testing.assert_allclose(suffix, reference[5:], atol=1e-4)
     # Splitting the products can move a value across one FP16 rounding boundary.
+    np.testing.assert_allclose(suffix, reference[5:], rtol=np.finfo(np.float16).eps, atol=1e-4)
+    np.testing.assert_array_equal(suffix.argmax(axis=1), reference[5:].argmax(axis=1))
     for i in range(6):
         for part, whole in ((kv.keys, full.keys), (kv.values, full.values)):
             np.testing.assert_allclose(part(i), whole(i), rtol=np.finfo(np.float16).eps, atol=1e-6)
@@ -280,7 +281,8 @@ def test_speculative_restart(checkpoint, compiled_decoder, tfi, half):
         assert got == expected
         assert [n for n, _ in replay] == [n for n, _ in calls]
         for (_, x), (_, y) in zip(replay, calls):
-            np.testing.assert_allclose(x, y, atol=.025 if half else 1e-5)
+            # Metal may accumulate the multi-row proposal and single-token replay in different orders.
+            np.testing.assert_allclose(x, y, atol=.025 if half else 2e-5)
 
 
 def test_decoder_gradients(compiled_decoder, tfi):

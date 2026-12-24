@@ -45,13 +45,12 @@ struct Base {
     std::array<bool, kCount> automatic{};
 };
 
-std::mutex g_mutex;  // guards everything below but g_value and g_loaded
+std::mutex g_mutex;  // guards g_base and g_override
 Base g_base;
 std::array<std::optional<double>, kCount> g_override;  // set_setting's
 std::array<std::atomic<double>, kCount> g_value;       // in effect: what knob() reads
 std::atomic<bool> g_loaded{false};
 std::array<std::atomic<bool>, kCount> g_explicit{};
-detail::Profile g_profile;
 std::atomic<bool> g_profile_loaded{false};
 
 int index_of(const std::string& key) {
@@ -162,7 +161,6 @@ Base read_base() {
 
 // With g_mutex held: g_value from g_base and the overrides.
 void publish() {
-    std::atomic_store(&g_profile, g_base.hardware);
     g_profile_loaded.store(bool(g_base.hardware), std::memory_order_release);
     for (int i = 0; i < kCount; ++i) {
         g_value[i].store(g_override[i].value_or(g_base.value[i]));
@@ -223,7 +221,9 @@ bool detail::explicit_knob(Knob k) {
 
 detail::Profile detail::profile() {
     ensure_loaded();
-    return g_profile_loaded.load(std::memory_order_acquire) ? std::atomic_load(&g_profile) : nullptr;
+    if (!g_profile_loaded.load(std::memory_order_acquire)) return {};
+    std::scoped_lock lock(g_mutex);
+    return g_base.hardware;
 }
 
 void detail::set_knob(Knob k, double value) { set_index(static_cast<int>(k), value, /*clamp=*/true); }

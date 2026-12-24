@@ -17,6 +17,15 @@ target_include_directories(tfi_compiler SYSTEM PRIVATE ${CMAKE_CURRENT_BINARY_DI
 target_link_libraries(tfi_compiler PUBLIC tfi PRIVATE MLIRIR)
 target_compile_options(tfi_compiler PRIVATE -Wall -Wextra)
 
+# GNU ld 2.42 can relax a GOTPCRELX push in MLIRIR's type registration
+# into a call to the type ID itself. Only the compiler and its tests link MLIRIR.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
+  execute_process(COMMAND "${CMAKE_LINKER}" --version OUTPUT_VARIABLE tfi_linker_version)
+  if(tfi_linker_version MATCHES "^GNU ld [^\n]* 2\\.42([^0-9]|$)")
+    target_link_options(tfi_compiler INTERFACE "LINKER:--no-relax")
+  endif()
+endif()
+
 add_executable(tfi_compile compile.cpp)
 target_include_directories(tfi_compile PRIVATE ../src)
 target_link_libraries(tfi_compile PRIVATE tfi_compiler)

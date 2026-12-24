@@ -39,6 +39,7 @@ struct GraphProgram {
     std::map<std::string, int64_t> parameters, states, outputs, updates;
 };
 
-GraphProgram bind_graph(const json::Value& root);
+struct CheckpointSchema;
+GraphProgram bind_graph(const json::Value& root, const CheckpointSchema* schema = nullptr);
 
 }  // namespace tfi::detail

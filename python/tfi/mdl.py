@@ -56,7 +56,7 @@ class Program:
 
 
 def decoder(checkpoint):
-    """Import the canonical decoder graph with its specialized execution path."""
+    """Import an embedded MDL graph or the checkpoint's specialized decoder."""
     return Program(_tfi.decoder_program(str(checkpoint)))
 
 
@@ -246,8 +246,10 @@ def embedding(tokens, weight):
     return _emit("embedding", tokens, weight, shape=tokens.shape + (weight.shape[-1],))
 
 
-def normalize(x, weight, bias=None, *, norm="rmsnorm", eps=1e-5):
-    args = (x, weight) if bias is None else (x, weight, bias)
+def normalize(x, weight=None, bias=None, *, norm="rmsnorm", eps=1e-5):
+    if weight is None and bias is not None:
+        raise ValueError("a normalization bias requires a scale")
+    args = (x,) if weight is None else (x, weight) if bias is None else (x, weight, bias)
     return _emit("normalize", *args, norm=norm, eps=eps)
 
 

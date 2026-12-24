@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <tuple>
 
+#include "model/graph/program.h"
 #include "model/loading.h"
 #include "tfi/json.h"
 #include "tfi/transformer.h"
@@ -226,6 +227,10 @@ Program decoder_graph(const CheckpointSchema& schema, const ModelConfig& cfg, co
 
 std::string tfi::decoder_program(const std::string& checkpoint) {
     const auto schema = detail::inspect_checkpoint(checkpoint);
+    if (!schema.graph.empty()) {
+        detail::bind_graph(json::parse(schema.graph), &schema);
+        return schema.graph;
+    }
     if (schema.config.empty()) throw std::runtime_error(checkpoint + " has no IndraNet model config");
     const auto cfg = ModelConfig::from_json(schema.config);
     auto program = detail::decoder_graph(schema, cfg);

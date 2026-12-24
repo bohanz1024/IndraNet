@@ -10,7 +10,7 @@ namespace tfi::detail {
 // The compiler and decoder importer inspect weights without converting them.
 struct CheckpointSchema {
     std::map<std::string, Shape> weights;
-    std::string config;
+    std::string config, graph;
     bool integer_weights = false;
 };
 

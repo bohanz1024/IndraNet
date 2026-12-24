@@ -17,6 +17,9 @@ CheckpointSchema inspect_checkpoint(const std::string& path) {
     });
     schema.integer_weights = !header.int_tensors.empty();
     if (header.metadata.contains("config")) schema.config = header.metadata.at("config");
+    if (header.metadata.contains("tfi_program")) schema.graph = header.metadata.at("tfi_program");
+    if (!schema.graph.empty() && !schema.config.empty())
+        throw std::invalid_argument("checkpoint has both a decoder config and an MDL program");
     return schema;
 }
 

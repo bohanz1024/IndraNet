@@ -130,6 +130,23 @@ def test_composed_decoder(tfi, tmp_path):
         close(grads[name], as_numpy(p.grad))
 
 
+def test_unscaled_rmsnorm(mdl):
+    @mdl.model
+    def norm(mode):
+        return mdl.normalize(mdl.input("x", ("rows", 5)), norm=mode, eps=1e-6)
+
+    model = norm("rmsnorm").bind()
+    x = torch.randn(4, 5, requires_grad=True)
+    seed = torch.randn_like(x)
+    ref = x * torch.rsqrt((x ** 2).mean(-1, keepdim=True) + 1e-6)
+    ref.backward(seed)
+    inputs = {"x": as_numpy(x)}
+    close(model.forward(inputs)[0]["output"], as_numpy(ref))
+    close(model.gradients(inputs, {"output": as_numpy(seed)})["x"], as_numpy(x.grad))
+    with pytest.raises(ValueError, match="normalization"):
+        norm("layernorm")
+
+
 def test_graph_errors(mdl, tfi):
     @mdl.model
     def invalid():
@@ -165,6 +182,21 @@ def test_graph_errors(mdl, tfi):
         model.forward({"a": a, "b": np.zeros((3, 2), dtype=np.float32)})
     with pytest.raises(ValueError, match="shape|seed|gradient"):
         model.gradients({"a": a, "b": a}, {"output": a.ravel()})
+
+
+def test_embedded_schema(mdl, tfi, tmp_path):
+    from indranet_hf import tensors
+    path = tmp_path / "weights.safetensors"
+    graph = recurrent(mdl)
+    tensors.write(path, {}, {"tfi_program": graph.text, "config": "{}"})
+    with pytest.raises(ValueError, match="both"):
+        tfi.GraphModel.load(str(path))
+    tensors.write(path, {}, {"tfi_program": graph.text})
+    with pytest.raises(ValueError, match="missing"):
+        mdl.decoder(path)
+    tensors.write(path, {}, {})
+    with pytest.raises(ValueError, match="no embedded"):
+        tfi.GraphModel.load(str(path))
 
 
 def test_offline_program_mdl(mdl, tfi, compiler, tmp_path, capfd):

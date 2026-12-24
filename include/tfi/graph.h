@@ -27,9 +27,12 @@ class GraphModel {
   public:
     static GraphModel from_json(const std::string& text, std::map<std::string, Tensor> weights = {},
                                 WeightFormat format = WeightFormat::fp32);
-    static GraphModel load(const std::string& checkpoint, const std::string& program,
+    // With no external program, use the graph embedded in the checkpoint.
+    static GraphModel load(const std::string& checkpoint, const std::string& program = {},
                            WeightFormat format = WeightFormat::fp32);
 
+    // Zero state, with empty histories for dynamic dimensions.
+    ActivationCache initial_state() const;
     // Every named float value except a parameter, in execution order.
     std::vector<std::string> hook_names() const;
     HalfCounts half_counts() const;

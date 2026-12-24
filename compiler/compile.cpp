@@ -51,21 +51,17 @@ void schedule(llvm::json::Object& out, const tfi::detail::GraphProgram& graph, b
 
 std::string compile(const std::string& path, const std::string& source, bool dump) {
     const auto schema = tfi::detail::inspect_checkpoint(path);
-    std::string text;
+    std::string text = schema.graph;
     if (!source.empty()) {
         std::ifstream file(source);
         if (!file) throw std::runtime_error("cannot open graph " + source);
         text.assign(std::istreambuf_iterator<char>(file), {});
+        if (text.empty()) throw std::runtime_error("empty graph " + source);
+    }
+    if (!text.empty()) {
         const auto root = tfi::json::parse(text);
         if (root.at("version").as_number() != 1) {
-            const auto graph = tfi::detail::bind_graph(root);
-            for (const auto& [key, i] : graph.parameters) {
-                const auto w = schema.weights.find(key);
-                if (w == schema.weights.end()) throw std::runtime_error("missing parameter " + key);
-                if (w->second != graph.values[i].shape) throw std::runtime_error("wrong shape for " + key);
-            }
-            if (schema.integer_weights || schema.weights.size() != graph.parameters.size())
-                throw std::runtime_error("unexpected parameter in graph checkpoint");
+            const auto graph = tfi::detail::bind_graph(root, &schema);
             auto output = portable(root);
             schedule(*output.getAsObject(), graph, dump);
             auto result = llvm::formatv("{0}", output).str();

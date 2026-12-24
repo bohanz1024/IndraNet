@@ -316,6 +316,8 @@ TransformerModel TransformerModel::load_weights(const std::string& path, WeightF
                                                 const detail::Program* program) {
     std::map<std::string, Weight> weights;
     SafeTensors st = detail::load_weights(path, format, weights);
+    if (st.metadata.contains("tfi_program"))
+        throw std::runtime_error(path + " contains an MDL graph. Load it with GraphModel.load");
     auto it = st.metadata.find("config");
     if (it == st.metadata.end())
         throw std::runtime_error(path + " has no IndraNet model config; export it with indranet.export.export_model");

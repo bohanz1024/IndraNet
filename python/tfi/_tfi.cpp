@@ -606,7 +606,8 @@ NB_MODULE(_tfi, mod) {
             [](const std::string& checkpoint, const std::string& program, bool fp16) {
                 return GraphModel::load(checkpoint, program, fp16 ? WeightFormat::fp16 : WeightFormat::fp32);
             },
-            "checkpoint"_a, "program"_a, "fp16"_a = false, nb::call_guard<nb::gil_scoped_release>())
+            "checkpoint"_a, "program"_a = "", "fp16"_a = false, nb::call_guard<nb::gil_scoped_release>())
+        .def("initial_state", [](const GraphModel& m) { return cache_to_dict(m.initial_state()); })
         .def("hook_names", &GraphModel::hook_names)
         .def_prop_ro("half_counts", [](const GraphModel& m) {
             const auto counts = m.half_counts();

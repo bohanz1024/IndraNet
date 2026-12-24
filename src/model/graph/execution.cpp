@@ -183,8 +183,10 @@ Tensor Frame::evaluate(int64_t id) {
     if (op == "add" || op == "subtract" || op == "multiply" || op == "divide")
         return elementwise(v, arg(0), arg(1), shape);
     if (op == "matmul") return product(arg(0), arg(1), shape);
-    if (op == "normalize")
+    if (op == "normalize") {
+        if (v.inputs.size() == 1) return normalize(arg(0), Tensor({shape.back()}, 1.f), nullptr, false, v.number);
         return normalize(arg(0), arg(1), v.inputs.size() == 3 ? &arg(2) : nullptr, v.mode == "layernorm", v.number);
+    }
     if (op == "scale") return scale(arg(0), v.number);
     if (op == "transpose") return permute(arg(0), v.axes);
     if (op == "sum" || op == "mean" || op == "softmax") return reduce(v, arg(0), shape);
@@ -356,13 +358,31 @@ GraphModel GraphModel::from_json(const std::string& text, std::map<std::string, 
 }
 
 GraphModel GraphModel::load(const std::string& checkpoint, const std::string& program, WeightFormat format) {
-    std::ifstream file(program, std::ios::binary);
-    if (!file) throw std::runtime_error("cannot open " + program);
-    auto impl = std::make_shared<Impl>(std::string(std::istreambuf_iterator<char>(file), {}));
+    std::string text;
+    if (program.empty()) {
+        text = detail::inspect_checkpoint(checkpoint).graph;
+        if (text.empty()) throw std::invalid_argument(checkpoint + " has no embedded MDL graph");
+    } else {
+        std::ifstream file(program, std::ios::binary);
+        if (!file) throw std::runtime_error("cannot open " + program);
+        text.assign(std::istreambuf_iterator<char>(file), {});
+    }
+    auto impl = std::make_shared<Impl>(text);
     auto header = detail::load_weights(checkpoint, format, impl->weights);
     if (!header.int_tensors.empty()) throw std::invalid_argument("TFI graph: unexpected integer parameter");
     impl->check_parameters();
     return GraphModel(std::move(impl));
+}
+
+ActivationCache GraphModel::initial_state() const {
+    ActivationCache result;
+    for (const auto& [name, id] : impl_->program.states) {
+        Shape shape = impl_->program.values[id].shape;
+        for (auto& d : shape)
+            if (d < 0) d = 0;
+        result.emplace(name, Tensor(shape, 0.f));
+    }
+    return result;
 }
 
 std::vector<std::string> GraphModel::hook_names() const {

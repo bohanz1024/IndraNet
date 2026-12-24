@@ -52,7 +52,7 @@ struct GpuSlot {
 }  // namespace detail
 
 using Tokens = std::vector<int64_t>;
-// Return the decoder's portable JSON program from its safetensors header.
+// Return the embedded MDL graph or build the optimized decoder program from the header.
 std::string decoder_program(const std::string& checkpoint);
 
 using ActivationCache = std::map<std::string, Tensor>;

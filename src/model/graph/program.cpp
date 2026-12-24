@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <string_view>
 
+#include "model/loading.h"
 #include "tfi/graph.h"
 
 namespace tfi::detail {
@@ -165,7 +166,8 @@ Shape infer(GraphValue& v, const json::Value& attrs, const GraphProgram& graph, 
         return broadcast(shape(0), shape(1));
     }
     if (op == "linear" || op == "normalize") {
-        require((n == 2 || n == 3) && !shape(0).empty(), "invalid arguments to " + op);
+        require((n == 2 || n == 3 || (op == "normalize" && n == 1)) && !shape(0).empty(),
+                "invalid arguments to " + op);
         Shape result = shape(0);
         if (op == "linear") {
             fields(attrs, {});
@@ -175,9 +177,9 @@ Shape infer(GraphValue& v, const json::Value& attrs, const GraphProgram& graph, 
             fields(attrs, {"norm", "eps"});
             v.mode = attrs.at("norm").as_string();
             v.number = number(attrs.at("eps"));
-            require((v.mode == "layernorm" || (v.mode == "rmsnorm" && n == 2)) && static_cast<float>(v.number) > 0,
-                    "invalid normalization");
-            require(shape(1) == Shape{result.back()}, "invalid normalization scale");
+            require(((v.mode == "layernorm" && n >= 2) || (v.mode == "rmsnorm" && n <= 2)) &&
+                        static_cast<float>(v.number) > 0, "invalid normalization");
+            if (n > 1) require(shape(1) == Shape{result.back()}, "invalid normalization scale");
         }
         if (n == 3) require(shape(2) == Shape{result.back()}, "invalid bias shape");
         return result;
@@ -457,7 +459,19 @@ GraphProgram parse(const json::Value& root, int depth) {
 
 }  // namespace
 
-GraphProgram bind_graph(const json::Value& root) { return parse(root, 0); }
+GraphProgram bind_graph(const json::Value& root, const CheckpointSchema* schema) {
+    auto graph = parse(root, 0);
+    if (schema) {
+        for (const auto& [key, i] : graph.parameters) {
+            const auto w = schema->weights.find(key);
+            require(w != schema->weights.end(), "missing parameter " + key);
+            require(w->second == graph.values[i].shape, "wrong shape for " + key);
+        }
+        require(!schema->integer_weights && schema->weights.size() == graph.parameters.size(),
+                "unexpected parameter in graph checkpoint");
+    }
+    return graph;
+}
 
 void verify_graph_program(const json::Value& root) { (void)bind_graph(root); }
 

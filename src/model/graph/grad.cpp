@@ -67,8 +67,10 @@ void Frame::backward(int64_t id) {
         const bool layernorm = v.mode == "layernorm";
         const auto& x = arg(0);
         const int64_t width = x.size(-1);
-        accumulate(args[0], norm_backward(x, dy, arg(1), layernorm, v.number));
-        const auto normalized = normalize(x, Tensor({width}, 1.f), nullptr, layernorm, v.number);
+        const Tensor unit({width}, 1.f);
+        accumulate(args[0], norm_backward(x, dy, args.size() == 1 ? unit : arg(1), layernorm, v.number));
+        if (args.size() == 1) return;
+        const auto normalized = normalize(x, unit, nullptr, layernorm, v.number);
         auto& dw = grad(args[1]);
         Tensor* db = args.size() == 3 ? &grad(args[2]) : nullptr;
         for (int64_t i = 0; i < dy.numel(); ++i) {

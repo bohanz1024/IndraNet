@@ -133,6 +133,10 @@ bool unembed_on_gpu(const TransformerModel& m, const RowBatch* batch, const Tens
 
 // A single pass (batch.whole) comes here only if single_pass_on_gpu chose the GPU for it.
 bool blocks_on_gpu(const TransformerModel& m, const RowBatch& batch, int64_t R) {
+    // A partial restart may add rows to an earlier producer's shared K/V.
+    // Keep those dependencies on the CPU and offload its matrix products.
+    if (m.has_per_layer_inputs() && ((!batch.whole && !batch.fused) || !gpu_attention_fits(m, 0)))
+        return false;
     return g_gpu_resident.load() && batch.gpu && (batch.whole || batch.fused || R >= gpu_rows(m, batch.fp16));
 }
 

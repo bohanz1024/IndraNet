@@ -92,7 +92,8 @@ Token input
   --repeat-random L [--seed S] a random segment of length L, repeated twice (for induction)
   --pos P                      position to analyse (default: last; negative counts from the end)
 
-Performance
+Execution
+  --program FILE               use a verified transformer program from tfi_compile with the model weights
   --threads N                  threads for patch / ablate (default: the setting cpu.threads, TFI_THREADS,
                                else all cores)
   --set KEY=VALUE,...          engine settings for this run (thresholds, batch sizes: indra config lists
@@ -155,7 +156,7 @@ Args parse_args(int argc, char** argv) {
 
 // The options each command reads; anything else on its command line is an error, so that a misspelled
 // option isn't silently ignored. Every command also takes kCommonOptions.
-const std::set<std::string> kCommonOptions = {"threads", "device", "no-gpu", "fp16", "fp32", "set"};
+const std::set<std::string> kCommonOptions = {"threads", "device", "no-gpu", "fp16", "fp32", "set", "program"};
 const std::map<std::string, std::set<std::string>>& command_options() {
     static const std::map<std::string, std::set<std::string>> opts = [] {
         const std::set<std::string> input = {"tokens", "text", "repeat-random", "seed", "no-special-tokens"};
@@ -1071,8 +1072,13 @@ int main(int argc, char** argv) {
         }
         if (a.has("fp16") && a.has("fp32")) throw std::invalid_argument("give --fp16 or --fp32, not both");
         const bool fp16 = a.has("fp16");
-        if (a.command == "tokenize") return cmd_tokenize(a);
-        const TransformerModel m = TransformerModel::load(a.model, fp16 ? WeightFormat::fp16 : WeightFormat::fp32);
+        if (a.command == "tokenize") {
+            if (a.has("program")) throw std::invalid_argument("tokenize reads only the checkpoint metadata");
+            return cmd_tokenize(a);
+        }
+        const auto format = fp16 ? WeightFormat::fp16 : WeightFormat::fp32;
+        const TransformerModel m = a.has("program") ? TransformerModel::load_program(a.model, a.get("program"), format)
+                                                     : TransformerModel::load(a.model, format);
         if (fp16) {
             const std::vector<std::string> kept = m.fp32_weights();
             if (!kept.empty()) {

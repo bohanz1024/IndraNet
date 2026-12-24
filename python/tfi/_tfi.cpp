@@ -673,6 +673,8 @@ NB_MODULE(_tfi, mod) {
                 return TransformerModel::load_program(path, program, fp16 ? WeightFormat::fp16 : WeightFormat::fp32);
             },
             "path"_a, "program"_a, "fp16"_a = false, "Load weights with a verified offline TFI program.")
+        .def("has_per_layer_inputs", &TransformerModel::has_per_layer_inputs)
+        .def("kv_source", &TransformerModel::kv_source, "layer"_a)
         .def_prop_ro("n_layers", [](const TransformerModel& m) { return m.cfg().n_layers; })
         .def_prop_ro("d_model", [](const TransformerModel& m) { return m.cfg().d_model; })
         .def_prop_ro("vocab_size", [](const TransformerModel& m) { return m.cfg().vocab_size; })

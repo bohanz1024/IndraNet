@@ -123,9 +123,12 @@ outputs and state updates. A branch or scan has nested graphs with explicit
 arguments. There are no Python callbacks in the saved program.
 
 ```text
-config       → mdl.decoder(checkpoint) → v1 decoder → optional MLIR schedule → TransformerModel
-tfi_program  → mdl.decoder(checkpoint) → v2 graph   → optional MLIR schedule → GraphModel
-@mdl.model                            → v2 graph   → optional MLIR schedule → GraphModel
+config → v1 decoder → native or offline schedule → TransformerModel
+embedded program or @mdl.model → v2 graph
+  ├─ explicit inputs, state and output seeds → GraphModel
+  └─ offline MLIR compiler → scheduled v2 graph
+       ├─ verified transformer regions + checkpoint → TransformerModel
+       └─ general graph or explicit graph loader   → GraphModel
 
 GraphModel.forward(inputs, state, hooks)
   → bind dimensions → run operations and selected regions → outputs, next state
@@ -138,7 +141,9 @@ version 2 graph at conversion time. It uses parameter declarations to select
 text weights, then stores the graph alongside them as `tfi_program`.
 `GraphModel.load` can bind the file directly. Local and global attention,
 per-layer embeddings and cross-layer reuse of K/V are graph operations and
-dependencies. The runtime has no model-specific Gemma branch.
+dependencies. Compiling that graph gives the decoder runtime the same
+dependencies. Selection depends on the equations and state layout. It
+does not consult the model family or Hugging Face class name.
 
 The [verifier](../src/model/graph/program.cpp) checks types, dominance,
 symbolic shape equations, regions and state before binding. The same code
@@ -162,7 +167,26 @@ The `TransformerModel` path below retains decoder-specific scheduling,
 resident GPU execution, generation and optimized analysis. Use it for
 supported checkpoints. A general graph can implement different attention,
 recurrence or readout equations using the [available operations](mdl.md#operations).
-There is no automatic conversion from an arbitrary graph to the decoder schedule.
+A graph outside the supported decoder subset keeps its general schedule.
+
+### Recognizing decoder regions
+
+Before grouping projections, the compiler follows the MLIR operands back
+from logits through the residual chain. The [matcher](../src/model/transformer/recognition.cpp)
+checks the readout and any weight tying, token and position inputs, normalization, causal
+attention, rotation, gate, residual writes and explicit K/V updates. It
+records the logical value indices for each block. Two layers reading the
+same pair of K/V results share one producer. Attribute and shape checks
+distinguish, for example, a rotated prefix from a partial rotation whose
+pairs are split across the full head.
+
+The model's [binding rules](../src/model/transformer/binding.cpp) check
+whether the decoder can represent every named observation and state slot.
+Only a complete match adds a `transformer` section to the scheduled v2 file.
+At load time, the graph verifier reconstructs the match and compares every
+role and index before binding the weights. Explicit `GraphModel.load` still
+uses the graph, including its reverse pass. A v2 file with a stale decoder
+mapping is rejected. No recognition or MLIR pass runs per token.
 
 ## Transformer programs
 
@@ -177,7 +201,8 @@ Offline, optional
 
 At load time
   load(checkpoint)                    → build graph → specialize ┐
-  load_program(checkpoint, model.tfi) → verify graph and choices ┴→ bind weights and steps
+  load_program(checkpoint, v1 file)   → verify graph and choices ┤
+  load_program(checkpoint, v2 file)   → verify decoder regions   ┴→ bind weights and steps
 
 Per forward pass
   tokens or residuals + hooks + history + outputs
@@ -217,6 +242,30 @@ their specialized kernels. The CPU executes the steps directly. The Metal
 recorder maps them to device buffers, can record a parallel MLP before attention,
 and retains its own projection, GLU and layout choices. Backward uses the bound
 block attributes and saved activations with the existing analytic derivatives.
+
+### Per-layer inputs and shared attention state
+
+For a matched decoder with token-dependent branches, [DecoderInputs](../src/model/transformer/inputs.cpp)
+computes the projected embedding and token lookup once per pass. Each
+layer gates its own slice, adds the normalized projection and applies the
+block scalar. The Metal recorder can keep this branch in the same submission
+as attention and the MLP. A shared attention reader projects only Q and
+uses its producer's post-hook K/V. Cache entries for readers alias the
+producer's storage on CPU and Metal. A K/V edit at the producer therefore
+reaches every reader.
+
+Exact patching reuses the corrupted baseline's per-layer inputs and producer
+K/V. A pass joining after a producer restores the missing rows from the
+baseline. These partial passes keep attention and the shared state on CPU
+and can offload matrix products to Metal. Earlier positions cannot affect
+the predictor once the last K/V projection has run. Patching omits those
+sites and only needs the predictor row for later head replacements.
+
+Standalone residual inputs lack the token lookup and shared history. This
+decoder variant rejects such restarts and specialized gradients. The graph
+reverse pass remains available. If a speculative hook prediction requires
+repair, generation replays that token with its confirmed edits. Ordinary
+decoders retain their partial restart and backward paths.
 
 ### How hooks survive projection grouping
 

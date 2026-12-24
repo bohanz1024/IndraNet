@@ -9,7 +9,7 @@
 namespace tfi::detail {
 
 struct Step {
-    enum Op { alias, copy, normalize, attention, mlp, add } op;
+    enum Op { alias, copy, normalize, attention, mlp, add, side } op;
     int src, rhs, dst, parameter, point;
 };
 
@@ -19,6 +19,11 @@ struct BlockProgram {
     bool post = false, sandwich = false, parallel = false, gated = false;
     bool grouped_qkv = false, grouped_up = false, glu = false, merge_view = false;
     bool rotary = false, qk_norm = false;
+    int64_t layer = 0, source = 0, pairs = 0;
+    bool shared = false;
+    Tensor value_norm;  // fixed unit scale for unweighted RMSNorm of V
+    std::string side_input, side_out;
+    float output_scale = 1.f;
     std::string activation;
     std::array<std::string, names::kHookPoints> hooks;
     std::array<std::string, 2 * names::kParams> parameters;
@@ -35,6 +40,7 @@ struct Executable {
     std::vector<BlockProgram> blocks;
     std::vector<std::string> hooks;
     std::string embedding, unembedding;
+    int64_t side = 0;
     bool scale = false, position = false, learned = false, final_norm = false;
     static const Executable& get(const TransformerModel& m) { return *m.program_; }
 };

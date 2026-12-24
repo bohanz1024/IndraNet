@@ -131,7 +131,9 @@ np.testing.assert_allclose(m.forward(tokens, last_only=True), base, rtol=1e-4, a
 
 For FP16 weights, pass `fp16=True` in Python or `tfi::WeightFormat::fp16` as
 the third argument in C++. The [benchmark](../tools/bench/README.md#compare-the-two-loaders)
-accepts `--program tiny.tfi`. The `indra` CLI always loads the checkpoint directly.
+and the `indra` CLI both accept `--program tiny.tfi` with the checkpoint.
+For example, `build/indra run tiny.safetensors --program tiny.tfi --tokens 5,17,3`
+uses the saved decoder. Tokenization only reads checkpoint metadata.
 
 ### Custom tensor graphs
 
@@ -151,6 +153,14 @@ build/compiler/tfi_compile weights.safetensors --graph model.json -o model.tfi
 The compiler checks both the input graph and the resulting schedule. Parameter
 names and shapes must match the checkpoint. For a general graph, the caller
 passes tensors and state to `forward`, and supplies output seeds to `gradients`.
+
+For a recognized version 2 decoder, `compiled.bind(checkpoint)` returns a
+`TransformerModel` with implicit positions and KV storage. Inspect
+`model.kv_source(layer)` to locate the layer producing that layer's K/V.
+`model.has_per_layer_inputs()` identifies decoders that require token-dependent
+side inputs. Use exact patching for those models. Their gradient API is
+`GraphModel.gradients`, available by explicitly loading the same version 2
+file with `GraphModel.load(checkpoint, program_path)`.
 See the [recurrent example](mdl.md#a-recurrent-model).
 
 ## C++ API

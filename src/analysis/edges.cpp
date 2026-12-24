@@ -39,6 +39,9 @@ std::string check_edge(const TransformerModel& m, const CircuitEdge& e) {
         return std::format("{} -> L{}M{}", head_label(l, h), r, i);
     }
     if (port != "q" && port != "k" && port != "v") throw std::invalid_argument("expected q, k, v or mlp");
+    if (port != "q" && m.kv_source(r) != r)
+        throw std::invalid_argument(std::format("layer {} reads {} from layer {}. Target the producer", r, port,
+                                                m.kv_source(r)));
     if (l >= r) throw std::invalid_argument("reader head must be in a later layer");
     if (i < 0 || i >= reader.n_heads) throw std::out_of_range("reader head out of range");
     return std::format("{} -> {}.{}", head_label(l, h), head_label(r, i), port);
@@ -80,6 +83,7 @@ Hooks isolate(const ActivationCache& donor, const ActivationCache& base, const W
             }
         } else freeze(p + "hook_attn_out");
         if (l < last && base.contains(p + "hook_mlp_out")) freeze(p + "hook_mlp_out");
+        if (l < last && base.contains(p + "hook_per_layer_out")) freeze(p + "hook_per_layer_out");
     }
     return hooks;
 }
@@ -108,6 +112,7 @@ void observe(const TransformerModel& m, const ActivationCache& base, const std::
             return detail::Segment{.len = input.shape[0], .input = input.ptr(), .hooks = group.passes[i].edits()};
         };
         job.output = detail::Output::none;
+        if (m.has_per_layer_inputs()) job.baseline = &base;
         job.captures = group.names;
         job.capture_stop = group.last + 1;
         detail::run_job(m, job, [&](detail::JobBatch& b, const Tensor&) {
@@ -153,9 +158,11 @@ PatchResult patch_edges(const TransformerModel& m, const Tokens& clean, const To
         for (int64_t b = l; b <= r; ++b) {
             if (b > l) corrupt_names.insert(lp(b) + "hook_attn_out");
             if (b < r && m.layer_cfg(b).has_mlp()) corrupt_names.insert(lp(b) + "hook_mlp_out");
+            if (b < r && m.has_per_layer_inputs()) corrupt_names.insert(lp(b) + "hook_per_layer_out");
         }
     }
     if (joint) result.row_labels.push_back("joint");
+    if (m.has_per_layer_inputs()) detail::add_resume_state(m, corrupt_names, false);
     ActivationCache donor, base;
     result.clean_metric = detail::patch_metric(m, Tokens(clean.begin(), clean.begin() + T), donor,
                                                detail::only(std::move(clean_names)), target, other);
@@ -231,6 +238,7 @@ PatchResult patch_edges(const TransformerModel& m, const Tokens& clean, const To
             for (auto& [_, edit] : edits) pass.hooks.add_intervention(name, std::move(edit));
         return pass;
     };
+    if (m.has_per_layer_inputs()) job.baseline = &base;
     if (other >= 0) job.logit_tokens = {target, other};
     detail::run_job(m, job, [&](detail::JobBatch& b, const Tensor& logits) {
         for (int64_t s = 0; s < b.size(); ++s) {

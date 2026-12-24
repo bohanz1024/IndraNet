@@ -23,8 +23,9 @@ by indranet_hf, the following example uses integer token IDs.
 If you saved a program with ``tfi_compile``, use
 ``tfi.TransformerModel.load_program("model.safetensors", "model.tfi")``.
 Both loaders accept ``fp16=True`` and work without MLIR at runtime.
-For a checkpoint with an embedded graph such as Gemma 4 E4B text, use
-``tfi.GraphModel.load("model.safetensors", fp16=True)`` and pass
+For an embedded graph such as Gemma 4 E4B text, compile it first to use
+the decoder API. For explicit state and gradients, load the checkpoint
+with ``tfi.GraphModel.load("model.safetensors", fp16=True)`` and pass
 ``model.initial_state()`` on the first call.
 
 Logits and activations are float32 NumPy arrays. Native passes release the

@@ -72,9 +72,14 @@ python -m indranet_hf google/gemma-4-E4B-it gemma-4-e4b-it-text-fp16.safetensors
 
 Run the [text and cache example](../../docs/mdl.md#gemma-4-e4b-text) with
 `tfi.GraphModel.load`. It supports named captures, interventions and gradients.
-The `indra` CLI, `tfi.generate` and `tfi.patch` require a specialized
-`TransformerModel`. For offline scheduling, pass the converted file directly
-to `tfi_compile` without `--graph`.
+For `indra`, `tfi.generate` and exact `tfi.patch`, compile the embedded graph
+with [tfi_compile](../../docs/api.md#optional-offline-compiler). Pass the
+result to `TransformerModel.load_program` or use `indra --program`.
+
+```bash
+build/compiler/tfi_compile gemma-4-e4b-it-text-fp16.safetensors -o gemma.tfi
+build/indra info gemma-4-e4b-it-text-fp16.safetensors --program gemma.tfi --fp16
+```
 
 ## What it writes
 

@@ -9,6 +9,7 @@
 #include <string_view>
 
 #include "model/loading.h"
+#include "model/transformer/recognition.h"
 #include "tfi/graph.h"
 
 namespace tfi::detail {
@@ -379,7 +380,9 @@ void schedule(GraphProgram& p, const json::Value* saved) {
 GraphProgram parse(const json::Value& root, int depth) {
     require(depth <= 32, "control flow nesting too deep");
     const auto* choices = root.find("schedule");
-    if (choices) fields(root, {"format", "version", "values", "outputs", "state", "schedule"});
+    if (choices && !depth && root.find("transformer"))
+        fields(root, {"format", "version", "values", "outputs", "state", "schedule", "transformer"});
+    else if (choices) fields(root, {"format", "version", "values", "outputs", "state", "schedule"});
     else fields(root, {"format", "version", "values", "outputs", "state"});
     require(root.at("format").as_string() == "tfi.program" && integer(root.at("version")) == 2,
             "unsupported format or version");
@@ -461,6 +464,22 @@ GraphProgram parse(const json::Value& root, int depth) {
 
 GraphProgram bind_graph(const json::Value& root, const CheckpointSchema* schema) {
     auto graph = parse(root, 0);
+    if (const auto* decoder = root.find("transformer")) {
+        graph.transformer = recognize_decoder(graph);
+        require(graph.transformer && can_bind_decoder(graph, *graph.transformer), "invalid transformer regions");
+        const auto& plan = *graph.transformer;
+        auto check_ports = [](const json::Value& value, const Ports& ports) {
+            object(value);
+            require(value.keys.size() == ports.size(), "invalid transformer region size");
+            for (const auto& [name, id] : ports)
+                require(integer(value.at(name)) == id, "invalid transformer binding for " + name);
+        };
+        fields(*decoder, {"ports", "layers"});
+        check_ports(decoder->at("ports"), plan.ports);
+        const auto& layers = decoder->at("layers");
+        require(layers.is_array() && layers.array.size() == plan.layers.size(), "invalid transformer layer count");
+        for (size_t i = 0; i < plan.layers.size(); ++i) check_ports(layers.array[i], plan.layers[i].ports);
+    }
     if (schema) {
         for (const auto& [key, i] : graph.parameters) {
             const auto w = schema->weights.find(key);

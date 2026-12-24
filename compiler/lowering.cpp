@@ -9,6 +9,7 @@
 #include "mlir/IR/Verifier.h"
 
 #include "lowering.h"
+#include "model/transformer/recognition.h"
 
 #define GET_OP_CLASSES
 #include "TFIOps.h.inc"
@@ -106,6 +107,39 @@ void import_graph(mlir::ModuleOp module, const ::tfi::detail::GraphProgram& grap
 }
 
 int64_t id(Operation* op) { return op->getAttrOfType<mlir::IntegerAttr>("id").getInt(); }
+
+// Discover decoder regions before local rewrites hide individual projection
+// results. Def-use edges, including the terminal outputs, come from MLIR.
+// The ID-indexed side table retains checked mathematical attributes and the
+// state signature, which are not repeated on physical operations.
+void recognize(mlir::ModuleOp module, const ::tfi::detail::GraphProgram& graph, Lowering& lowering) {
+    if (graph.inputs.size() != 2 || graph.outputs.size() != 1 || graph.states.empty()) return;
+    auto ssa = graph;
+    for (auto& op : module.getBody()->getOperations()) {
+        auto args = op.getOperands();
+        if (llvm::isa<OutputsOp>(op)) {
+            size_t i = 0;
+            for (auto& [_, v] : ssa.outputs) v = id(args[i++].getDefiningOp());
+            for (auto& [_, v] : ssa.updates) v = id(args[i++].getDefiningOp());
+            continue;
+        }
+        auto& v = ssa.values.at(id(&op));
+        v.op = op.getAttrOfType<mlir::StringAttr>("kind").str();
+        v.inputs.clear();
+        for (auto input : args) v.inputs.push_back(id(input.getDefiningOp()));
+    }
+    auto decoder = ::tfi::detail::recognize_decoder(ssa);
+    if (!decoder) return;
+    mlir::Builder builder(module.getContext());
+    llvm::SmallVector<mlir::Attribute> regions;
+    for (const auto& layer : decoder->layers) {
+        mlir::NamedAttrList ports;
+        for (const auto& [role, value] : layer.ports) ports.set(role, builder.getI64IntegerAttr(value));
+        regions.push_back(ports.getDictionary(module.getContext()));
+    }
+    module->setAttr("tfi.transformer", builder.getArrayAttr(regions));
+    lowering.transformer = std::move(decoder);
+}
 
 // Measure lifetimes on the logical graph before grouping. A later execution
 // can extend these for snapshots, backward saves and pending device reads.
@@ -241,10 +275,14 @@ void lower(::tfi::detail::Program& program, const ModelConfig& cfg, bool dump) {
     schedule(program.values, dump, [&](auto module) { import_graph(module, program, cfg); });
 }
 
-std::vector<Choice> lower(const ::tfi::detail::GraphProgram& graph, bool dump) {
-    std::vector<Choice> choices(graph.values.size());
-    schedule(choices, dump, [&](auto module) { import_graph(module, graph); });
-    return choices;
+Lowering lower(const ::tfi::detail::GraphProgram& graph, bool dump) {
+    Lowering result;
+    result.choices.resize(graph.values.size());
+    schedule(result.choices, dump, [&](auto module) {
+        import_graph(module, graph);
+        recognize(module, graph, result);
+    });
+    return result;
 }
 
 }  // namespace tfi::compiler

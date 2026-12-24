@@ -52,6 +52,7 @@ std::vector<std::string> dla_hook_points(const TransformerModel& m) {
         const ModelConfig& c = m.layer_cfg(i);
         out.push_back(lp(i) + (c.sandwich_norm() ? "hook_attn_out" : "attn.hook_z"));
         if (c.has_mlp()) out.push_back(lp(i) + "hook_mlp_out");
+        if (m.has_per_layer_inputs()) out.push_back(lp(i) + "hook_per_layer_out");
     }
     return out;
 }
@@ -79,7 +80,7 @@ struct DlaRow {
 
     // Each prompt has its own target and final norm. Fold the latter into the direction
     // once, so that every head can use the same row of w.
-    void prepare(const TransformerModel& m, int64_t target, int64_t other, std::span<float> w) {
+    void prepare(const TransformerModel& m, int64_t target, int64_t other, std::span<float> w, float scale) {
         const auto& cfg = m.cfg();
         const int64_t d = cfg.d_model;
         const auto u = logit_direction(m, target, other);
@@ -103,8 +104,8 @@ struct DlaRow {
                 for (float& v : w) v -= static_cast<float>(wm);
             }
         } else std::ranges::copy(u, w.begin());
-        push("embed", dot(w, at("hook_embed", d)));
-        if (cache.contains("hook_pos_embed")) push("pos_embed", dot(w, at("hook_pos_embed", d)));
+        push("embed", scale * dot(w, at("hook_embed", d)));
+        if (cache.contains("hook_pos_embed")) push("pos_embed", scale * dot(w, at("hook_pos_embed", d)));
     }
 };
 
@@ -117,6 +118,14 @@ std::vector<DLAResult> attribute_rows(const TransformerModel& m, std::span<const
     const int64_t n = std::ssize(caches), d = m.cfg().d_model, L = m.cfg().n_layers;
     std::vector<DLAResult> result(n);
     if (!n) return result;
+    // A block's scalar multiplies the incoming residual and all three writes.
+    // Each write reaches the readout scaled by the product from its block onward.
+    std::vector<float> scale;
+    if (m.has_per_layer_inputs()) {
+        scale.resize(L + 1, 1.f);
+        for (int64_t l = L; l-- > 0;)
+            scale[l] = scale[l + 1] * m.weight(lp(l) + "layer_scalar").f32().data[0];
+    }
     std::vector<const Weight*> projections(L);
     for (int64_t l = 0; l < L; ++l)
         if (!m.layer_cfg(l).sandwich_norm()) projections[l] = &m.weight(lp(l) + "attn.o_proj.weight");
@@ -127,27 +136,30 @@ std::vector<DLAResult> attribute_rows(const TransformerModel& m, std::span<const
         for (int64_t i = 0; i < w.shape[0]; ++i) {
             auto [target, other] = tokens[first + i];
             rows.push_back({caches[first + i], row, result[first + i]});
-            rows.back().prepare(m, target, other, w.row_view(i));
+            rows.back().prepare(m, target, other, w.row_view(i), scale.empty() ? 1.f : scale.front());
         }
     };
     auto attribute = [&](int64_t l, const Tensor& w, std::span<const float> projected) {
         const ModelConfig& c = m.layer_cfg(l);
         const std::string prefix = lp(l);
+        const float gain = scale.empty() ? 1.f : scale[l];
         const int64_t H = c.n_heads, D = c.head_dim();
         const Weight* bo = m.weight_or_null(prefix + "attn.o_proj.bias");
         for (int64_t i = 0; i < w.shape[0]; ++i) {
             auto& r = rows[i];
             const auto dir = w.row_view(i);
             if (projected.empty()) {  // sandwich norm: only the whole attention output is additive
-                r.push(std::format("L{}.attn", l), dot(dir, r.at(prefix + "hook_attn_out", d)));
+                r.push(std::format("L{}.attn", l), gain * dot(dir, r.at(prefix + "hook_attn_out", d)));
             } else {
                 const auto z = r.at(prefix + "attn.hook_z", H * D);
                 const auto g = projected.subspan(i * H * D, H * D);
                 for (int64_t h = 0; h < H; ++h)
-                    r.push(head_label(l, h), dot(g.subspan(h * D, D), z.subspan(h * D, D)));
-                if (bo) r.push(std::format("L{}.attn_bias", l), dot(dir, bo->f32().data));
+                    r.push(head_label(l, h), gain * dot(g.subspan(h * D, D), z.subspan(h * D, D)));
+                if (bo) r.push(std::format("L{}.attn_bias", l), gain * dot(dir, bo->f32().data));
             }
-            if (c.has_mlp()) r.push(std::format("L{}.mlp", l), dot(dir, r.at(prefix + "hook_mlp_out", d)));
+            if (c.has_mlp()) r.push(std::format("L{}.mlp", l), gain * dot(dir, r.at(prefix + "hook_mlp_out", d)));
+            if (!scale.empty())
+                r.push(std::format("L{}.ple", l), gain * dot(dir, r.at(prefix + "hook_per_layer_out", d)));
             if (l + 1 == L && r.bias != 0) r.push("final_norm_bias", r.bias);
         }
     };

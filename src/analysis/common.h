@@ -18,6 +18,17 @@ inline std::string head_label(int64_t layer, int64_t head) { return std::format(
 
 inline std::string lp(int64_t layer) { return std::format("blocks.{}.", layer); }
 
+// A suffix reads every KV producer's earlier positions. A full-length pass
+// starting partway through a decoder still needs any skipped shared producer.
+inline void add_resume_state(const TransformerModel& m, std::set<std::string>& names, bool suffix) {
+    for (int64_t i = 0; i < m.cfg().n_layers; ++i) {
+        const int64_t source = m.kv_source(i);
+        if (suffix || source != i)
+            names.insert({lp(source) + "attn.hook_k", lp(source) + "attn.hook_v"});
+        if (m.has_per_layer_inputs()) names.insert(lp(i) + "hook_per_layer_input");
+    }
+}
+
 // A cache filter accepting exactly these hook names, so a tool copies only what it reads.
 inline NameFilter only(std::set<std::string> names) {
     return [names = std::move(names)](const std::string& n) { return names.contains(n); };

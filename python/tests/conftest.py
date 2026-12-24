@@ -1,4 +1,5 @@
 """Shared native binding and optional compiler fixtures."""
+import ctypes
 import importlib.util
 import os
 import shutil
@@ -27,3 +28,16 @@ def compiler():
     if "TFI_COMPILER" not in os.environ and not compiler.is_file():
         pytest.skip("build with TFI_BUILD_COMPILER=ON or set TFI_COMPILER")
     return compiler
+
+
+@pytest.fixture(scope="session")
+def metal_device_available() -> bool:
+    """Whether this host has a Metal device, asked of Metal itself (not of the engine under test)."""
+    if sys.platform != "darwin":
+        return False
+    try:
+        metal = ctypes.CDLL("/System/Library/Frameworks/Metal.framework/Metal")
+    except OSError:
+        return False
+    metal.MTLCreateSystemDefaultDevice.restype = ctypes.c_void_p
+    return bool(metal.MTLCreateSystemDefaultDevice())

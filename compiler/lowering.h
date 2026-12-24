@@ -11,5 +11,9 @@ struct Choice {
     int64_t group = -1, last_use = -1;
 };
 
-std::vector<Choice> lower(const detail::GraphProgram& graph, bool dump);
+struct Lowering {
+    std::vector<Choice> choices;
+    std::shared_ptr<const detail::DecoderPlan> transformer;
+};
+Lowering lower(const detail::GraphProgram& graph, bool dump);
 }  // namespace tfi::compiler

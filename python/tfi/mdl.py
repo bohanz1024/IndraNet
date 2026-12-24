@@ -48,7 +48,9 @@ class Program:
             return _tfi.GraphModel.from_json(self.text, {} if weights is None else weights, fp16=fp16)
         if weights is not None:
             raise ValueError("supply either checkpoint or weights")
-        loader = _tfi.TransformerModel.load_program if json.loads(self.text)["version"] == 1 else _tfi.GraphModel.load
+        graph = json.loads(self.text)
+        decoder = graph["version"] == 1 or "transformer" in graph
+        loader = _tfi.TransformerModel.load_program if decoder else _tfi.GraphModel.load
         with TemporaryDirectory() as directory:
             path = Path(directory) / "model.tfi"
             self.save(path)

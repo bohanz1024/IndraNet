@@ -14,11 +14,14 @@
 #include <string_view>
 
 #include "backend/backend.h"
+#include "model/graph/program.h"
 #include "model/loading.h"
 #include "model/transformer/binding.h"
+#include "model/transformer/execution.h"
 #include "model/transformer/ops.h"
 #include "model/transformer/placement.h"
 #include "model/transformer/program.h"
+#include "model/transformer/recognition.h"
 #include "support/half.h"
 #include "support/parallel.h"
 #include "support/settings.h"
@@ -213,10 +216,12 @@ void check_rope_length(const ModelConfig& c, const RopeTable& t, int64_t n_posit
                         c.rope_scaling->type, t.max_len, n_positions));
 }
 
-void apply_rope_(Tensor& x, const ModelConfig& c, bool inverse, const std::vector<int64_t>* positions) {
+void apply_rope_(Tensor& x, const ModelConfig& c, bool inverse, const std::vector<int64_t>* positions, int64_t pairs) {
     const int64_t H = x.shape[0], T = x.shape[1], D = x.shape[2];
     const RopeTable table = rope_table(c);
     const int64_t rot = table.rot, half = rot / 2;
+    if (pairs < 0 || pairs > half) throw std::invalid_argument("invalid number of rotary pairs");
+    if (!pairs) pairs = half;
     if (rot > D) throw std::runtime_error("RoPE rotates more values than a head has");
     const std::vector<float>& inv_freq = table.inv_freq;
     if (T == 0) return;
@@ -233,22 +238,22 @@ void apply_rope_(Tensor& x, const ModelConfig& c, bool inverse, const std::vecto
     check_rope_length(c, table, hi + 1);
     const bool by_row = hi - lo + 1 > T;
     const int64_t n_pos = by_row ? T : hi - lo + 1;
-    std::vector<float> cs(n_pos * half), sn(n_pos * half);
+    std::vector<float> cs(n_pos * pairs), sn(n_pos * pairs);
     for (int64_t t = 0; t < n_pos; ++t)
-        for (int64_t i = 0; i < half; ++i) {
+        for (int64_t i = 0; i < pairs; ++i) {
             const float a = static_cast<float>(by_row ? (*positions)[t] : lo + t) * inv_freq[i];
             float co = std::cos(a), si = std::sin(a);
             if (table.factor != 1.f) {
                 co *= table.factor;
                 si *= table.factor;
             }
-            cs[t * half + i] = co;
-            sn[t * half + i] = inverse ? -si : si;
+            cs[t * pairs + i] = co;
+            sn[t * pairs + i] = inverse ? -si : si;
         }
     for (int64_t t = 0; t < T; ++t) {
         const int64_t pt = by_row ? t : (positions ? (*positions)[t] : t) - lo;
-        for (int64_t i = 0; i < half; ++i) {
-            const float c_ = cs[pt * half + i], s_ = sn[pt * half + i];
+        for (int64_t i = 0; i < pairs; ++i) {
+            const float c_ = cs[pt * pairs + i], s_ = sn[pt * pairs + i];
             for (int64_t h = 0; h < H; ++h) {
                 float* v = x.ptr() + (h * T + t) * D;
                 const float x1 = v[i], x2 = v[i + half];
@@ -295,9 +300,9 @@ TransformerModel::TransformerModel(ModelConfig cfg, std::map<std::string, Tensor
 }
 
 TransformerModel::TransformerModel(ModelConfig cfg, std::map<std::string, Weight> weights, WeightFormat format,
-                                   const detail::Program* program)
+                                   const detail::Program* program, const detail::DecoderPlan* decoder)
     : cfg_(std::move(cfg)), format_(format), w_(std::move(weights)) {
-    bind_program(program);
+    bind_program(program, decoder);
 }
 
 TransformerModel TransformerModel::load(const std::string& path, WeightFormat format) {
@@ -308,20 +313,53 @@ TransformerModel TransformerModel::load_program(const std::string& path, const s
                                                 WeightFormat format) {
     std::ifstream f(program, std::ios::binary);
     if (!f) throw std::runtime_error("cannot open " + program);
-    const auto p = detail::parse_program(std::string(std::istreambuf_iterator<char>(f), {}));
+    const std::string text(std::istreambuf_iterator<char>(f), {});
+    const auto root = json::parse(text);
+    if (root.at("version").as_int() == 2) {
+        const auto graph = detail::bind_graph(root);
+        if (!graph.transformer)
+            throw std::invalid_argument("program has no compiled transformer regions; load it with GraphModel");
+        return load_weights(path, format, nullptr, &graph);
+    }
+    const auto p = detail::parse_program(root);
     return load_weights(path, format, &p);
 }
 
 TransformerModel TransformerModel::load_weights(const std::string& path, WeightFormat format,
-                                                const detail::Program* program) {
+                                                const detail::Program* program, const detail::GraphProgram* graph) {
     std::map<std::string, Weight> weights;
     SafeTensors st = detail::load_weights(path, format, weights);
-    if (st.metadata.contains("tfi_program"))
-        throw std::runtime_error(path + " contains an MDL graph. Load it with GraphModel.load");
     auto it = st.metadata.find("config");
-    if (it == st.metadata.end())
-        throw std::runtime_error(path + " has no IndraNet model config; export it with indranet.export.export_model");
-    TransformerModel m(ModelConfig::from_json(it->second), std::move(weights), format, program);
+    ModelConfig cfg;
+    if (graph) {
+        const auto& decoder = *graph->transformer;
+        cfg = decoder.config;
+        if (it != st.metadata.end()) cfg.max_seq_len = ModelConfig::from_json(it->second).max_seq_len;
+        if (auto hf = st.metadata.find("hf_config"); hf != st.metadata.end()) {
+            const auto root = json::parse(hf->second);
+            const auto* text = root.find("text_config");
+            const auto* limit = (text ? *text : root).find("max_position_embeddings");
+            if (limit && limit->is_number()) cfg.max_seq_len = limit->as_int();
+        }
+        std::map<std::string, Weight> bound;
+        for (const auto& [role, name] : decoder.weights) {
+            const auto w = weights.find(name);
+            if (w == weights.end() || w->second.shape != graph->values[graph->parameters.at(name)].shape)
+                throw std::invalid_argument("missing or incompatible transformer parameter " + name);
+            bound.emplace(role, std::move(w->second));
+            weights.erase(w);
+        }
+        if (!weights.empty() || !st.int_tensors.empty())
+            throw std::invalid_argument("unexpected transformer parameter");
+        weights = std::move(bound);
+    } else {
+        if (st.metadata.contains("tfi_program"))
+            throw std::runtime_error(path + " contains an MDL graph. Load it with GraphModel.load");
+        if (it == st.metadata.end())
+            throw std::runtime_error(path + " has no IndraNet model config; export it with indranet.export.export_model");
+        cfg = ModelConfig::from_json(it->second);
+    }
+    TransformerModel m(std::move(cfg), std::move(weights), format, program, graph ? graph->transformer.get() : nullptr);
     auto v = st.metadata.find("vocab");
     if (v != st.metadata.end()) {
         std::vector<std::string> vocab;
@@ -546,16 +584,17 @@ Tensor TransformerModel::positional_embedding_at(const std::vector<int64_t>& pos
     return pe;
 }
 
-namespace {
-
 // linear() with the weight named `weight_name` (and the bias `bias_name` if present); on the GPU for large batches.
-Tensor project(const TransformerModel& m, const Tensor& x, const std::string& weight_name, const std::string& bias_name,
-               const detail::RowBatch* batch) {
+Tensor detail::project(const TransformerModel& m, const Tensor& x, const std::string& weight_name,
+                       const std::string& bias_name, const RowBatch* batch) {
     const Weight& W = m.weight(weight_name);
     const Weight* b = m.weight_or_null(bias_name);
     if (detail::linear_on_gpu(m, batch, x)) return batch->gpu->linear(x, W, b, batch->fp16);
     return linear(x, W, b);
 }
+
+using detail::project;
+namespace {
 
 // project() for several weights that read the same x; on the GPU they share one submission.
 // (weight, bias) names: each pair as project()'s.
@@ -790,9 +829,16 @@ Tensor TransformerModel::attention(int64_t layer, const Tensor& x, const Hooks* 
                         const std::vector<int64_t>* keep) const {
     auto names = [&](int param) { return std::make_pair(&param_name(layer, param), &param_name(layer, param, true)); };
     const auto& b = program_->blocks[layer];
-    std::vector<Tensor> qkv =
-        project_many(*this, x, {names(kParamQ), names(kParamK), names(kParamV)}, batch, b.grouped_qkv);
-    Tensor z = attend(layer, std::move(qkv[0]), std::move(qkv[1]), std::move(qkv[2]), hooks, batch);
+    Tensor z;
+    if (b.source == layer) {
+        std::vector<Tensor> qkv =
+            project_many(*this, x, {names(kParamQ), names(kParamK), names(kParamV)}, batch, b.grouped_qkv);
+        z = attend(layer, std::move(qkv[0]), std::move(qkv[1]), std::move(qkv[2]), hooks, batch);
+    } else {
+        const auto q = project(*this, x, param_name(layer, kParamQ), param_name(layer, kParamQ, true), batch);
+        z = Tensor(q.shape);
+        attend_into(layer, q.ptr(), nullptr, nullptr, q.shape[0], hooks, batch, z.ptr());
+    }
     if (keep) z = gather_rows(z, *keep);
     else if (!b.merge_view) z = Tensor(z);
     return project(*this, z, param_name(layer, kParamO), param_name(layer, kParamO, true), batch);
@@ -867,28 +913,43 @@ void TransformerModel::attend_into(int64_t layer, const float* q2, const float* 
     const auto& b = program_->blocks[layer];
     const auto& c = b.config;
     const int64_t H = b.heads, Hkv = b.kv_heads, D = b.width, rep = H / Hkv;
+    const bool writer = b.source == layer;
+    Tensor local_k, local_v;
+    auto* dependencies = batch ? batch->decoder.get() : nullptr;
+    if (!writer || b.shared) {
+        if (!dependencies) throw std::invalid_argument("shared K/V requires a complete decoder pass");
+        if (!writer) dependencies->extend(*this, *batch, b.source);
+    }
+    auto* shared = (!writer || b.shared) ? &dependencies->shared.at(b.source) : nullptr;
+    Tensor& k = shared ? shared->first : local_k;
+    Tensor& v = shared ? shared->second : local_v;
     if (batch && batch->whole) batch = nullptr;  // one whole sequence: as a single pass, hook_pattern included
 
     Tensor q = split_heads(q2, T, H, D);
-    Tensor k = split_heads(k2, T, Hkv, D);
-    Tensor v = split_heads(v2, T, Hkv, D);
+    if (writer) {
+        k = split_heads(k2, T, Hkv, D);
+        v = split_heads(v2, T, Hkv, D);
+        if (!b.value_norm.empty()) v = detail::normalize(v, b.value_norm, nullptr, false, c.norm_eps);
+    }
     if (b.qk_norm) {
         ModelConfig qc = c;
         if (!qc.has_norm()) qc.norm = "rmsnorm";
         q = norm_named(param_name(layer, kParamQNorm), param_name(layer, kParamQNorm, true), qc, q);
-        k = norm_named(param_name(layer, kParamKNorm), param_name(layer, kParamKNorm, true), qc, k);
+        if (writer) k = norm_named(param_name(layer, kParamKNorm), param_name(layer, kParamKNorm, true), qc, k);
     }
     if (b.rotary) {
         std::vector<int64_t> positions;
         if (batch)
             for (size_t s = 0; s < batch->start.size(); ++s)
                 for (int64_t r = 0; r < batch->len[s]; ++r) positions.push_back(batch->start[s] + r);
-        apply_rope_(q, c, false, batch ? &positions : nullptr);
-        apply_rope_(k, c, false, batch ? &positions : nullptr);
+        apply_rope_(q, c, false, batch ? &positions : nullptr, b.pairs);
+        if (writer) apply_rope_(k, c, false, batch ? &positions : nullptr, b.pairs);
     }
     hook(hooks, hook_name(layer, kHookQ), q);
-    hook(hooks, hook_name(layer, kHookK), k);
-    hook(hooks, hook_name(layer, kHookV), v);
+    if (writer) {
+        hook(hooks, hook_name(layer, kHookK), k);
+        hook(hooks, hook_name(layer, kHookV), v);
+    }
     // Attention reads T rows of each: a hook that resized one would make it read past the end.
     if (q.shape != Shape{H, T, D} || k.shape != Shape{Hkv, T, D} || v.shape != Shape{Hkv, T, D})
         throw std::runtime_error(layer_prefix(layer) +
@@ -1075,6 +1136,10 @@ Tensor TransformerModel::block(int64_t layer, Tensor x, const Hooks* hooks, cons
             case Step::add:
                 if (step.src != step.dst) dst = src;
                 add_(dst, slots[step.rhs]);
+                break;
+            case Step::side:
+                if (!batch || !batch->decoder) throw std::invalid_argument("missing per-layer decoder inputs");
+                batch->decoder->apply(*this, *batch, layer, dst, hooks);
                 break;
         }
         if (step.point != kHookPoints) hook(hooks, b.hooks[step.point], dst);

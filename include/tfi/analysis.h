@@ -51,8 +51,9 @@ LensGrid lens_grid(const TransformerModel& model, const Tokens& tokens, int64_t 
 
 // --- direct logit attribution --------------------------------------------------------
 // Split the final logit difference into contributions from the embeddings, every attention
-// head (or whole attention layer for sandwich norm), every MLP and the norm bias, treating
-// the final norm's scale as fixed. Values sum to `actual`. Not defined for post-norm models.
+// head (or whole attention layer for sandwich norm), every MLP, per-layer input
+// branch and norm bias. Include residual scaling and hold the final norm's scale
+// fixed. Values sum to `actual`. Not defined for post-norm models.
 struct DLAResult {
     std::vector<std::string> labels;
     std::vector<float> values;
@@ -211,7 +212,7 @@ Tensor qk_matrix(const HeadWeights& h);  // (d_model, d_model) = W_Q^T W_K, scor
 
 // Composition scores (Elhage et al. 2021): entry [i][j] measures how much head j reads the
 // output of an earlier head i through its queries (q), keys (k) or values (v). NaN unless
-// head i sits in an earlier layer than head j. Compare against `random_baseline`.
+// head i precedes the projection, which for shared K/V runs in the producer layer.
 struct Composition {
     std::vector<std::string> labels;  // "L0H0", "L0H1", ...
     Tensor q, k, v;                   // (total heads, total heads), heads ordered as in labels
@@ -228,7 +229,7 @@ float ov_path_copying(const TransformerModel& model, const std::vector<std::pair
 // ov_path_copying for every single head: (n_layers, max heads), NaN where a layer has fewer heads.
 Tensor ov_copying_scores(const TransformerModel& model, int64_t max_tokens = 1024);
 // ov_path_copying for every two-head path writer -> reader: (total heads, total heads), heads
-// ordered as in Composition::labels, NaN unless the writer's layer is before the reader's.
+// ordered as in Composition::labels, NaN unless the writer precedes the reader's V projection.
 Tensor ov_pair_copying_scores(const TransformerModel& model, int64_t max_tokens = 1024);
 
 // Learned positions only: the (T, T) causal attention pattern of a head when queries and keys

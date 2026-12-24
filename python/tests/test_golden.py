@@ -5,12 +5,10 @@ Builds the C++ engine (repository root) with make, exports models and reference 
 tfi_golden.
 Skipped when no C++ toolchain is available.
 """
-import ctypes
 import itertools
 import os
 import shutil
 import subprocess
-import sys
 from pathlib import Path
 
 import pytest
@@ -32,22 +30,21 @@ def tools():
     return ROOT / "build"
 
 
-def metal_device_available() -> bool:
-    """Whether this host has a Metal device, asked of Metal itself (not of the engine under test)."""
-    if sys.platform != "darwin":
-        return False
-    try:
-        metal = ctypes.CDLL("/System/Library/Frameworks/Metal.framework/Metal")
-    except OSError:
-        return False
-    metal.MTLCreateSystemDefaultDevice.restype = ctypes.c_void_p
-    return bool(metal.MTLCreateSystemDefaultDevice())
-
-
 def tiny(**kw) -> ModelConfig:
     base = dict(vocab_size=V, d_model=32, n_layers=2, n_heads=4, max_seq_len=64)
     base.update(kw)
     return ModelConfig(**base)
+
+
+def test_cli_compiled_decoder(tools, compiler, tfi, tmp_path):
+    from examples.mdl_decoder import decoder
+    file, program = tmp_path / "model.safetensors", tmp_path / "model.tfi"
+    export_model(DecoderLM(tiny(d_mlp=64, tie_embeddings=True)), file)
+    decoder(V, 32, 4, 64, 2).compile(file, program, compiler=compiler)
+    cmd = [tools / "indra", "run", file, "--tokens", "1,5,3", "--device", "cpu"]
+    assert subprocess.check_output(cmd + ["--program", program]) == subprocess.check_output(cmd)
+    bad = subprocess.run(cmd + ["--program", tmp_path / "missing.tfi"], capture_output=True)
+    assert bad.returncode and b"missing.tfi" in bad.stderr
 
 
 # RoPE scaling. Head size 8 (4 frequencies) and original_max_position_embeddings 16 put the
@@ -166,7 +163,7 @@ def test_golden_rejects_nan(tools, tmp_path):
 
 @pytest.mark.parametrize("opts", [dict(), dict(norm="layernorm", positional="learned", mlp="mlp", bias=True),
                                   MIXED_HEADS], ids=_id)
-def test_cli_commands(tools, tmp_path, opts):
+def test_cli_commands(tools, tmp_path, opts, metal_device_available):
     torch.manual_seed(0)
     path = tmp_path / "model.safetensors"
     export_model(DecoderLM(tiny(**opts)), path)
@@ -260,7 +257,7 @@ def test_cli_commands(tools, tmp_path, opts):
         assert r.returncode == 0 and r.stdout == want, r.stderr
     # GPU-only works exactly where there is a Metal device; elsewhere it is an error that says why.
     gpu = subprocess.run(patch_args + ["--device", "gpu"], capture_output=True, text=True)
-    if metal_device_available():
+    if metal_device_available:
         assert gpu.returncode == 0, gpu.stderr
     else:
         assert gpu.returncode == 1 and "GPU-only" in gpu.stderr, (gpu.returncode, gpu.stderr)
@@ -343,7 +340,7 @@ def test_export_rejects_custom_components(tmp_path):
         export_model(DecoderLM(tiny(norm="export_test_norm")), tmp_path / "m.safetensors")
 
 
-def test_cli_jlens(tools, tmp_path):
+def test_cli_jlens(tools, tmp_path, metal_device_available):
     """indra jlens-fit and indra lens --jlens, and published .pt lenses through indranet_hf.jlens."""
     from indranet.export import residual_jacobians
     from indranet_hf.jlens import convert_lens, main
@@ -400,7 +397,7 @@ def test_cli_jlens(tools, tmp_path):
     out = indra("jlens-fit", tmp_path / "nan.safetensors", "--text-file", tmp_path / "nan.txt", "--skip-first", 2,
                 "--out", tmp_path / "n.safetensors")
     assert "fitted on 1 of 2 prompts" in out and "NaN or an infinity: 1" in out
-    if metal_device_available():
+    if metal_device_available:
         large = DecoderLM(tiny(n_layers=3))
         with torch.no_grad():
             large.blocks[2].mlp.down.weight.mul_(3e5)

@@ -55,6 +55,9 @@ void test_graph() {
     reject(program, R"("inputs":[6,2])", R"("inputs":[1e90,2])");
     reject(program, R"("h":8)", R"("h":7)");
     reject(separate, "[4,4,7,5", "[3,4,7,5");
+    // A valid generic schedule cannot authorize an unrelated decoder binding.
+    reject(separate, R"("schedule":)", R"("transformer":{"ports":{},"layers":[]},"schedule":)");
+    reject(program, R"("version":2)", R"("version":2,"transformer":{"ports":{},"layers":[]})");
     reject(separate, "[-1,-1,-1,-1,-1", "[-1,-1,-1,3,-1");
     reject(separate, R"("last","identity")", R"("glu","identity")");
 

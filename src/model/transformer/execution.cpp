@@ -191,6 +191,11 @@ Tensor Forward::run() {
         }
     }
     Tensor x = input(active);
+    if (m.has_per_layer_inputs() && first.layer < m.cfg().n_layers) {
+        rows.decoder = std::make_shared<DecoderInputs>();
+        rows.decoder->baseline = baseline;
+        rows.decoder->prepare(m, rows, x, segments);
+    }
     if (rows.state.device && rows.state.update == StateUpdate::overwrite) {
         // A later hook can throw after earlier blocks have written their device slots. Even
         // then no continuation may observe a partially repaired position as valid.

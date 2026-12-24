@@ -104,15 +104,16 @@ void KVCache::shapes(const TransformerModel& m) {
     if (!k_.empty()) return;
     for (int64_t l = 0; l < m.cfg().n_layers; ++l) {
         const auto& b = detail::block_program(m, l);
-        k_.push_back(Store{.H = b.kv_heads, .D = b.width});
-        v_.push_back(Store{.H = b.kv_heads, .D = b.width});
+        Store slot{.H = b.kv_heads, .D = b.width, .alias = b.source == l ? -1 : b.source};
+        k_.push_back(slot);
+        v_.push_back(std::move(slot));
     }
 }
 
 void KVCache::reserve_cpu(int64_t n) const {
     for (int pass = 0; pass < 2; ++pass)
         for (Store& t : pass ? v_ : k_) {
-            if (n <= t.cap) continue;
+            if (t.alias >= 0 || n <= t.cap) continue;
             // geometrically, with room after a prompt, so that appending one position at a time stays linear
             const int64_t grown = std::max({n + std::max<int64_t>(16, n / 2), 2 * t.cap});
             auto regrow = [&](auto& old) {
@@ -138,6 +139,8 @@ void KVCache::put(Store& s, const Tensor& src, int64_t offset, int64_t n, int64_
 }
 
 detail::KVRef KVCache::ref(int64_t layer, bool values) const {
+    const auto alias = k_.at(layer).alias;
+    if (alias >= 0) layer = alias;
     const Store& s = (values ? v_ : k_).at(static_cast<size_t>(layer));
     detail::KVRef r;
     if (half_) r.h = s.h.data();
@@ -158,6 +161,7 @@ int64_t KVCache::clamped() const {
     int64_t n = 0;
     for (size_t l = 0; l < k_.size(); ++l) {
         const auto& s = k_[l];
+        if (s.alias >= 0) continue;
         const int64_t stride = on_gpu ? gpu_->positions() : s.cap;
         const auto* k = on_gpu ? reinterpret_cast<const uint16_t*>(gpu_->layers[l].k->data()) : s.h.data();
         const auto* v = on_gpu ? reinterpret_cast<const uint16_t*>(gpu_->layers[l].v->data()) : v_[l].h.data();
@@ -176,6 +180,7 @@ void KVCache::sync_cpu() const {
     reserve_cpu(len_);
     const int64_t Tp = gpu_->positions(), base = gpu_->base(region_);
     for (size_t l = 0; l < k_.size(); ++l) {
+        if (k_[l].alias >= 0) continue;
         const int64_t H = k_[l].H, c = k_[l].cap, D = k_[l].D;
         for (int64_t h = 0; h < H; ++h) {
             const int64_t from = (h * Tp + base + cpu_len_) * D, n = (len_ - cpu_len_) * D, to = (h * c + cpu_len_) * D;
@@ -220,6 +225,7 @@ void KVCache::check() const {
     if (!gpu_ || both == 0) return;
     const int64_t Tp = gpu_->positions(), base = gpu_->base(region_);
     for (size_t l = 0; l < k_.size(); ++l) {
+        if (k_[l].alias >= 0) continue;
         const int64_t H = k_[l].H, c = k_[l].cap, D = k_[l].D;
         for (int64_t h = 0; h < H; ++h) {
             const int64_t from = (h * Tp + base) * D, to = h * c * D, n = both * D;
@@ -265,7 +271,8 @@ void TransformerModel::check_cache(const KVCache& cache) const {
     if (cache.len_) {  // the cache must be this model's: a tensor per layer, each with the layer's heads
         bool ok = std::ssize(cache.k_) == L;
         for (int64_t l = 0; ok && l < L; ++l)
-            ok = cache.k_[l].H == program_->blocks[l].kv_heads && cache.k_[l].D == program_->blocks[l].width;
+            ok = cache.k_[l].H == program_->blocks[l].kv_heads && cache.k_[l].D == program_->blocks[l].width &&
+                 cache.k_[l].alias == (kv_source(l) == l ? -1 : kv_source(l));
         if (!ok) throw std::invalid_argument("forward_cached: the cache holds another model's keys and values");
     }
     // fp16 values for a model with fp16 weights; a cache keeps the precision of its first step.
@@ -305,6 +312,7 @@ std::shared_ptr<GpuKV> Forward::allocate(const TransformerModel& m, std::vector<
     device->starts = std::move(starts);
     device->layers.resize(m.cfg().n_layers);
     for (int64_t l = first; l < m.cfg().n_layers; ++l) {
+        if (m.kv_source(l) != l) continue;
         const ModelConfig& c = m.layer_cfg(l);
         const int64_t n = kv_floats(half, c.kv_heads() * device->positions() * c.head_dim());
         device->layers[l] = {device->gpu->buffer(n), device->gpu->buffer(n)};
@@ -323,6 +331,7 @@ std::shared_ptr<GpuKV> Forward::observed(const TransformerModel& m, std::span<co
     // device's head-major layout, and live rows must not acquire cache rounding.
     auto device = allocate(m, {0, T}, false, first);
     for (int64_t l = first; l < m.cfg().n_layers; ++l) {
+        if (m.kv_source(l) != l) continue;
         const auto& [k, v] = prefix[l];
         const int64_t n = k.H * T * k.D;
         std::copy_n(k.f, n, device->layers[l].k->data());
@@ -367,6 +376,7 @@ void Forward::prepare_device() {
         // A repair also needs the position itself at unchanged earlier layers, and any later
         // rows retained for replay. Whenever the GPU lacks rows, the CPU has all of them.
         for (int64_t l = 0; l < m.cfg().n_layers; ++l) {
+            if (c.k_[l].alias >= 0) continue;
             auto upload = [&](Gpu::Buffer& buffer, const KVCache::Store& src) {
                 upload_rows(buffer, device->half, src.f.data(), src.h.data(), src.H, src.cap, src.D, device->positions(),
                             device->base(s.source), c.gpu_len_, c.len_);
@@ -411,6 +421,7 @@ void Forward::prepare_state(Hooks& hooks) {
         }
     }
     // Even a discarded suffix must attend to K/V at the cache's precision.
+    if (m.has_per_layer_inputs() && !fresh) rows.gpu = single_pass_gpu(m, 0, rows.rows());
     if (rows.fp16) add_kv_rounding(hooks, L);
     if (rows.state.update == StateUpdate::discard) return;
     k.resize(L);
@@ -439,6 +450,7 @@ void Forward::commit_state() {
     if (!rows.state.device) {
         // Validate every layer before making any part of the pass visible.
         for (int64_t l = first; l < L; ++l) {
+            if (m.kv_source(l) != l) continue;
             const Shape want{m.layer_cfg(l).kv_heads(), rows.rows_at(l), m.layer_cfg(l).head_dim()};
             if (k[l].shape != want || v[l].shape != want)
                 throw std::runtime_error(std::format("forward_cached: {}attn's keys or values are not {}",
@@ -456,6 +468,7 @@ void Forward::commit_state() {
         } else {
             c.reserve_cpu(end);
             for (int64_t l = s.layer; l < L; ++l) {
+                if (c.k_[l].alias >= 0) continue;
                 c.put(c.k_[l], k[l], rows.offset[i], s.len, s.start);
                 c.put(c.v_[l], v[l], rows.offset[i], s.len, s.start);
             }

@@ -264,9 +264,14 @@ python -m indranet_hf.jlens lens.pt lens.safetensors                            
   difference before any final softcap. It requires an additive residual
   stream. Post-norm models are unsupported. With sandwich norm it attributes
   whole attention layers, since per-head outputs pass through a norm.
+  For decoders with per-layer inputs, `L<i>.ple` is the extra residual write.
+  Each contribution includes the layer scalars through the final block.
 - **Weight-based tools** fold each norm's weight into the adjacent matrices but ignore its scale
   and centering. Q/K composition ignores RoPE's position-dependent rotation (the tool prints a
-  note). Compare composition scores with the printed random baseline, not against zero.
+  note). Compare composition scores with the printed random baseline.
+  For shared K/V, the reader supplies Q and O and the producer supplies K
+  and V. A writer at or after that producer cannot affect those K/V inputs.
+  Composition and OV pair scores use NaN for those missing connections.
 - **Head scores** use random repeated sequences, as is standard for finding induction heads.
 - **Patching** reports `effect = patched - corrupt` and `values = effect / gap`
   where `gap = clean - corrupt`. The gap must be finite and its magnitude

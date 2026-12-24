@@ -234,6 +234,90 @@ def test_offline_program_mdl(mdl, tfi, compiler, tmp_path, capfd):
     assert path.read_text() == compiled.text
 
 
+def test_compiled_decoder_regions(mdl, tfi, compiler, tmp_path, capfd):
+    from examples.mdl_decoder import decoder
+    torch.manual_seed(50)
+    ref = DecoderLM(ModelConfig(vocab_size=32, d_model=16, n_heads=4, d_mlp=24, n_layers=2,
+                                tie_embeddings=True, max_seq_len=32))
+    checkpoint, path = tmp_path / "decoder.safetensors", tmp_path / "decoder.tfi"
+    export_model(ref, checkpoint)
+    source = decoder(32, 16, 4, 24, 2)
+    compiled = source.compile(checkpoint, path, compiler=compiler, dump_mlir=True)
+    dump = capfd.readouterr().err
+    assert "tfi.transformer" in dump and "hook_" not in dump
+    direct = tfi.TransformerModel.load(str(checkpoint))
+    model = compiled.bind(checkpoint)
+    assert isinstance(model, tfi.TransformerModel)
+    assert not model.has_per_layer_inputs() and model.kv_source(1) == 1
+    tokens, corrupt = [1, 7, 7, 2, 1], [1, 5, 7, 2, 1]
+    expected, cache = direct.run_with_cache(tokens)
+    actual, acts = model.run_with_cache(tokens)
+    np.testing.assert_array_equal(actual, expected)
+    assert acts.keys() == cache.keys()
+    for key in cache:
+        np.testing.assert_array_equal(acts[key], cache[key])
+    kv = tfi.KVCache()
+    model.forward_cached(tokens[:3], kv)
+    close(model.forward_cached(tokens[3:], kv), expected[3:])
+    close(kv.keys(1), cache["blocks.1.attn.hook_k"])
+    edit = {"blocks.0.attn.hook_pattern": tfi.Intervention.mask([(3, 5, 0, 2)], heads=[1])}
+    close(model.forward(tokens, hooks=edit), direct.forward(tokens, hooks=edit))
+    for method in ("exact", "attribution"):
+        def effects(m):
+            return tfi.patch(m, tokens, corrupt, "heads", pos=-1, target=7, other=5, method=method)["effect"]
+        np.testing.assert_array_equal(effects(model), effects(direct))
+
+    # Changing the binding while preserving valid types and a valid graph must fail.
+    data = json.loads(compiled.text)
+    layers = data["transformer"]["layers"]
+    layers[1]["query"] = layers[0]["query"]
+    with pytest.raises(ValueError, match="transformer"):
+        mdl.Program(json.dumps(data)).bind(checkpoint)
+    # A graph that needs another observation or has different math stays runnable.
+    for field in ("name", "eps"):
+        data = json.loads(source.text)
+        first = next(v for v in data["values"] if v["op"] == "normalize")
+        if field == "name":
+            first["name"] = "custom_intermediate"
+        else:
+            first["attrs"]["eps"] = 0.001
+        changed = mdl.Program(json.dumps(data))
+        result = changed.compile(checkpoint, path, compiler=compiler)
+        assert "transformer" not in json.loads(result.text)
+        generic = result.bind(checkpoint)
+        assert isinstance(generic, tfi.GraphModel)
+        args = {"tokens": np.array(tokens), "positions": np.arange(len(tokens))}
+        out, _, captures = generic.forward(args, generic.initial_state(), names=None)
+        close(out["logits"], changed.bind(checkpoint).forward(args, generic.initial_state())[0]["logits"])
+        if field == "name":
+            assert "custom_intermediate" in captures
+        with pytest.raises(ValueError, match="GraphModel"):
+            tfi.TransformerModel.load_program(str(checkpoint), str(path))
+
+
+def test_grouped_decoder_with_separate_readout(tfi, compiler, tmp_path):
+    from examples.mdl_decoder import decoder
+    torch.manual_seed(51)
+    checkpoint = tmp_path / "grouped.safetensors"
+    cfg = ModelConfig(vocab_size=32, d_model=16, n_heads=4, n_kv_heads=2, d_head=8, d_mlp=24, n_layers=2,
+                      tie_embeddings=False, qk_norm=True, rope_theta=1e6, norm_eps=1e-6)
+    ref = DecoderLM(cfg).eval()
+    export_model(ref, checkpoint)
+    source = decoder(32, 16, 4, 24, 2, kv_heads=2, head_dim=8, qk_norm=True,
+                     theta=1e6, eps=1e-6, tie_embeddings=False)
+    compiled = source.compile(checkpoint, tmp_path / "grouped.tfi", compiler=compiler)
+    model = compiled.bind(checkpoint)
+    assert isinstance(model, tfi.TransformerModel)
+    tokens = [3, 1, 7, 1, 1, 18]
+    logits = model.forward(tokens)
+    close(logits, as_numpy(ref(torch.tensor([tokens]))[0][0]))
+    np.testing.assert_array_equal(logits, tfi.TransformerModel.load(str(checkpoint)).forward(tokens))
+    kv = tfi.KVCache()
+    model.forward_cached(tokens[:3], kv)
+    close(model.forward_cached(tokens[3:], kv), logits[3:])
+    assert kv.keys(0).shape == (2, len(tokens), 8)
+
+
 def test_offline_program_decoder_import(mdl, tfi, compiler, tmp_path):
     checkpoint = tmp_path / "decoder.safetensors"
     ref = DecoderLM(ModelConfig(vocab_size=32, d_model=16, n_heads=4, n_kv_heads=2, d_mlp=24,

@@ -352,6 +352,7 @@ Tensor TransformerModel::run_with_gradients(const Tokens& tokens,
 Tensor detail::gradient_pass(const TransformerModel& m, const Tokens& tokens,
                              const std::function<Tensor(const Tensor&)>& dlogits_fn, ActivationCache& grads,
                              const NameFilter& filter, ActivationCache* acts, const Hooks* hooks, bool last_only) {
+    require_decoder_gradients(m);
     if (Tensor logits; gradients_on_gpu(m, tokens, dlogits_fn, grads, filter, acts, hooks, logits, last_only))
         return logits;
     ActivationCache cache;
@@ -383,6 +384,7 @@ Tensor detail::gradient_pass(const TransformerModel& m, const Tokens& tokens,
 void TransformerModel::pull_back(const Tokens& sequence, const Tensor& U, int64_t first, int64_t last,
                       const std::vector<int64_t>& layers, std::vector<Tensor>& into,
                       const detail::PullBackOptions& opt) const {
+    detail::require_decoder_gradients(*this);
     const int64_t d = cfg_.d_model, N = U.dim() == 2 ? U.shape[0] : 0, L = cfg_.n_layers;
     if (U.dim() != 2 || U.shape[1] != d)
         throw std::invalid_argument("pull_back: directions must be (N, d_model), got " + shape_str(U.shape));

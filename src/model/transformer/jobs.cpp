@@ -87,8 +87,9 @@ void run_job(const TransformerModel& m, const Job& job, const std::function<void
     std::vector<LayerKV> prefix;
     if (job.baseline)
         for (int64_t i = 0; i < m.cfg().n_layers; ++i) {
-            const std::string p = layer_prefix(i) + "attn.";
-            prefix.push_back({&job.baseline->at(p + "hook_k"), &job.baseline->at(p + "hook_v")});
+            const std::string p = layer_prefix(m.kv_source(i)) + "attn.";
+            if (m.has_per_layer_inputs() && !job.baseline->contains(p + "hook_k")) prefix.emplace_back();
+            else prefix.push_back({&job.baseline->at(p + "hook_k"), &job.baseline->at(p + "hook_v")});
         }
     // Only a batch using GPU attention needs a device mirror. CPU attention (also
     // in hybrid passes) continues to borrow the observations directly.
@@ -114,6 +115,7 @@ void run_job(const TransformerModel& m, const Job& job, const std::function<void
                 throw std::logic_error("run_job: a pass's rows differ from the job's");
         }
         Forward request{m, passes, job.logit_tokens.empty() ? job.output : Output::last_final};
+        request.baseline = job.baseline;
         if (job.capture_stop >= 0) {
             if (job.output != Output::none || job.captures.empty() || b.shared() || job.capture_stop <= b.layer)
                 throw std::logic_error("run_job: invalid capture range");
@@ -122,6 +124,8 @@ void run_job(const TransformerModel& m, const Job& job, const std::function<void
         request.rows.gpu = plan.gpu;
         if (job.baseline && std::ranges::any_of(passes, [](const Segment& s) { return s.start > 0; })) {
             RowBatch& rows = request.rows;
+            for (const auto& kv : prefix)
+                if (kv.k.empty() || kv.v.empty()) throw std::invalid_argument("run_job: missing baseline K/V");
             rows.fp16 = m.weight_format() == WeightFormat::fp16;
             if (blocks_on_gpu(m, rows, b.rows) && batch_attention_on_gpu(m, rows, b.layer)) {
                 std::call_once(upload, [&] {
@@ -185,6 +189,7 @@ std::vector<ActivationCache> run_gradient_job(const TransformerModel& m, Gradien
                                               const std::function<Hooks(int64_t)>& interpolate,
                                               const std::function<Tensor(const Tensor&)>& dlogits,
                                               const NameFilter& filter) {
+    require_decoder_gradients(m);
     const Tokens& x = corrupt.tokens;
     const int64_t P = std::ssize(x);
     const GradientPlan plan = plan_gradient_steps(m, steps, P);

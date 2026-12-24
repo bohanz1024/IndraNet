@@ -85,8 +85,9 @@ std::string program_json(const Program& p) {
     return out + '}';
 }
 
-Program parse_program(const std::string& text) {
-    const auto root = json::parse(text);
+Program parse_program(const std::string& text) { return parse_program(json::parse(text)); }
+
+Program parse_program(const json::Value& root) {
     fields(root, 7);
     require(root.at("format").as_string() == "tfi.program" && integer(root.at("version")) == 1,
             "unsupported format or version");

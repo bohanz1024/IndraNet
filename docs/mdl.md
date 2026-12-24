@@ -11,13 +11,15 @@ code nor LLVM.
 | Goal | Definition | Bound model |
 |---|---|---|
 | Run a specialized decoder with generation, KV caches, lens or patching | `mdl.decoder(checkpoint)` with a v1 config | `tfi.TransformerModel` |
-| Load a checkpoint containing a graph, including Gemma 4 E4B text | `mdl.decoder(checkpoint)` with an embedded v2 program | `tfi.GraphModel` |
+| Use generation and exact patching on a recognized v2 decoder, including Gemma 4 E4B text | `program.compile(...).bind(checkpoint)` | `tfi.TransformerModel` |
+| Use explicit state and gradients on the same graph | `tfi.GraphModel.load(checkpoint, program_path)` | `tfi.GraphModel` |
 | Compose tensor operations, pass explicit state and inspect results or gradients | `@mdl.model` | `tfi.GraphModel` |
 
 Each definition produces a `Program`. Its `text` is portable JSON. Use `save`
 to write it, `bind` to attach weights, or `compile` to produce an offline
-schedule. A model built with `@mdl.model` remains a general graph even if it
-implements the same equations as a supported decoder.
+schedule. Binding an uncompiled v2 graph uses the general runtime. For a
+compiled v2 graph with a verified `transformer` section, binding a checkpoint
+selects the decoder API. Binding in-memory weights always uses the graph API.
 
 ## A recurrent model
 
@@ -142,15 +144,67 @@ out, prefix, cache = model.forward(tokens, empty, names=["blocks.0.attn.hook_pat
 print(out["logits"].shape, prefix["blocks.0.attn.k"].shape)
 ```
 
-For the same checkpoint, `mdl.decoder("example.safetensors").bind("example.safetensors")`
-returns the optimized transformer. Use it for decoder-specific analysis,
-generation, batched suffixes and partial recomputation.
+Compile this definition once to use the same execution path as the checkpoint's
+native decoder. The original graph remains available for explicit positions,
+state updates and gradients.
+
+```python
+import tfi
+
+compiled = program.compile("example.safetensors", "example.tfi", compiler="build/compiler/tfi_compile")
+decoder_model = compiled.bind("example.safetensors")
+assert isinstance(decoder_model, tfi.TransformerModel)
+np.testing.assert_allclose(decoder_model.forward([3, 1, 7]), out["logits"], atol=1e-5)
+```
+
+For a converted Qwen3-8B checkpoint, the same example supports grouped
+attention, Q/K normalization and an independent output matrix.
+
+```python
+qwen = decoder(151936, 4096, 32, 12288, 36, kv_heads=8, head_dim=128,
+               qk_norm=True, theta=1e6, eps=1e-6, tie_embeddings=False)
+path = "qwen3-8b-instruct-fp16.safetensors"
+compiled = qwen.compile(path, "qwen.tfi", compiler="build/compiler/tfi_compile")
+model = compiled.bind(path, fp16=True)
+```
+
+The compiler recognizes complete causal decoders with tied or separate readouts,
+RMSNorm, RoPE, explicit K/V concatenation, causal attention and a gated MLP.
+It checks the actual operations, axes, shapes, outputs and state dependencies.
+Different equations, unsupported layouts, extra outputs or a named activation
+that the decoder cannot expose keep the graph on `GraphModel`. A malformed
+saved mapping fails validation at load time.
 
 ## Gemma 4 E4B text
 
 [Convert the checkpoint](../python/indranet_hf/README.md#gemma-4-e4b-text)
 first. This example uses the E4B-IT single-turn template with thinking disabled.
-It captures a residual and continues the sequence by passing only new tokens.
+With the [offline compiler](api.md#optional-offline-compiler) installed, run
+the following once for a checkpoint.
+
+```bash
+build/compiler/tfi_compile gemma-4-e4b-it-text-fp16.safetensors -o gemma.tfi
+build/indra generate gemma-4-e4b-it-text-fp16.safetensors --program gemma.tfi --fp16 --max-new 4 \
+    --text $'<bos><|turn>user\nWhat is the capital of France? Answer in one word.<turn|>\n<|turn>model\n'
+```
+
+Use the same program from Python for cached generation and analysis.
+
+```python
+import tfi
+
+path = "gemma-4-e4b-it-text-fp16.safetensors"
+model = tfi.TransformerModel.load_program(path, "gemma.tfi", fp16=True)
+tokenizer = tfi.Tokenizer.from_json(tfi.read_metadata(path)["tokenizer"])
+prompt = "<bos><|turn>user\nWhat is the capital of France? Answer in one word.<turn|>\n<|turn>model\n"
+ids = tokenizer.encode(prompt, add_special_tokens=False)
+print(tokenizer.decode(tfi.generate(model, ids, max_new_tokens=16)))
+assert model.kv_source(40) == 22
+```
+
+For explicit state, custom positions or seeded gradients, the graph API
+can also load the original checkpoint directly. This loop captures a residual
+and continues the sequence by passing only new tokens.
 
 ```python
 import numpy as np
@@ -184,6 +238,14 @@ sites. Call `model.hook_names()` to list them. The sliding mask limits visibilit
 to 512 positions. The explicit state still retains the full history and the
 graph materializes attention scores, so large prompts can require substantial
 memory.
+
+The compiled decoder supports token input, cached and batched generation,
+prefix reuse, logit lens, direct logit attribution, exact patching and head
+ablation. Its per-layer branch needs the original tokens or a baseline with
+the saved side inputs. Residual-only restarts and decoder gradient methods
+are unavailable for this branch. Use `GraphModel.gradients` with output seeds.
+For small causal effects, use FP32 with the same device and precision for
+both baselines and edits. FP16 decoder caches round K/V at each layer.
 
 ## Offline compilation and deployment
 

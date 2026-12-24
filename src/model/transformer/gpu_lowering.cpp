@@ -118,9 +118,13 @@ enum Slot : int {
     kZLast,
     kXLast,
     kParLast,
+    kVn,
+    kSideGate,
+    kSideOut,
+    kSideNorm,
     kLayerSlots = 64
 };
-static_assert(kParLast < kLayerSlots);
+static_assert(kSideNorm < kLayerSlots);
 constexpr int kSlotsPerLayer = 21;
 // Hooked activations of inference passes (GpuBlocks::at), in turn: the layer slots, which only
 // gradient passes use (and they have no hooks). More than two blocks' hook points, so a slot is
@@ -136,6 +140,11 @@ int key_slot(int64_t layer) { return kLogits + 1 + 4 * static_cast<int>(layer); 
 int value_slot(int64_t layer) { return key_slot(layer) + 1; }
 int inv_freq_slot(int64_t layer) { return key_slot(layer) + 2; }
 int slopes_slot(int64_t layer) { return key_slot(layer) + 3; }
+// Only programs with extra inputs reserve any slots beyond the original
+// four per layer. The shared pair outlives projection scratch and edits.
+int side_slot(int64_t layers, int64_t layer) { return key_slot(layers) + 3 * static_cast<int>(layer); }
+int shared_key_slot(int64_t layers, int64_t layer) { return side_slot(layers, layer) + 1; }
+int shared_value_slot(int64_t layers, int64_t layer) { return side_slot(layers, layer) + 2; }
 
 // Where one block's activations go.
 struct LayerSlots {
@@ -530,7 +539,9 @@ struct GpuBlocks {
         if (code.rotary) {  // as apply_rope_
             const detail::RopeTable t = detail::rope_table(c);
             detail::check_rope_length(c, t, n_positions);
-            std::ranges::copy(t.inv_freq, s.reserve(freq_slot, t.rot / 2));
+            auto* frequencies = s.reserve(freq_slot, t.rot / 2);
+            std::ranges::copy(t.inv_freq, frequencies);
+            if (code.pairs) std::fill(frequencies + code.pairs, frequencies + t.rot / 2, 0.f);
         }
         if (c.alibi()) {
             const std::vector<float> sl = alibi_slopes(code.heads);
@@ -595,6 +606,24 @@ struct GpuBlocks {
         return ls.mlp_raw;
     }
 
+    // The layer slice remains immutable across FP16 retries. Project,
+    // gate, normalize and scale in the same submission as the residual.
+    void side_branch(const detail::BlockProgram& b, int x, int out) {
+        const auto width = detail::Executable::get(m).side;
+        const auto prefix = layer_prefix(b.layer);
+        const int input = side_slot(m.cfg().n_layers, b.layer);
+        batch->decoder->gather(m, *batch, b.layer, R, s.reserve(input, R * width));
+        const int side = at(b.side_input, input, width);
+        s.reserve(kSideGate, R * width);
+        s.linear(x, kSideGate, R, m.weight(prefix + "per_layer_input_gate.weight"), nullptr);
+        s.glu(kSideGate, side, R * width, GpuAct::GeluTanh);
+        s.reserve(kSideOut, R * d);
+        s.linear(kSideGate, kSideOut, R, m.weight(prefix + "per_layer_projection.weight"), nullptr);
+        const int h = norm(prefix + "post_per_layer_input_norm", b.config, kSideOut, kSideNorm);
+        s.add(x, at(b.side_out, h, d), out, R * d);
+        if (b.output_scale != 1.f) s.edit(out, R, d, 1, 0, d, {}, {b.output_scale}, 0);
+    }
+
     // Bind a range of the same instructions used by the CPU to recorder slots.
     // A logical register can change physical location after a hook, a norm or
     // a pinned backward value. Only the residual crosses the attention split.
@@ -648,6 +677,10 @@ struct GpuBlocks {
                     s.add(src, slots[op.rhs], dst, R * d);
                     break;
                 }
+                case Step::side:
+                    dst = ls.out;
+                    side_branch(b, src, dst);
+                    break;
             }
             if (op.point != kHookPoints) {
                 const bool keep = (op.point == kHookAttnIn || op.point == kHookMlpIn) && src == dst;
@@ -666,8 +699,10 @@ struct GpuBlocks {
         ls.x = at(b.hooks[kHookResidPre], ls.x, d);
         const int in = record(b, ls, 0, b.attention);
         linear(b, kParamQ, in, qs);
-        linear(b, kParamK, in, ks);
-        linear(b, kParamV, in, vs);
+        if (b.source == layer) {
+            linear(b, kParamK, in, ks);
+            linear(b, kParamV, in, vs);
+        }
         if (b.parallel) par_out = record(b, ls, b.mlp_begin, b.mlp_end);
     }
     int after_attention(int64_t layer, const LayerSlots& ls, int z = -1) {
@@ -693,16 +728,18 @@ struct GpuBlocks {
                 s.norm(src, dst, R * heads, w, b ? &b->f32() : nullptr, layernorm, static_cast<float>(qc.norm_eps));
             };
             norm_heads("q_norm", q, qn, H);
-            norm_heads("k_norm", k, kn, Hkv);
+            if (code.source == layer) norm_heads("k_norm", k, kn, Hkv);
             q = qn;
             k = kn;
         }
         if (code.rotary) {
             const detail::RopeTable t = detail::rope_table(c);
             s.reserve(qr, R * H * D);
-            s.reserve(kr, R * Hkv * D);
             s.rope(q, qr, R, H, D, t.rot, inv_freq, kMeta, false, t.factor);
-            s.rope(k, kr, R, Hkv, D, t.rot, inv_freq, kMeta, false, t.factor);
+            if (code.source == layer) {
+                s.reserve(kr, R * Hkv * D);
+                s.rope(k, kr, R, Hkv, D, t.rot, inv_freq, kMeta, false, t.factor);
+            }
             q = qr;
             k = kr;
         }
@@ -1004,7 +1041,8 @@ Tensor TransformerModel::run_rows(int64_t layer, Tensor x, const detail::RowBatc
     // after attention it runs on the last rows alone, unless a hook there would see the rows.
     std::vector<int64_t> keep;
     if (last_rows && batch.state.update == detail::StateUpdate::discard) {
-        bool hooked = false;
+        const auto& last = program_->blocks[L - 1];
+        bool hooked = hooks && program_->side && (hooks->matches(last.side_input) || hooks->matches(last.side_out));
         for (int point : {kHookAttnOut, kHookMlpIn, kHookMlpOut, kHookResidMid, kHookResidPost, kHookPre, kHookUp,
                           kHookPost})
             hooked = hooked || (hooks && hooks->matches(hook_name(L - 1, point)));
@@ -1016,6 +1054,7 @@ Tensor TransformerModel::run_rows(int64_t layer, Tensor x, const detail::RowBatc
         if (device_kv) {
             const bool write = batch.state.update != detail::StateUpdate::discard;
             for (int64_t l = layer; l < L; ++l) {
+                if (program_->blocks[l].source != l) continue;
                 const auto& history = device_kv->layers.at(l);
                 s.bind(key_slot(l), *history.k, write);
                 s.bind(value_slot(l), *history.v, write);
@@ -1037,9 +1076,12 @@ Tensor TransformerModel::run_rows(int64_t layer, Tensor x, const detail::RowBatc
             auto stops = [&](const std::string& name, bool pattern) {
                 return hooks->changes(name) && (pattern || !hooks->device_steps(name));
             };
-            for (int64_t l = layer; l < L; ++l)
+            for (int64_t l = layer; l < L; ++l) {
+                const auto& b = program_->blocks[l];
+                if (program_->side && (stops(b.side_input, false) || stops(b.side_out, false))) return true;
                 for (int point = 0; point < kHookPoints; ++point)
                     if (stops(hook_name(l, point), point == kHookPattern)) return true;
+            }
             return stops("hook_final", false);
         };
         const bool whole_run = !batch.fused && batch.whole && gpu_attention && !prefixed && !stops_pass();
@@ -1065,8 +1107,8 @@ Tensor TransformerModel::run_rows(int64_t layer, Tensor x, const detail::RowBatc
                 gb.slopes = slopes_slot(l);
             } else gb.write_layer_inputs(l);
             if (device_kv) {
-                gb.pk = key_slot(l);
-                gb.pv = value_slot(l);
+                gb.pk = key_slot(code.source);
+                gb.pv = value_slot(code.source);
                 return prefixed ? device_kv->positions() : int64_t(0);
             }
             if (!prefixed) return int64_t(0);
@@ -1156,11 +1198,29 @@ Tensor TransformerModel::run_rows(int64_t layer, Tensor x, const detail::RowBatc
                 const int64_t Tp = attention_inputs(l);  // the previous run has finished with these slots
                 auto [q, k] = gb.qk(l, q0, k0);
                 q = gb.at(p + "hook_q", q, H * D, GpuBlocks::View::Heads, D);
-                k = gb.at(p + "hook_k", k, Hkv * D, GpuBlocks::View::Heads, D);
-                const int v = gb.at(p + "hook_v", v0, Hkv * D, GpuBlocks::View::Heads, D);
-                if (batch.round_kv) {  // an fp16 cache: the new rows rounded as stored, before attention reads them
-                    s.round_half(k, gb.R * Hkv * D);
-                    s.round_half(v, gb.R * Hkv * D);
+                int v = v0;
+                if (code.source == l) {
+                    const int64_t count = gb.R * Hkv * D;
+                    if (!code.value_norm.empty()) {
+                        s.reserve(kVn, count);
+                        s.norm(v, kVn, gb.R * Hkv, code.value_norm, nullptr, false, code.config.norm_eps);
+                        v = kVn;
+                    }
+                    k = gb.at(p + "hook_k", k, Hkv * D, GpuBlocks::View::Heads, D);
+                    v = gb.at(p + "hook_v", v, Hkv * D, GpuBlocks::View::Heads, D);
+                    if (batch.round_kv) {
+                        s.round_half(k, count);
+                        s.round_half(v, count);
+                    }
+                    if (code.shared) {
+                        s.reserve(shared_key_slot(cfg_.n_layers, l), count);
+                        s.reserve(shared_value_slot(cfg_.n_layers, l), count);
+                        s.copy(k, shared_key_slot(cfg_.n_layers, l), count);
+                        s.copy(v, shared_value_slot(cfg_.n_layers, l), count);
+                    }
+                } else {
+                    k = shared_key_slot(cfg_.n_layers, code.source);
+                    v = shared_value_slot(cfg_.n_layers, code.source);
                 }
                 // The pattern made for a hook (a whole sequence's; masks with it there), or masks made on z.
                 const bool pattern = batch.whole && hooks && hooks->matches_unmasked(p + "hook_pattern");
@@ -1169,7 +1229,7 @@ Tensor TransformerModel::run_rows(int64_t layer, Tensor x, const detail::RowBatc
                 if (!pattern) gb.attention_masks(l, q, k, v, Tp, batch);
                 gb.attention_rows(l, q, k, Tp, batch);
                 gb.lse = -1;
-                if (device_kv && batch.state.update != detail::StateUpdate::discard) {
+                if (device_kv && code.source == l && batch.state.update != detail::StateUpdate::discard) {
                     const int64_t Tp_all = device_kv->positions();
                     for (size_t sg = 0; sg < active; ++sg) {
                         const int64_t at = device_kv->base(batch.state.source(sg)) + batch.start[sg];
@@ -1201,7 +1261,7 @@ Tensor TransformerModel::run_rows(int64_t layer, Tensor x, const detail::RowBatc
             cur = gb.after_attention(l, ls, z);
             // A callback or a full capture bank split the block. Finish its outstanding
             // reads before a later block can grow/reuse scratch needed for fp32 retry.
-            if (joins && single_run && gb.runs != block_run && l + 1 < L) gb.run();
+            if ((joins || program_->side) && single_run && gb.runs != block_run && l + 1 < L) gb.run();
             block_run = gb.runs;
             if (l + 1 < L && joins && rows_at(l + 1) > gb.R) {  // segments joining at the next layer
                 const int64_t from = rows_at(l), to = rows_at(l + 1);
@@ -1279,6 +1339,7 @@ std::vector<ActivationCache> TransformerModel::gradients_rows(const Tensor& x0, 
 std::vector<ActivationCache> TransformerModel::gradients_rows(const Tensor& x0, const detail::RowBatch& batch,
                                                    const std::function<Tensor(int64_t, const Tensor&)>& dmetric,
                                                    const NameFilter& filter, const detail::GradientOptions& opt) const {
+    detail::require_decoder_gradients(*this);
     const int64_t L = cfg_.n_layers, d = cfg_.d_model, R = batch.rows(), S = std::ssize(batch.start);
     const int64_t V = cfg_.vocab_size;
     if (!batch.gpu) throw std::logic_error("gradients_rows needs a GPU");

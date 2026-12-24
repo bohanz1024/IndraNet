@@ -56,7 +56,7 @@ float detail::patch_metric(const TransformerModel& m, const Tokens& prefix, Acti
 // - The metric at `pos` depends only on tokens 0..pos, so both inputs are cut to that prefix.
 // - Sites that can't matter are not run; their effect is exactly 0: positions after `pos`, patches
 //   that change nothing (clean and corrupted activations identical), and positions before `pos`
-//   after the last layer's attention (nothing carries them to `pos`).
+//   after the last attention that writes keys and values (nothing carries them to `pos`).
 // - A patch at layer i leaves layers 0..i-1 as in the corrupted run, so its pass starts at layer i
 //   from the cached corrupted residual stream.
 // - Passes run together as a job (model/transformer/jobs.h): the executor stacks their rows into batches (passes of
@@ -79,18 +79,24 @@ struct PatchRuns {
     PatchResult result;
 };
 
-// The clean and corrupted runs, caching `clean_hooks` and `corrupt_hooks` (plus every layer's input
-// for the corrupted run).
+// A query in a KV-sharing tail changes only its own row. The last writer
+// is the final block where a residual input can change another position.
+int64_t last_kv_writer(const TransformerModel& m) {
+    int64_t layer = m.cfg().n_layers - 1;
+    while (layer > 0 && m.kv_source(layer) != layer) --layer;
+    return layer;
+}
+
+// Capture the requested sites in both baselines and everything needed to
+// resume a suffix from the corrupted run.
 PatchRuns prepare_patch(const TransformerModel& m, const Tokens& clean, const Tokens& corrupt, int64_t pos,
-                        int64_t target, int64_t other, std::set<std::string> clean_hooks,
-                        std::set<std::string> corrupt_hooks) {
+                        int64_t target, int64_t other, std::set<std::string> sites) {
     PatchRuns p;
     const Tokens c(clean.begin(), clean.begin() + pos + 1), x(corrupt.begin(), corrupt.begin() + pos + 1);
-    for (int64_t i = 0; i < m.cfg().n_layers; ++i) corrupt_hooks.insert(lp(i) + "hook_resid_pre");
-    p.result.clean_metric =
-        patch_metric(m, c, p.clean_cache, only(std::move(clean_hooks)), target, other);
-    p.result.corrupt_metric =
-        patch_metric(m, x, p.corrupt_cache, only(std::move(corrupt_hooks)), target, other);
+    p.result.clean_metric = patch_metric(m, c, p.clean_cache, only(sites), target, other);
+    for (int64_t i = 0; i < m.cfg().n_layers; ++i) sites.insert(lp(i) + "hook_resid_pre");
+    detail::add_resume_state(m, sites, true);
+    p.result.corrupt_metric = patch_metric(m, x, p.corrupt_cache, only(std::move(sites)), target, other);
     return p;
 }
 
@@ -122,13 +128,12 @@ PatchResult exact_patch_residual(const TransformerModel& m, const Tokens& clean,
     const int64_t L = m.cfg().n_layers, T = std::ssize(clean), d = m.cfg().d_model, P = pos + 1;
     auto hook_name = [&](int64_t i) { return std::format("{}hook_{}", lp(i), site); };
 
-    std::set<std::string> needed, corrupt_needed;
-    for (int64_t i = 0; i < L; ++i) {
-        needed.insert(hook_name(i));
-        corrupt_needed.insert({hook_name(i), lp(i) + "attn.hook_k", lp(i) + "attn.hook_v"});
-    }
     PatchRuns own;
-    if (!runs) own = prepare_patch(m, clean, corrupt, pos, target, other, needed, corrupt_needed);
+    if (!runs) {
+        std::set<std::string> needed;
+        for (int64_t i = 0; i < L; ++i) needed.insert(hook_name(i));
+        own = prepare_patch(m, clean, corrupt, pos, target, other, std::move(needed));
+    }
     const PatchRuns& p = runs ? *runs : own;
     PatchResult r = p.result;
     r.effect = Tensor({L, T}, kNaN);
@@ -138,9 +143,11 @@ PatchResult exact_patch_residual(const TransformerModel& m, const Tokens& clean,
     // Sites to run, per layer. A layer without the site (e.g. mlp_out on an attention-only layer) stays NaN.
     std::vector<const Tensor*> src(L, nullptr), start(L);
     std::vector<std::vector<int64_t>> todo(L);
+    const int64_t last = last_kv_writer(m);
     auto consider = [&](int64_t i, int64_t t) {
         const Tensor& cor = p.corrupt_cache.at(hook_name(i));
-        if (same_floats(src[i]->row_view(t), cor.ptr() + t * d) || (i == L - 1 && site != "resid_pre" && t < pos))
+        if ((t < pos && (i > last || (i == last && site != "resid_pre"))) ||
+            same_floats(src[i]->row_view(t), cor.ptr() + t * d))
             r.effect.data[i * T + t] = 0.f;
         else todo[i].push_back(t);
     };
@@ -181,13 +188,12 @@ PatchResult exact_patch_heads(const TransformerModel& m, const Tokens& clean, co
                               const PatchRuns* runs = nullptr) {
     check_patch_inputs(m, clean, corrupt, pos, target, other);
     const int64_t L = m.cfg().n_layers, H = m.max_heads(), d = m.cfg().d_model, P = pos + 1;
-    std::set<std::string> needed, corrupt_needed;
-    for (int64_t i = 0; i < L; ++i) {
-        needed.insert(lp(i) + "attn.hook_z");
-        corrupt_needed.insert({lp(i) + "attn.hook_z", lp(i) + "attn.hook_k", lp(i) + "attn.hook_v"});
-    }
     PatchRuns own;
-    if (!runs) own = prepare_patch(m, clean, corrupt, pos, target, other, needed, corrupt_needed);
+    if (!runs) {
+        std::set<std::string> needed;
+        for (int64_t i = 0; i < L; ++i) needed.insert(lp(i) + "attn.hook_z");
+        own = prepare_patch(m, clean, corrupt, pos, target, other, std::move(needed));
+    }
     const PatchRuns& p = runs ? *runs : own;
     PatchResult r = p.result;
     r.effect = Tensor({L, H}, kNaN);
@@ -199,10 +205,11 @@ PatchResult exact_patch_heads(const TransformerModel& m, const Tokens& clean, co
     // Per layer and head, the first position whose output differs between the runs: the patched pass changes
     // nothing before it, so it recomputes only positions first..pos (as a residual-stream patch at `first` does).
     std::vector<std::vector<int64_t>> first(L);
+    const int64_t last = last_kv_writer(m);
     auto consider = [&](int64_t i, int64_t h) {  // run unless the head's output is the same in both runs
         const int64_t Hl = m.layer_cfg(i).n_heads, D = m.layer_cfg(i).head_dim();
         const Tensor& cor = p.corrupt_cache.at(lp(i) + "attn.hook_z");
-        int64_t t = 0;
+        int64_t t = i >= last ? pos : 0;
         while (t < P &&
                same_floats(std::span(src[i]->data).subspan((t * Hl + h) * D, D), cor.ptr() + (t * Hl + h) * D))
             ++t;
@@ -371,8 +378,8 @@ std::set<std::string> head_names(const TransformerModel& m) {
 // the corrupted run.
 std::set<std::string> exact_corrupt_extra(const TransformerModel& m) {
     std::set<std::string> names;
-    for (int64_t i = 0; i < m.cfg().n_layers; ++i)
-        names.insert({lp(i) + "hook_resid_pre", lp(i) + "attn.hook_k", lp(i) + "attn.hook_v"});
+    for (int64_t i = 0; i < m.cfg().n_layers; ++i) names.insert(lp(i) + "hook_resid_pre");
+    detail::add_resume_state(m, names, true);
     return names;
 }
 

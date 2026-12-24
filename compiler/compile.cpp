@@ -11,6 +11,7 @@
 
 #include "lowering.h"
 #include "model/loading.h"
+#include "model/transformer/recognition.h"
 
 namespace {
 
@@ -32,7 +33,18 @@ llvm::json::Value portable(const tfi::json::Value& value) {
 
 void schedule(llvm::json::Object& out, const tfi::detail::GraphProgram& graph, bool dump) {
     llvm::json::Array groups, last, kernels;
-    const auto choices = tfi::compiler::lower(graph, dump);
+    const auto lowered = tfi::compiler::lower(graph, dump);
+    if (const auto& decoder = lowered.transformer; decoder && tfi::detail::can_bind_decoder(graph, *decoder)) {
+        auto ports = [](const tfi::detail::Ports& bindings) {
+            llvm::json::Object object;
+            for (const auto& [key, id] : bindings) object[key] = id;
+            return object;
+        };
+        llvm::json::Array layers;
+        for (const auto& layer : decoder->layers) layers.push_back(ports(layer.ports));
+        out["transformer"] = llvm::json::Object{{"ports", ports(decoder->ports)}, {"layers", std::move(layers)}};
+    }
+    const auto& choices = lowered.choices;
     auto& values = *out.getArray("values");
     for (size_t i = 0; i < choices.size(); ++i) {
         const auto& v = graph.values[i];

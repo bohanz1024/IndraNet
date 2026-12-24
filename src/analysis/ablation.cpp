@@ -101,6 +101,7 @@ Tensor head_ablation(const TransformerModel& m, const Tokens& tokens, Ablation m
         needed.insert(lp(i) + "hook_resid_pre");
         needed.insert(lp(i) + "attn.hook_z");
     }
+    if (m.has_per_layer_inputs()) detail::add_resume_state(m, needed, false);
     ActivationCache cache;
     double sum = 0;
     detail::run_ablation_baseline(
@@ -149,6 +150,7 @@ Tensor head_ablation(const TransformerModel& m, const Tokens& tokens, Ablation m
         p.hooks.add_intervention(lp(i) + "attn.hook_z", Intervention::set_head(h, D, std::move(values)));
         return p;
     };
+    if (m.has_per_layer_inputs()) job.baseline = &cache;
     job.output = detail::Output::final_rows;
     detail::run_job(m, job, [&](detail::JobBatch& b, const Tensor& fin) {
         std::vector<double> loss(b.size());

@@ -22,6 +22,7 @@ class TransformerModel;
 namespace detail {
 
 struct CaptureRows;
+struct DecoderInputs;
 class Gpu;     // backend/backend.h
 struct GpuKV;  // model/transformer/kv.h: a KVCache's copy on the GPU
 
@@ -47,9 +48,10 @@ RopeTable rope_table(const ModelConfig& c);
 void check_rope_length(const ModelConfig& c, const RopeTable& t, int64_t n_positions);
 // Rotate (H, T, D) in place at positions 0..T-1 (indranet's "rotate half" RoPE), or at positions[t]
 // for row t when given. `inverse` applies the transpose (the backward pass): with no cos/sin factor
-// that is also the inverse rotation.
+// that is also the inverse rotation. A nonzero pairs count rotates only
+// those pairs, retaining the full frequency denominator and pair spacing.
 void apply_rope_(Tensor& x, const ModelConfig& c, bool inverse = false,
-                 const std::vector<int64_t>* positions = nullptr);
+                 const std::vector<int64_t>* positions = nullptr, int64_t pairs = 0);
 std::vector<float> alibi_slopes(int64_t n);
 // Backward pass of TransformerModel::norm (prefix's weight, config c) over the last dimension: dL/dx given its
 // input x and dL/dy (grad.cpp).
@@ -138,6 +140,7 @@ struct StateView {
 struct RowBatch {
     std::vector<int64_t> start, len, offset;
     StateView state;
+    std::shared_ptr<DecoderInputs> decoder{};  // per-pass dependencies beyond the residual stream
     Gpu* gpu = nullptr;
     // Exclusive end for a read-only capture pass. Zero stops after embedding. Negative runs to the output.
     int64_t stop = -1;

@@ -29,6 +29,14 @@ void test_rope_scaling() {
         Tensor x({1, 4, 4}, 1.f), dense({1, 10, 4}, 1.f);
         detail::apply_rope_(x, c, inverse, &pos);
         detail::apply_rope_(dense, c, inverse);
+        // Proportional rotation keeps the original pairing and frequencies.
+        // With one active pair the last coordinate of either half is unchanged.
+        Tensor partial({1, 4, 4}, 1.f);
+        detail::apply_rope_(partial, c, inverse, &pos, 1);
+        for (int64_t r = 0; r < 4; ++r)
+            for (int64_t j = 0; j < 4; ++j)
+                CHECK(partial.data[4 * r + j] == (j % 2 ? 1.f : x.data[4 * r + j]));
+        CHECK_THROWS(detail::apply_rope_(partial, c, inverse, &pos, 3));
         for (int64_t r = 0; r < 4; ++r)
             for (int64_t j = 0; j < 4; ++j) CHECK(x.data[4 * r + j] == dense.data[4 * pos[r] + j]);
         const std::vector<int64_t> past{10, 0, 3, 1};

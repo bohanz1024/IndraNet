@@ -27,6 +27,19 @@ struct Segment {
     std::optional<std::vector<int64_t>> pick{}, capture_rows{};
 };
 
+// Tensor dependencies that survive a block boundary independently of
+// its residual. A joined job borrows skipped producers from its baseline.
+struct DecoderInputs {
+    Tensor side;  // (token rows, layers * side width)
+    std::vector<std::pair<Tensor, Tensor>> shared;
+    const ActivationCache* baseline = nullptr;
+
+    void prepare(const TransformerModel& m, const RowBatch& rows, const Tensor& x, std::span<const Segment> segments);
+    void extend(const TransformerModel& m, const RowBatch& rows, int64_t source);
+    void gather(const TransformerModel& m, const RowBatch& rows, int64_t layer, int64_t count, float* into) const;
+    void apply(const TransformerModel& m, const RowBatch& rows, int64_t layer, Tensor& x, const Hooks* hooks) const;
+};
+
 // Local selections in stack order. Starts delimit each segment's rows, including empty
 // selections. The full-tensor fallback and asynchronous GPU delivery use the same stores.
 struct CaptureRows {
@@ -66,6 +79,7 @@ struct Forward {
     std::mutex* prepare = nullptr;  // shared prefix batches only, never held during execution
     std::span<const int64_t> room{};
     std::vector<Tensor> k{}, v{};
+    const ActivationCache* baseline = nullptr;
 
     void use(KVCache& cache, StateUpdate update);
     void use(KVBatch& batch, StateUpdate update);

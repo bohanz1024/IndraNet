@@ -74,6 +74,8 @@ def checkpoint(tmp_path, tfi):
             continue
         shape = tuple(v["shape"])
         x = rng.normal(0, .05, shape) if len(shape) == 2 else np.ones(shape)
+        if v["name"] == "layers.1.layer_scalar":
+            x.fill(0.75)
         weights["model.language_model." + v["name"]] = ("F32", shape, lambda x=x: x)
     for key in ("audio_tower.a", "vision_tower.v", "embed_vision.w", "embed_audio.w",
                 "language_model.layers.4.self_attn.k_proj.weight"):
@@ -107,15 +109,166 @@ def test_text_only(checkpoint, tfi):
     assert not np.allclose(edited["logits"], out["logits"])
 
 
-def test_embedded_compile(checkpoint, tfi, compiler, tmp_path):
+@pytest.fixture(params=["cpu", "gpu"])
+def compiled_decoder(checkpoint, tfi, compiler, tmp_path, metal_device_available, request):
+    if request.param == "gpu" and not metal_device_available:
+        pytest.skip("needs a Metal device")
     file = tmp_path / "decoder.tfi"
     subprocess.run([compiler, checkpoint, "-o", file], check=True)
-    source, compiled = tfi.mdl.decoder(checkpoint), tfi.mdl.Program(file.read_text())
-    original = source.bind(checkpoint)
-    args, empty = inputs(), original.initial_state()
-    expected, _, _ = original.forward(args, empty)
-    actual, _, _ = compiled.bind(checkpoint).forward(args, empty)
-    np.testing.assert_allclose(actual["logits"], expected["logits"], atol=1e-5)
+    compiled = tfi.mdl.Program(file.read_text())
+    assert len(json.loads(compiled.text)["transformer"]["layers"]) == 6
+    native = compiled.bind(checkpoint)
+    assert isinstance(native, tfi.TransformerModel)
+    previous = tfi.device()
+    try:
+        tfi.set_device(request.param)
+        yield native, tfi.GraphModel.load(str(checkpoint), str(file))
+    finally:
+        tfi.set_device(previous)
+
+
+def test_embedded_compile(checkpoint, compiled_decoder, tfi):
+    model, graph = compiled_decoder
+    assert model.has_per_layer_inputs()
+    assert [model.kv_source(i) for i in range(6)] == [0, 1, 2, 3, 2, 3]
+    assert "blocks.4.attn.hook_v" not in model.hook_names()
+    original = tfi.mdl.decoder(checkpoint).bind(checkpoint)
+    args = inputs()
+    tokens = args["tokens"].tolist()
+    empty = graph.initial_state()
+    expected, state, cache = original.forward(args, empty, names=None)
+    np.testing.assert_allclose(graph.forward(args, empty)[0]["logits"], expected["logits"], atol=1e-5)
+    sites = sorted(cache.keys() - empty.keys())
+    actual, acts = model.run_with_cache(tokens, names=sites)
+    np.testing.assert_allclose(actual, expected["logits"], atol=1e-5)
+    for name in sites:
+        np.testing.assert_allclose(acts[name], cache[name], atol=3e-5, err_msg=name)
+    kv = tfi.KVCache()
+    for start, stop in ((0, 2), (2, 6), (6, 9), (9, 10)):
+        out = model.forward_cached(tokens[start:stop], kv)
+        np.testing.assert_allclose(out, expected["logits"][start:stop], atol=1e-5)
+        assert len(kv) == stop
+        for i in range(4):
+            for k, read in (("k", kv.keys), ("v", kv.values)):
+                np.testing.assert_allclose(read(i), state[f"blocks.{i}.attn.{k}"][:, :stop], atol=2e-5)
+    np.testing.assert_array_equal(kv.keys(4), kv.keys(2))
+    np.testing.assert_array_equal(kv.values(5), kv.values(3))
+    with pytest.raises(ValueError, match="GraphModel"):
+        tfi.metric_gradients(model, tokens, -1, 7, 3, names=["hook_final"])
+    # The edit must reach every reader, even across the window boundary.
+    for name in ("blocks.2.attn.hook_v", "blocks.1.hook_per_layer_input", "blocks.3.hook_per_layer_out"):
+        edits = {name: lambda x, name: x * 0}
+        out, _, post = graph.forward(args, empty, hooks=edits, names=["blocks.4.attn.hook_z"])
+        edited, captured = model.run_with_cache(tokens, hooks=edits, names=list(post))
+        np.testing.assert_allclose(edited, out["logits"], atol=1e-5)
+        for key in post:
+            np.testing.assert_allclose(captured[key], post[key], atol=3e-5)
+
+
+def test_decoder_batch(compiled_decoder, tfi):
+    model, graph = compiled_decoder
+    args = inputs()
+    tokens = args["tokens"].tolist()
+    lengths = [5, 1, 5]
+    prefix = model.prefill([tokens[:5], tokens[:1]])
+    suffixes = [tokens[5:], tokens[1:], tokens[5:8]]
+    site = "blocks.4.attn.hook_pattern"
+    # Sharing a prefix in a batch and reusing it later must both be read-only.
+    for _ in range(2):
+        logits, caches = model.run_batch(suffixes, prefix=prefix, prefix_of=[0, 1, 0], logits="all", names=[site])
+        for i, n in enumerate(lengths):
+            data = {k: v[:n + len(suffixes[i])] for k, v in args.items()}
+            out, _, acts = graph.forward(data, graph.initial_state(), names=[site])
+            np.testing.assert_allclose(logits[i], out["logits"][n:], atol=1e-5)
+            np.testing.assert_allclose(caches[i][site], acts[site][:, n:], atol=1e-5)
+    hooks = {"blocks.4.hook_per_layer_out": lambda x, name: 0.25 * x}
+    regular = tfi.generate(model, tokens, max_new_tokens=8, hooks=hooks)
+    assert tfi.generate(model, tokens, max_new_tokens=8, hooks=hooks, speculate=3, draft=model) == regular
+    prompts = [tokens, tokens[:4]]
+    generated = tfi.generate_batch(model, prompts, max_new_tokens=4)
+    for prompt, answer in zip(prompts, generated):
+        assert answer == tfi.generate(model, prompt, max_new_tokens=4)
+        for i, token in enumerate(answer):
+            ids = np.array(prompt + answer[:i], dtype=np.int64)
+            out, _, _ = graph.forward({"tokens": ids, "positions": np.arange(len(ids))}, graph.initial_state())
+            assert token == out["logits"][-1].argmax()
+
+
+def test_decoder_analysis(compiled_decoder, tfi):
+    model, graph = compiled_decoder
+    clean = [2, 4, 4, 37, 18, 26]
+    corrupt = [2, 1, 4, 37, 9, 26]
+    pos = 4
+
+    def full(ids, hooks=None, names=()):
+        args = {"tokens": np.array(ids, dtype=np.int64), "positions": np.arange(len(ids))}
+        out, _, cache = graph.forward(args, graph.initial_state(), hooks=hooks, names=names)
+        return out["logits"], cache
+
+    def metric(logits):
+        return logits[pos, 7] - logits[pos, 3]
+
+    logits, donor = full(clean, names=None)
+    base = metric(full(corrupt)[0])
+    for site in ("resid_pre", "resid_post", "mlp_out", "heads"):
+        effect = tfi.patch(model, clean, corrupt, site, pos=pos, target=7, other=3)["effect"]
+        expected = np.empty((6, 4 if site == "heads" else len(clean)))
+        for i, j in np.ndindex(expected.shape):
+            name = f"blocks.{i}." + ("attn.hook_z" if site == "heads" else "hook_" + site)
+
+            def edit(x, key):
+                if site == "heads":
+                    x[:, j] = donor[key][:, j]
+                else:
+                    x[j] = donor[key][j]
+                return x
+
+            expected[i, j] = metric(full(corrupt, {name: edit})[0]) - base
+        np.testing.assert_allclose(effect, expected, atol=2e-5, err_msg=site)
+        if site != "heads":
+            np.testing.assert_array_equal(effect[4:, :pos], 0)
+    dla = tfi.direct_logit_attribution(model, clean, pos, 7, 3)
+    assert "L1.ple" in dla["labels"]
+    assert dla["sum"] == pytest.approx(dla["actual"], abs=1e-5)
+    uncapped = 3 * np.arctanh(logits[pos] / 3)
+    assert dla["sum"] == pytest.approx(uncapped[7] - uncapped[3], abs=1e-5)
+
+    def zero(x, key):
+        x[:, 2] = 0
+        return x
+
+    ablated = full(clean, {"blocks.4.attn.hook_z": zero})[0]
+    loss = tfi.next_token_loss(ablated, clean) - tfi.next_token_loss(logits, clean)
+    assert tfi.head_ablation(model, clean, mode="zero")[4, 2] == pytest.approx(loss, abs=1e-5)
+    with pytest.raises(ValueError, match="producer"):
+        tfi.patch_edges(model, clean, corrupt, [(1, 0, 4, 2, "v")], pos, 7, 3)
+    # Isolate the direct path through Q, freezing the per-layer branch too.
+    _, baseline = full(corrupt, names=None)
+    writer, reader = "blocks.3.attn.hook_z", "blocks.4.attn.hook_z"
+
+    def swap(values, index):
+        def replace(x, key):
+            x[:, index] = values[key][:, index]
+            return x
+        return replace
+
+    edits = {writer: swap(donor, 0)}
+    for name in ("blocks.3.hook_mlp_out", "blocks.3.hook_per_layer_out"):
+        edits[name] = lambda x, key: baseline[key]
+    _, isolated = full(corrupt, edits, names=["blocks.4.attn.hook_q"])
+    _, induced = full(corrupt, {"blocks.4.attn.hook_q": lambda x, key: isolated[key]}, names=[reader])
+    expected = metric(full(corrupt, {reader: swap(induced, 2)})[0]) - base
+    edges = tfi.patch_edges(model, clean, corrupt, [(3, 0, 4, 2, "q")], pos, 7, 3)
+    assert edges["effect"].item() == pytest.approx(expected, abs=1e-5)
+
+    producer = tfi.head_weights(model, 2, 1)
+    reader = tfi.head_weights(model, 4, 1)
+    for key in ("W_K", "W_V"):
+        np.testing.assert_array_equal(producer[key], reader[key])
+    comp = tfi.composition_scores(model)
+    assert np.isfinite(comp["q"][12, 16])
+    for key in ("k", "v"):
+        assert np.isfinite(comp[key][4, 16]) and np.isnan(comp[key][12, 16])
 
 
 def test_gemma4_refuses_unknown_weights(checkpoint, tmp_path):

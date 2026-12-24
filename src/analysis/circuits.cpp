@@ -64,15 +64,17 @@ struct CompScores {
     float q, k, v;
 };
 
-CompScores compose(const HeadCache& writer, const HeadCache& reader) {
+CompScores compose(const HeadCache& writer, const HeadCache& reader, bool writes_kv = true) {
     // Q: W_QK^T W_OV = W_K^T (W_Q W_O) W_V;  K: W_QK W_OV = W_Q^T (W_K W_O) W_V;
     // V: W_OV' W_OV = W_O' (W_V' W_O) W_V, with W_O' = (W_O'^T)^T.
     const Tensor Cq = matmul(reader.w.W_Q, writer.w.W_O);
+    const float denom_qk = reader.qk_norm * writer.ov_norm;
+    const float q = frob_lcr(reader.GK, Cq, writer.GV) / denom_qk;
+    if (!writes_kv) return {q, kNaN, kNaN};
     const Tensor Ck = matmul(reader.w.W_K, writer.w.W_O);
     const Tensor Cv = matmul(reader.w.W_V, writer.w.W_O);
-    const float denom_qk = reader.qk_norm * writer.ov_norm, denom_ov = reader.ov_norm * writer.ov_norm;
-    return {frob_lcr(reader.GK, Cq, writer.GV) / denom_qk, frob_lcr(reader.GQ, Ck, writer.GV) / denom_qk,
-            frob_lcr(reader.GOt, Cv, writer.GV) / denom_ov};
+    return {q, frob_lcr(reader.GQ, Ck, writer.GV) / denom_qk,
+            frob_lcr(reader.GOt, Cv, writer.GV) / (reader.ov_norm * writer.ov_norm)};
 }
 
 }  // namespace
@@ -83,18 +85,22 @@ HeadWeights head_weights(const TransformerModel& m, int64_t layer, int64_t head)
     const ModelConfig& c = m.layer_cfg(layer);
     const int64_t H = c.n_heads, D = c.head_dim(), rep = H / c.kv_heads(), g = head / rep;
     if (head < 0 || head >= H) throw std::out_of_range("head index out of range");
-    const std::string p = lp(layer) + "attn.";
+    const int64_t source = m.kv_source(layer);
+    const std::string p = lp(layer) + "attn.", kv = lp(source) + "attn.";
     HeadWeights w;
     w.W_Q = m.weight(p + "q_proj.weight").rows(head * D, (head + 1) * D);
-    w.W_K = m.weight(p + "k_proj.weight").rows(g * D, (g + 1) * D);
-    w.W_V = m.weight(p + "v_proj.weight").rows(g * D, (g + 1) * D);
+    w.W_K = m.weight(kv + "k_proj.weight").rows(g * D, (g + 1) * D);
+    w.W_V = m.weight(kv + "v_proj.weight").rows(g * D, (g + 1) * D);
     w.W_O = m.weight(p + "o_proj.weight").cols(head * D, (head + 1) * D);
     // The attention input is gamma * normalized(x) for pre/sandwich norm; fold gamma in.
     if (c.has_norm() && !c.post_norm()) {
-        const Tensor& gamma = m.weight(lp(layer) + "ln1.weight").f32();
-        for (Tensor* W : {&w.W_Q, &w.W_K, &w.W_V})
+        const Tensor& q_gamma = m.weight(lp(layer) + "ln1.weight").f32();
+        const Tensor& kv_gamma = source == layer ? q_gamma : m.weight(lp(source) + "ln1.weight").f32();
+        for (Tensor* W : {&w.W_Q, &w.W_K, &w.W_V}) {
+            const Tensor& gamma = W == &w.W_Q ? q_gamma : kv_gamma;
             for (int64_t r = 0; r < D; ++r)
                 for (int64_t j = 0; j < c.d_model; ++j) W->data[r * c.d_model + j] *= gamma.data[j];
+        }
     }
     return w;
 }
@@ -121,7 +127,8 @@ double composition_work(const TransformerModel& m) {
     double work = 0;
     for (int64_t lb = 1; lb < m.cfg().n_layers; ++lb)
         for (int64_t la = 0; la < lb; ++la)
-            work += 3.0 * double(m.layer_cfg(lb).n_heads * m.layer_cfg(lb).head_dim()) * double(m.cfg().d_model) *
+            work += (la < m.kv_source(lb) ? 3.0 : 1.0) * double(m.layer_cfg(lb).n_heads * m.layer_cfg(lb).head_dim()) *
+                    double(m.cfg().d_model) *
                     double(m.layer_cfg(la).n_heads * m.layer_cfg(la).head_dim());
     return work;
 }
@@ -142,7 +149,7 @@ double ov_pair_copying_work(const TransformerModel& m, int64_t max_tokens) {
     double work = 0;
     for (int64_t lb = 0; lb < m.cfg().n_layers; ++lb) {
         const int64_t Hb = m.layer_cfg(lb).n_heads, Db = m.layer_cfg(lb).head_dim();
-        for (int64_t la = 0; la < lb; ++la)
+        for (int64_t la = 0; la < m.kv_source(lb); ++la)
             work += double(m.layer_cfg(la).n_heads * Hb) * n * Db * V + double(Hb * Db) * d * V;
     }
     return work;
@@ -227,7 +234,7 @@ bool composition_gpu(detail::Gpu& gpu, const TransformerModel& m, const std::vec
         if (bad) return true;
         for (int64_t l = lb; l < end; ++l)
             for (int64_t la = 0; la < l; ++la) {
-                const int64_t R = 3 * H(l) * D(l), C = H(la) * D(la);
+                const int64_t R = (la < m.kv_source(l) ? 3 : 1) * H(l) * D(l), C = H(la) * D(la);
                 batch.matmul(Mat{rb[l], 0, d}, Mat{wb[la], 0, C}, Mat{prod, 0, C}, R, C, d, false);
                 batch.block_sumsq(Mat{prod, 0, C}, R, C, D(l), D(la), out[l], 3 * H(l) * first[la]);
                 batch.end_group();
@@ -244,6 +251,7 @@ bool composition_gpu(detail::Gpu& gpu, const TransformerModel& m, const std::vec
                             return std::sqrt(std::max(0.f, o[3 * H(l) * first[la] + (kind * H(l) + i) * H(la) + j]));
                         };
                         c.q.data[a * N + b] = score(0) / (r.qk_norm * w.ov_norm);
+                        if (la >= m.kv_source(l)) continue;
                         c.k.data[a * N + b] = score(1) / (r.qk_norm * w.ov_norm);
                         c.v.data[a * N + b] = score(2) / (r.ov_norm * w.ov_norm);
                     }
@@ -283,7 +291,7 @@ Composition composition_scores(const TransformerModel& m) {
         return c;
     parallel_for(std::ssize(pairs), [&](int64_t n) {
         const auto [a, b] = pairs[n];
-        const CompScores s = compose(heads[a], heads[b]);
+        const CompScores s = compose(heads[a], heads[b], ids[a].first < m.kv_source(ids[b].first));
         c.q.data[a * N + b] = s.q;
         c.k.data[a * N + b] = s.k;
         c.v.data[a * N + b] = s.v;
@@ -387,9 +395,9 @@ struct OvInputs {
         for (int64_t i = 0; i < n; ++i) E.read_rows(toks[i], toks[i] + 1, X.ptr() + i * d);
         if (cfg.has_norm() && !cfg.post_norm()) final_gamma = m.weight("ln_final.weight").f32();
         for (int64_t l = 0; l < cfg.n_layers; ++l) {
-            const ModelConfig& c = m.layer_cfg(l);
-            gamma.push_back(c.has_norm() && !c.post_norm() ? m.weight(lp(l) + "ln1.weight").f32()
-                                                                          : Tensor());
+            const int64_t source = m.kv_source(l);
+            const ModelConfig& c = m.layer_cfg(source);
+            gamma.push_back(c.has_norm() && !c.post_norm() ? m.weight(lp(source) + "ln1.weight").f32() : Tensor());
         }
     }
     // X with layer l's ln1 scale on each column: X W_V^T for the scaled W_V.
@@ -454,7 +462,7 @@ bool ov_copying_gpu(detail::Gpu& gpu, const TransformerModel& m, int64_t max_tok
             const Tensor wo_t = in.wo_t(m, l), xl = in.x(l);
             put(batch, wo[l], 0, wo_t.ptr(), wo_t.numel(), bad);
             put(batch, x[l], 0, xl.ptr(), xl.numel(), bad);
-            const int Wv = batch.weight(m.weight(lp(l) + "attn.v_proj.weight"), fp16);
+            const int Wv = batch.weight(m.weight(lp(m.kv_source(l)) + "attn.v_proj.weight"), fp16);
             if (bad || (fp16 && !batch.is_fp16(Wv))) return true;
             batch.matmul(Mat{wo[l], 0, d}, Mat{U, 0, d}, Mat{uo_t, 0, V}, HD, V, d, true);  // (H D, V)
             batch.matmul(Mat{x[l], 0, d}, Mat{Wv, 0, d}, Mat{xv, 0, KV}, n, KV, d, true);   // (n, Hkv D)
@@ -502,7 +510,7 @@ bool ov_pair_copying_gpu(detail::Gpu& gpu, const TransformerModel& m, int64_t ma
         max_hd = std::max(max_hd, H(lb) * D(lb));
         max_kv = std::max(max_kv, KV(lb));
         max_d = std::max(max_d, D(lb));
-        for (int64_t la = 0; la < lb; ++la) {
+        for (int64_t la = 0; la < m.kv_source(lb); ++la) {
             max_m = std::max(max_m, KV(lb) * H(la) * D(la));
         }
     }
@@ -519,20 +527,31 @@ bool ov_pair_copying_gpu(detail::Gpu& gpu, const TransformerModel& m, int64_t ma
     std::vector<int> wo(L), x(L), vs(L), wv(L), o(L);
     for (int64_t l = 0; l < L; ++l) {
         wo[l] = batch.buffer(H(l) * D(l) * d, fp16);
-        const Tensor wo_t = in.wo_t(m, l), xl = in.x(l);
+        const Tensor wo_t = in.wo_t(m, l);
         put(batch, wo[l], 0, wo_t.ptr(), wo_t.numel(), bad);
+        o[l] = batch.weight(m.weight(lp(l) + "attn.o_proj.weight"), fp16);
+        if (fp16 && !batch.is_fp16(o[l])) return true;
+        // Readers share both forms of their producer's W_V and its scaled inputs.
+        const int64_t source = m.kv_source(l);
+        if (source != l) {
+            x[l] = x[source];
+            vs[l] = vs[source];
+            wv[l] = wv[source];
+            continue;
+        }
+        const Tensor xl = in.x(l);
         x[l] = batch.buffer(n * d, fp16);
         put(batch, x[l], 0, xl.ptr(), xl.numel(), bad);
         // W_V with ln1's scale on each column, (Hkv D, d): the reader side of W_V(b) W_O(a).
         vs[l] = batch.buffer(KV(l) * d, fp16);
-        Tensor Wv = m.weight(lp(l) + "attn.v_proj.weight").to_tensor();
+        const Weight& value = m.weight(lp(l) + "attn.v_proj.weight");
+        Tensor Wv = value.to_tensor();
         if (!in.gamma[l].empty())
             for (int64_t r = 0; r < KV(l); ++r)
                 for (int64_t j = 0; j < d; ++j) Wv.data[r * d + j] *= in.gamma[l].data[j];
         put(batch, vs[l], 0, Wv.ptr(), Wv.numel(), bad);
-        wv[l] = batch.weight(m.weight(lp(l) + "attn.v_proj.weight"), fp16);
-        o[l] = batch.weight(m.weight(lp(l) + "attn.o_proj.weight"), fp16);
-        if (fp16 && !(batch.is_fp16(wv[l]) && batch.is_fp16(o[l]))) return true;
+        wv[l] = batch.weight(value, fp16);
+        if (fp16 && !batch.is_fp16(wv[l])) return true;
     }
     if (bad || (fp16 && !batch.is_fp16(U))) return true;
     // Each (writer, reader) pair's top tokens, at pair_index * n.
@@ -540,10 +559,10 @@ bool ov_pair_copying_gpu(detail::Gpu& gpu, const TransformerModel& m, int64_t ma
     int64_t pairs = 0;
     for (int64_t a = 0; a < N; ++a)
         for (int64_t b = 0; b < N; ++b)
-            if (ids[a].first < ids[b].first) slot[a * N + b] = pairs++;
+            if (ids[a].first < m.kv_source(ids[b].first)) slot[a * N + b] = pairs++;
     const int idx = batch.buffer(std::max<int64_t>(pairs, 1) * n);
     for (int64_t lb = 1; lb < L; ++lb)
-        for (int64_t la = 0; la < lb; ++la) {
+        for (int64_t la = 0; la < m.kv_source(lb); ++la) {
             const int64_t Db = D(lb), Da = D(la), rep_b = H(lb) / m.layer_cfg(lb).kv_heads(),
                           rep_a = H(la) / m.layer_cfg(la).kv_heads(), ldm = H(la) * Da;
             batch.matmul(Mat{wo[lb], 0, d}, Mat{U, 0, d}, Mat{uo_t, 0, V}, H(lb) * Db, V, d,
@@ -588,8 +607,8 @@ float ov_path_copying(const TransformerModel& m, const std::vector<std::pair<int
                       int64_t max_tokens) {
     if (path.empty()) throw std::invalid_argument("OV path needs at least one head");
     for (size_t i = 1; i < path.size(); ++i)
-        if (path[i].first <= path[i - 1].first)
-            throw std::invalid_argument("OV path heads must be in increasing layers");
+        if (m.kv_source(path[i].first) <= path[i - 1].first)
+            throw std::invalid_argument("OV path heads must be in increasing layers, before the next value projection");
     const OvPaths ov(m, max_tokens);
     std::vector<HeadWeights> w;
     for (const auto& [layer, head] : path) w.push_back(head_weights(m, layer, head));
@@ -638,7 +657,7 @@ Tensor ov_pair_copying_scores(const TransformerModel& m, int64_t max_tokens) {
     parallel_for(N, [&](int64_t b) {
         Tensor UO;
         for (int64_t a = 0; a < N; ++a) {
-            if (ids[a].first >= ids[b].first) continue;
+            if (ids[a].first >= m.kv_source(ids[b].first)) continue;
             if (UO.data.empty()) UO = ov.finish(w[b]);
             out.data[a * N + b] = ov.hits(OvPaths::step(A[a], w[a], w[b]), UO);
         }

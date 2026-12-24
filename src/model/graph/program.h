@@ -15,6 +15,7 @@ namespace tfi::detail {
 void verify_graph_program(const json::Value& root);
 
 struct GraphProgram;
+struct DecoderPlan;
 
 struct GraphValue {
     std::string op, name;
@@ -37,6 +38,7 @@ struct GraphProgram {
     std::vector<GraphValue> values;
     std::vector<int64_t> inputs;
     std::map<std::string, int64_t> parameters, states, outputs, updates;
+    std::shared_ptr<const DecoderPlan> transformer;
 };
 
 struct CheckpointSchema;

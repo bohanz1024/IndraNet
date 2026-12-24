@@ -25,6 +25,8 @@ namespace tfi {
 namespace detail {
 struct Executable;
 struct Program;
+struct DecoderPlan;
+struct GraphProgram;
 struct Forward;        // internal (src/model/transformer/execution.h)
 struct RowBatch;       // internal (src/model/transformer/ops.h)
 struct GradientOptions;  // internal (src/model/transformer/ops.h)
@@ -260,6 +262,7 @@ class KVCache {
     // or for an fp16 cache fp16 bit patterns (h): half the memory, as the GPU's copy.
     struct Store {
         int64_t H = 0, cap = 0, D = 0;
+        int64_t alias = -1;  // a reader stores only the writing layer's index
         std::vector<float> f{};
         std::vector<uint16_t> h{};
     };
@@ -338,6 +341,10 @@ class TransformerModel {
 
     const ModelConfig& cfg() const { return cfg_; }
     const ModelConfig& layer_cfg(int64_t layer) const;
+    // A reader attends to the indicated earlier block's projected K/V.
+    // A writer (including every ordinary decoder block) returns its own index.
+    int64_t kv_source(int64_t layer) const;
+    bool has_per_layer_inputs() const;
 
     // Logits (T, vocab) for one sequence, or with last_only just the last row's, (1, vocab): the other rows are not
     // unembedded (hook_final still sees every row). Hooks may read or overwrite activations.
@@ -508,9 +515,10 @@ class TransformerModel {
     friend struct detail::Forward;
     friend struct detail::Executable;
     TransformerModel(ModelConfig cfg, std::map<std::string, Weight> weights, WeightFormat format,
-                     const detail::Program* program);
-    static TransformerModel load_weights(const std::string& path, WeightFormat format, const detail::Program* program);
-    void bind_program(const detail::Program* program);
+                     const detail::Program* program, const detail::DecoderPlan* decoder);
+    static TransformerModel load_weights(const std::string& path, WeightFormat format, const detail::Program* program,
+                                         const detail::GraphProgram* graph = nullptr);
+    void bind_program(const detail::Program* program, const detail::DecoderPlan* decoder = nullptr);
 
     ModelConfig cfg_;
     std::shared_ptr<const detail::Executable> program_;

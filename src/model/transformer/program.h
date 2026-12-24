@@ -43,6 +43,7 @@ Program build_program(const ModelConfig& cfg, bool separate_unembed);
 void specialize_program(Program& program, const ModelConfig& cfg);
 std::string program_json(const Program& program);
 Program parse_program(const std::string& text);
+Program parse_program(const json::Value& root);
 void verify_weights(const Program& program, const std::function<const Shape*(const std::string&)>& lookup);
 void verify_graph(const Program& program, const ModelConfig& cfg, bool separate_unembed);
 void verify_program(const Program& program, const ModelConfig& cfg, bool separate_unembed);

@@ -4,7 +4,9 @@
 #include <stdexcept>
 #include <string_view>
 
+#include "model/graph/program.h"
 #include "model/transformer/program.h"
+#include "model/transformer/recognition.h"
 #include "support/settings.h"
 
 namespace tfi {
@@ -43,7 +45,12 @@ void bind_block(detail::Executable& exe, const Program& p, int64_t layer) {
     for (int64_t id = entry; id < end; ++id) {
         const auto& v = p.values[id];
         const int point = static_cast<int>(std::ranges::find(kPorts, v.port) - kPorts);
-        if (point != kHookPoints) exe.hooks.push_back(b.hooks[point]);
+        if (point == kHookResidPost && exe.side) {
+            exe.hooks.push_back(b.side_input);
+            exe.hooks.push_back(b.side_out);
+        }
+        if (point != kHookPoints && (b.source == layer || (point != kHookK && point != kHookV)))
+            exe.hooks.push_back(b.hooks[point]);
         int param = -1;
         if (!v.weights.empty()) {
             std::string_view role = v.weights.front();
@@ -103,7 +110,12 @@ void bind_block(detail::Executable& exe, const Program& p, int64_t layer) {
         if (op == Step::attention) b.attention = b.steps.size();
         if (point == kHookMlpIn) b.mlp_begin = b.steps.size();
         if (point == kHookMlpOut) b.mlp_end = b.steps.size() + 1;
-        b.steps.push_back({op, a, rhs, dst, param, point});
+        if (exe.side && point == kHookResidPost) {
+            // The second residual sum feeds a side branch. Only its scaled
+            // result is the block output, on both CPU and device.
+            b.steps.push_back({op, a, rhs, dst, param, kHookPoints});
+            b.steps.push_back({Step::side, dst, -1, dst, -1, point});
+        } else b.steps.push_back({op, a, rhs, dst, param, point});
         live[dst] = id;
         b.result = dst;
     }
@@ -111,7 +123,44 @@ void bind_block(detail::Executable& exe, const Program& p, int64_t layer) {
 
 }  // namespace
 
-void TransformerModel::bind_program(const detail::Program* external) {
+// Preserve every named observation. A graph with an extra observable (or
+// different names) still runs through GraphModel with its original API.
+bool detail::can_bind_decoder(const GraphProgram& graph, const DecoderPlan& plan) {
+    if (graph.values[plan.ports.at("tokens")].name != "tokens" ||
+        graph.values[plan.ports.at("positions")].name != "positions")
+        return false;
+    std::map<int64_t, std::string> names{{plan.ports.at("embedding"), "hook_embed"},
+                                        {plan.ports.at("final"), "hook_final"}};
+    for (int64_t i = 0; i < std::ssize(plan.layers); ++i) {
+        const auto& p = plan.layers[i].ports;
+        const auto prefix = layer_prefix(i);
+        if (plan.layers[i].source == i) {
+            const auto key = graph.updates.find(prefix + "attn.k"), value = graph.updates.find(prefix + "attn.v");
+            if (key == graph.updates.end() || key->second != p.at("keys") ||
+                value == graph.updates.end() || value->second != p.at("values"))
+                return false;
+        }
+        for (int j = 0; j < kHookPoints; ++j) {
+            const auto it = p.find(std::string(kPorts[j]));
+            if (it != p.end()) names[it->second] = prefix + kHookSuffix[j];
+        }
+        if (plan.side) {
+            names[p.at("side_input")] = prefix + "hook_per_layer_input";
+            names[p.at("side_out")] = prefix + "hook_per_layer_out";
+        }
+    }
+    for (int64_t i = 0; i < std::ssize(graph.values); ++i) {
+        const auto& v = graph.values[i];
+        if (v.name.empty() || v.op == "input" || v.op == "param" || v.op == "state") continue;
+        if (!names.contains(i) || names.at(i) != v.name) return false;
+    }
+    return true;
+}
+
+int64_t TransformerModel::kv_source(int64_t layer) const { return program_->blocks.at(layer).source; }
+bool TransformerModel::has_per_layer_inputs() const { return program_->side != 0; }
+
+void TransformerModel::bind_program(const detail::Program* external, const detail::DecoderPlan* decoder) {
     (void)detail::knob(detail::Knob::threads);
     if (cfg_.d_mlp == 0) cfg_.d_mlp.reset();
     const bool separate = w_.contains("unembed.weight");
@@ -122,7 +171,9 @@ void TransformerModel::bind_program(const detail::Program* external) {
         detail::specialize_program(native, cfg_);
     }
     const auto& p = external ? *external : native;
-    detail::verify_weights(p, [&](const std::string& name) {
+    // A matched MDL graph has already checked its complete weight signature,
+    // including omitted projections on readers and additional side parameters.
+    if (!decoder) detail::verify_weights(p, [&](const std::string& name) {
         const auto* w = weight_or_null(name);
         return w ? &w->shape : nullptr;
     });
@@ -130,6 +181,7 @@ void TransformerModel::bind_program(const detail::Program* external) {
         if (w.dim() == 2 && name.starts_with("blocks.")) block_weights_ += static_cast<double>(w.numel());
 
     auto exe = std::make_shared<detail::Executable>();
+    if (decoder) exe->side = decoder->side;
     exe->blocks.resize(p.state.size());
     exe->hooks.emplace_back("hook_embed");
     for (const auto& v : p.values) {
@@ -145,7 +197,21 @@ void TransformerModel::bind_program(const detail::Program* external) {
         if (v.port == "final") exe->final_norm = v.op == "normalize";
     }
     for (int64_t i = 0; i < std::ssize(p.state); ++i) {
-        exe->blocks[i].config = cfg_.layer_config(i);
+        auto& b = exe->blocks[i];
+        b.config = cfg_.layer_config(i);
+        b.layer = b.source = i;
+        if (decoder) {
+            const auto& layer = decoder->layers[i];
+            b.source = layer.source;
+            b.pairs = layer.pairs;
+            if (layer.value_norm) b.value_norm = Tensor({b.config.head_dim()}, 1.f);
+            if (b.source != i) exe->blocks[b.source].shared = true;
+            if (exe->side) {
+                b.side_input = detail::layer_prefix(i) + "hook_per_layer_input";
+                b.side_out = detail::layer_prefix(i) + "hook_per_layer_out";
+                b.output_scale = weight(detail::layer_prefix(i) + "layer_scalar").f32().data.front();
+            }
+        }
         bind_block(*exe, p, i);
     }
     exe->hooks.emplace_back("hook_final");

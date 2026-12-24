@@ -57,7 +57,7 @@ can also save a program for a supported decoder. Each file has a different role.
 | File | Contents | Used by |
 |---|---|---|
 | `model.safetensors` | Model configuration, weights and any vocabulary or tokenizer | `load`, `load_program`, `indra` and `tfi_compile` |
-| `model.tfi` | A versioned JSON description of the decoder and its execution choices | `load_program` and `tfi_bench --program`, alongside the checkpoint |
+| `model.tfi` | A versioned JSON description of the decoder and its execution choices | `load_program`, `indra --program` and `tfi_bench --program` with the checkpoint |
 | `model.mlir` | Optional text dump of the rewritten graph from `--dump-mlir` | People inspecting the compiler output |
 
 ### When to reuse a program
@@ -108,6 +108,15 @@ is either `-1` or the first index of adjacent projections of the same input.
 The compiler and model both verify these fields. The native loader selects
 a legal schedule when the graph omits one.
 
+When the compiler recognizes a complete decoder it also writes a
+`transformer` object. Its `ports` and ordered `layers` map roles to indices
+in `values`. Shared attention layers reference their producer's key and
+value results. The native loader derives the decoder from the graph again
+and checks every index. The same file can run with explicit state through
+`GraphModel.load` or with managed KV through `TransformerModel.load_program`.
+Older scheduled v2 files still load in `GraphModel`. Recompile the original
+graph to obtain decoder bindings.
+
 A checkpoint may contain a version 2 graph in its `tfi_program` metadata
 field in place of a version 1 `config`. Both `tfi_compile` and
 `GraphModel.load` use the embedded program by default, with an explicit
@@ -121,7 +130,8 @@ Check the converter's [supported model types](../python/indranet_hf/README.md#su
 against `model_type` in the checkpoint's `config.json`. Local conversion
 needs NumPy with `python/` on the import path. Hub downloads also need
 `huggingface_hub`. [Gemma 4 E4B text](mdl.md#gemma-4-e4b-text) requires the
-compiled `tfi` bindings for conversion and loads with `GraphModel`. For
+compiled `tfi` bindings for conversion. Load it directly with `GraphModel`
+or compile its embedded graph for `TransformerModel`. For
 specialized decoders, run the following commands from the repository root.
 
 ```bash

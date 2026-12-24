@@ -11,7 +11,7 @@ import pytest
 import torch
 
 from indranet import DecoderLM, ModelConfig
-from indranet.export import export_model
+from indranet.export import export_model, save_safetensors
 
 ROOT = Path(__file__).resolve().parents[2]
 V = 61
@@ -80,7 +80,7 @@ def test_forward_and_cache_match_pytorch(tfi, tmp_path, kw):
 
 @pytest.mark.parametrize("fp16", [False, True])
 def test_offline_program(tfi, compiler, tmp_path, fp16):
-    """The optional compiler should be the only process that needs MLIR."""
+    """Only the offline compiler needs MLIR."""
     _, path = exported(tmp_path, qk_norm=True, n_kv_heads=2, layer_overrides={1: {"norm": "layernorm"}})
     program = tmp_path / "decoder.tfi"
     proc = subprocess.run([compiler, path, "-o", program, "--dump-mlir"], capture_output=True, text=True, check=True)
@@ -114,6 +114,53 @@ def test_offline_program(tfi, compiler, tmp_path, fp16):
     program.write_text(json.dumps(broken))
     with pytest.raises((ValueError, RuntimeError), match="kernel"):
         tfi.TransformerModel.load_program(str(path), str(program))
+
+
+def test_offline_program_export_reuse(tfi, tmp_path):
+    from indranet_compiler import _compile
+
+    _compile.cache_clear()
+    model, path = exported(tmp_path)
+    before = tfi.read_metadata(str(path))["tfi_program"]
+    export_model(DecoderLM(model.cfg), path, dtype="float16")
+    assert _compile.cache_info().hits == 1
+    assert tfi.read_metadata(str(path))["tfi_program"] == before
+    export_model(DecoderLM(tiny(norm_eps=0.02)), path)
+    assert tfi.read_metadata(str(path))["tfi_program"] != before
+
+
+def test_offline_program_required_and_reusable(tfi, compiler, tmp_path, monkeypatch):
+    model, embedded = exported(tmp_path, tie_embeddings=False)
+    weights = tmp_path / "weights.safetensors"
+    program = weights.with_suffix(".tfi")
+    metadata = {"config": json.dumps(model.cfg.to_dict())}
+    save_safetensors(model.state_dict(), weights, metadata)
+    with pytest.raises(RuntimeError, match="missing compiled transformer program"):
+        tfi.TransformerModel.load(str(weights))
+    result = subprocess.run([compiler, weights, "-o", program, "--dump-mlir"],
+                            capture_output=True, text=True, check=True)
+    assert "tfi.project_group" in result.stderr
+    monkeypatch.setenv("TFI_COMPILER", str(tmp_path / "missing"))
+    m = tfi.TransformerModel.load(str(embedded))
+    np.testing.assert_array_equal(tfi.TransformerModel.load(str(weights)).forward(TOKENS), m.forward(TOKENS))
+
+    # The same program can bind different values with the same parameter shapes.
+    other = DecoderLM(model.cfg).eval()
+    raw = tmp_path / "raw.safetensors"
+    save_safetensors(other.state_dict(), raw)
+    reused = tfi.TransformerModel.load_program(str(raw), str(program))
+    with torch.no_grad():
+        expected = other(torch.tensor([TOKENS])).logits[0].numpy()
+    np.testing.assert_allclose(reused.forward(TOKENS), expected, atol=1e-5, rtol=1e-5)
+
+    # Neither a broken program nor an unavailable compiler may silently yield a config-only model.
+    program.write_text("{}")
+    with pytest.raises((ValueError, RuntimeError)):
+        tfi.TransformerModel.load(str(weights))
+    before = embedded.read_bytes()
+    with pytest.raises(RuntimeError, match="tfi_compile"):
+        export_model(model, embedded)
+    assert embedded.read_bytes() == before
 
 
 def test_joint_edges(tfi, tmp_path):
@@ -463,7 +510,8 @@ def test_vocab_tokenizer_and_settings(tfi, tmp_path):
     assert m.fp16 and not m.has_tokenizer and m.vocab == vocab
     assert m.tokenize("abc") == [0, 1, 2] and m.token_str(2) == "c"
     meta = tfi.read_metadata(str(path))
-    assert meta["format"] == "indranet" and "config" in meta
+    assert meta["format"] == "indranet" and "config" not in meta
+    assert json.loads(meta["tfi_program"])["reverse"]["steps"]
     tok = tfi.Tokenizer.from_json('{"model": {"type": "BPE", "vocab": {"a": 0, "b": 1, "ab": 2}, "merges": ["a b"]}}')
     assert tok.encode("abab") == [2, 2]
     before = tfi.device()

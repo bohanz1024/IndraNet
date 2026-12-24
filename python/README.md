@@ -8,6 +8,7 @@ for built-in components. The two Python packages have separate installs.
 
 ```bash
 python -m pip install -e "python[dev]"  # repository root, PyTorch models and test dependencies
+make build/tfi_compile                  # offline compiler for transformer export
 make python PYTHON=python               # optional in-place tfi build for the binding tests
 ```
 
@@ -119,6 +120,10 @@ when the pattern has no hooks and attention logits have no softcap. Capturing
 
 ## Export for the engine
 
+[Build the offline compiler](../docs/api.md#offline-compiler) before exporting.
+`export_model` compiles the decoder schema and embeds the result in the file.
+Repeated exports with the same schema reuse the program within one process.
+
 ```python
 from indranet.export import export_model
 vocab = [f"<{i}>" for i in range(model.cfg.vocab_size)]
@@ -140,14 +145,14 @@ scripts take `--fp16` for the same: `induction_heads.py --export path --fp16` an
 float32 exactly, and `indra --fp16` converts it to fp16.
 
 Pretrained Hugging Face checkpoints don't go through `indranet`: the separate converter in
-[indranet_hf/](indranet_hf/README.md) writes the same file format from them, with numpy only.
+[indranet_hf/](indranet_hf/README.md) uses NumPy and the offline compiler to write the same format.
 
 Run `build/indra info model.safetensors` from the repository root to inspect
 the export. Only built-in components can be exported. The golden tests use
 `indranet.export.export_reference` to save PyTorch activations for comparison.
 
 Load the checkpoint directly with `tfi.TransformerModel.load("model.safetensors")`.
-The [optional offline compiler](../docs/api.md#optional-offline-compiler) can
+The [offline compiler](../docs/api.md#offline-compiler) can
 also save a program to reuse across [compatible training checkpoints](../docs/models.md#when-to-reuse-a-program).
 
 ## Training

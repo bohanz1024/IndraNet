@@ -16,6 +16,9 @@ dependencies = ["torch>=2.1", "numpy"]
 dev = ["pytest", "transformers", "nanobind"]   # transformers: the converter's golden tests; nanobind: the tfi bindings' build
 hf = ["huggingface_hub"]           # download checkpoints from the Hub
 
+[tool.setuptools]
+py-modules = ["indranet_compiler"]
+
 [tool.setuptools.packages.find]
 include = ["indranet*"]
 # The tfi bindings (python/tfi) are a compiled module with a package of their own: pip install . in the

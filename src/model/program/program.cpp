@@ -164,9 +164,8 @@ DecoderProgram parse_program(const std::string& text) {
 
 namespace {
 
-// Compute canonical scheduling choices on the native path. For exports, check
-// the same legality rules while retaining the compiler's choice of schedule.
-void schedule(const DecoderProgram& p, const ModelConfig& cfg, DecoderProgram* output) {
+// Check the compiler's decisions without generating or replacing a schedule.
+void verify_schedule(const DecoderProgram& p, const ModelConfig& cfg) {
     const int64_t end = std::ssize(p.values);
     require(end > 0, "missing readout");
     std::vector<int64_t> last(end);
@@ -195,13 +194,6 @@ void schedule(const DecoderProgram& p, const ModelConfig& cfg, DecoderProgram* o
         };
         if (!i || !sibling(i - 1)) first = i;
         const auto group = first < i || (i + 1 < end && sibling(i + 1)) ? first : -1;
-        if (output) {
-            auto& out = output->values[i];
-            out.kernel = std::move(kernel);
-            out.group = group;
-            out.last_use = last[i];
-            continue;
-        }
         const bool separate = v.kernel == v.op && (v.op == "multiply" || v.op == "merge" || v.op == "identity");
         require(v.kernel == kernel || separate, "illegal kernel for " + v.port);
         require(v.last_use == last[i], "invalid last use");
@@ -211,10 +203,8 @@ void schedule(const DecoderProgram& p, const ModelConfig& cfg, DecoderProgram* o
     }
 }
 
-// Differentiate the verified SSA at the boundaries of the fused kernels.
-// In checking mode the visitor compares each exported instruction in place.
-// It never builds a second program or replaces a supplied schedule.
-void reverse_schedule(const DecoderProgram& p, Reverse* output) {
+// Verify each live pullback against the primitive's derivative rule.
+void verify_reverse(const DecoderProgram& p) {
     const auto& values = p.values;
     const auto n = std::ssize(values);
     require(n > 0, "missing readout");
@@ -228,16 +218,12 @@ void reverse_schedule(const DecoderProgram& p, Reverse* output) {
         if (step.op.empty()) continue;
         for (auto t : step.targets) live[t] = true;
         for (auto t : step.reads) last[t] = index;
-        if (output) output->steps.push_back(std::move(step));
-        else require(index < std::ssize(p.reverse.steps) && p.reverse.steps[index] == step,
-                     "invalid reverse instruction at " + std::to_string(id));
+        require(index < std::ssize(p.reverse.steps) && p.reverse.steps[index] == step,
+                "invalid reverse instruction at " + std::to_string(id));
         ++index;
     }
-    if (output) output->last_use = std::move(last);
-    else {
-        require(index == std::ssize(p.reverse.steps), "extra reverse instructions");
-        require(last == p.reverse.last_use, "invalid reverse lifetime");
-    }
+    require(index == std::ssize(p.reverse.steps), "extra reverse instructions");
+    require(last == p.reverse.last_use, "invalid reverse lifetime");
 }
 
 }  // namespace
@@ -295,12 +281,6 @@ Adjoint adjoint(const DecoderProgram& p, int64_t id) {
     return step;
 }
 
-void specialize_program(DecoderProgram& p, const ModelConfig& cfg) {
-    schedule(p, cfg, &p);
-    p.reverse.steps.clear();
-    reverse_schedule(p, &p.reverse);
-}
-
 // The compiler inspects the header. The loader checks the actual bound tensors.
 void verify_weights(const DecoderProgram& p, const std::function<const Shape*(const std::string&)>& lookup) {
     for (const auto& [name, shape] : p.weights) {
@@ -317,17 +297,6 @@ void verify_weights(const DecoderProgram& p, const std::function<const Shape*(co
     }
 }
 
-ModelConfig DecoderProgram::execution_config(const ModelConfig& checkpoint) const {
-    if (std::ranges::none_of(values, [](const auto& v) { return v.op == "tensor"; })) return checkpoint;
-    // A checkpoint describes its original equations. An explicit definition
-    // may change those equations, while retaining the same model interface.
-    auto c = ModelConfig::from_json(config);
-    require(c.vocab_size == checkpoint.vocab_size && c.d_model == checkpoint.d_model &&
-                c.n_layers == checkpoint.n_layers && c.max_seq_len == checkpoint.max_seq_len,
-            "model configuration mismatch");
-    return c;
-}
-
 void DecoderProgram::check_layout(const DecoderProgram& embedded) const {
     require(layout == embedded.layout && bindings == embedded.bindings,
             "program does not match the embedded decoder layout or bindings");
@@ -335,11 +304,11 @@ void DecoderProgram::check_layout(const DecoderProgram& embedded) const {
 
 void verify_program(const DecoderProgram& p, const ModelConfig& cfg, bool separate_unembed) {
     // Establish the complete typed decoder DAG, including operand
-    // dominance, parameter roles, entry points and state, before scheduling.
+    // dominance, parameter roles, entry points and state before checking the schedule.
     verify_bindings(p);
     verify_graph(p, cfg, separate_unembed);
-    schedule(p, cfg, nullptr);
-    reverse_schedule(p, nullptr);
+    verify_schedule(p, cfg);
+    verify_reverse(p);
 }
 
 }  // namespace tfi::detail

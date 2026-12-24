@@ -13,6 +13,11 @@
 #include "model/program/tensor.h"
 #include "tfi/config.h"
 #include "tfi/tensor.h"
+#include "tfi/weight.h"
+
+namespace tfi {
+class TransformerModel;
+}
 
 namespace tfi::detail {
 
@@ -61,7 +66,7 @@ struct Reverse {
 };
 
 struct DecoderProgram {
-    std::string config;
+    std::string config;  // serialized configuration for file interchange
     DecoderLayout layout;
     std::map<std::string, Shape> weights;
     std::map<std::string, std::string> bindings;  // native name -> checkpoint name, empty for identity
@@ -70,18 +75,16 @@ struct DecoderProgram {
     std::vector<std::pair<int64_t, int64_t>> state;  // key and value per block
     Reverse reverse;
 
-    ModelConfig execution_config(const ModelConfig& checkpoint) const;
+    void check_config(const ModelConfig& checkpoint) const;
+    TransformerModel bind(ModelConfig cfg, std::map<std::string, Weight> weights, WeightFormat format) const;
     void check_layout(const DecoderProgram& embedded) const;
 };
 
-// The logical graph has no kernel, group or lifetime decisions. An exporter
-// supplies the original configuration JSON along with the lowered values.
-DecoderProgram build_program(const ModelConfig& cfg, bool separate_unembed, const DecoderLayout& layout = {},
+// Input to MLIR only. The logical graph has no kernels, lifetimes or reverse
+// instructions and cannot be bound to a model until lowered.
+DecoderProgram decoder_graph(const ModelConfig& cfg, bool separate_unembed, const DecoderLayout& layout = {},
                              const std::vector<BlockBody>& bodies = {});
 Adjoint adjoint(const DecoderProgram& program, int64_t id);
-// Native loading supplies the same executable representation for models
-// without an exported program. This also defines the canonical verifier rules.
-void specialize_program(DecoderProgram& program, const ModelConfig& cfg);
 std::string program_json(const DecoderProgram& program);
 DecoderProgram parse_program(const std::string& text);
 void verify_weights(const DecoderProgram& program, const std::function<const Shape*(const std::string&)>& lookup);

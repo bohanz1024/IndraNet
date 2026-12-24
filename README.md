@@ -15,10 +15,11 @@ Train a two-layer transformer on repeated token sequences, then find the pairs
 of attention heads that help it copy the next token.
 
 Run from the repository root with Make, CMake 3.21+, a C++20 compiler and Python 3.9+.
+Install the [MLIR development tools](docs/api.md#offline-compiler) once for export.
 The default macOS build requires macOS 26 and its SDK or newer.
 
 ```bash
-make build/indra
+make build/indra build/tfi_compile
 python -m pip install "torch>=2.1" numpy
 python examples/induction_heads.py --export induction.safetensors
 build/indra heads induction.safetensors
@@ -38,7 +39,7 @@ Run `build/indra --help` for the full command list.
 - **Models** · [Describe a model with MDL](docs/mdl.md) · [Train and export with PyTorch](python/README.md) · [Linear probes](docs/probes.md) · [Sparse autoencoders and transcoders](docs/sparse.md) · [File formats and tokenizers](docs/models.md)
 - **Examples** · [Interpretability methods](docs/methods.md) · [Arithmetic](examples/arithmetic/README.md) · [Text generation](docs/generation.md)
 - **Circuits** · [Test direct connections](docs/methods.md#direct-edge-patching) · [Discover and prune a graph](algo/README.md#discover-a-circuit)
-- **Engine** · [Architecture](docs/architecture.md) · [Offline compiler](docs/api.md#optional-offline-compiler) · [Settings](docs/settings.md) · [Benchmarks](tools/bench/README.md) · [Testing](docs/testing.md)
+- **Engine** · [Architecture](docs/architecture.md) · [Offline compiler](docs/api.md#offline-compiler) · [Settings](docs/settings.md) · [Benchmarks](tools/bench/README.md) · [Testing](docs/testing.md)
 
 ## License
 

@@ -323,10 +323,8 @@ class KVBatch {
 
 class TransformerModel {
   public:
-    // `format` fp16 keeps the 2-D weights in half precision (see WeightFormat).
-    TransformerModel(ModelConfig cfg, std::map<std::string, Tensor> weights, WeightFormat format = WeightFormat::fp32);
-    // A safetensors file written by indranet.export. With fp16, each weight is converted as it is
-    // read, so the float32 copy of the whole model never exists.
+    // Load an embedded compiled program or a sibling .tfi file. With fp16, each
+    // weight is converted as it is read, without a full float32 model copy.
     static TransformerModel load(const std::string& path, WeightFormat format = WeightFormat::fp32);
 
     // Load the same weights and metadata with a verified offline transformer program.
@@ -508,11 +506,10 @@ class TransformerModel {
   private:
     friend struct detail::Forward;
     friend struct detail::Executable;
-    TransformerModel(ModelConfig cfg, std::map<std::string, Weight> weights, WeightFormat format,
-                     const detail::DecoderProgram* program);
-    static TransformerModel load_weights(const std::string& path, WeightFormat format,
-                                         const detail::DecoderProgram* program);
-    void bind_program(const detail::DecoderProgram* program);
+    friend struct detail::DecoderProgram;
+    TransformerModel(const detail::DecoderProgram& program, ModelConfig cfg,
+                     std::map<std::string, Weight> weights, WeightFormat format);
+    static TransformerModel load_weights(const std::string& path, const std::string& program, WeightFormat format);
 
     ModelConfig cfg_;
     std::shared_ptr<const detail::Executable> program_;
@@ -527,7 +524,7 @@ class TransformerModel {
     std::vector<int64_t> eos_;
     std::shared_ptr<detail::TokenizerSlot> tokenizer_;
     mutable detail::GpuSlot gpu_;
-    double block_weights_ = 0;  // the 2-D weights of all blocks, counted once (bind_program)
+    double block_weights_ = 0;  // the 2-D weights of all blocks, counted once at binding
 
     // Attention with o_proj; with `keep`, o_proj and the result only for those rows (in that order).
     Tensor attention(int64_t layer, const Tensor& x, const Hooks* hooks, const detail::RowBatch* batch,

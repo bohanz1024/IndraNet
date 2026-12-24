@@ -1,5 +1,6 @@
 #include "model/program/program.h"
 
+#include <algorithm>
 #include <cmath>
 #include <format>
 #include <limits>
@@ -223,19 +224,30 @@ DecoderProgram graph(const ModelConfig& cfg, bool separate_unembed, const Decode
 
 }  // namespace
 
-DecoderProgram build_program(const ModelConfig& cfg, bool separate_unembed, const DecoderLayout& layout,
+DecoderProgram decoder_graph(const ModelConfig& cfg, bool separate_unembed, const DecoderLayout& layout,
                              const std::vector<BlockBody>& bodies) {
     return graph(cfg, separate_unembed, layout, nullptr, bodies);
 }
 
-void verify_graph(const DecoderProgram& p, const ModelConfig& cfg, bool separate_unembed) {
-    const auto source = ModelConfig::from_json(p.config);
+// Only the compiled program owns the equations. An explicit MDL program
+// can change a block while keeping the checkpoint's input/output interface.
+void DecoderProgram::check_config(const ModelConfig& cfg) const {
+    const auto source = ModelConfig::from_json(config);
     cfg.validate();
+    if (std::ranges::any_of(values, [](const auto& v) { return v.op == "tensor"; })) {
+        if (source.vocab_size != cfg.vocab_size || source.d_model != cfg.d_model || source.n_layers != cfg.n_layers ||
+            source.max_seq_len != cfg.max_seq_len)
+            throw std::invalid_argument("TFI program: model configuration mismatch");
+        return;
+    }
     if (attributes(source) != attributes(cfg)) throw std::invalid_argument("TFI program: model configuration mismatch");
     if (!source.layer_overrides.empty() || !cfg.layer_overrides.empty())
         for (int64_t i = 0; i < cfg.n_layers; ++i)
             if (attributes(source.layer_config(i)) != attributes(cfg.layer_config(i)))
                 throw std::invalid_argument("TFI program: layer configuration mismatch");
+}
+
+void verify_graph(const DecoderProgram& p, const ModelConfig& cfg, bool separate_unembed) {
     const auto signature = graph(cfg, separate_unembed, p.layout, &p);
     if (p.entries != signature.entries || p.state != signature.state)
         throw std::invalid_argument("TFI program: invalid entry or state");

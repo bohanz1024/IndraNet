@@ -1,8 +1,8 @@
 # indranet_hf: Hugging Face checkpoints for the engine
 
-Convert a Hugging Face checkpoint to one IndraNet file. The converter uses NumPy
-and optionally `huggingface_hub` for downloads. [Gemma 4 E4B](#gemma-4-e4b-text)
-also needs the `tfi` Python bindings and the offline compiler. From the
+Conversion requires NumPy and the [offline compiler](../../docs/api.md#offline-compiler).
+Install `huggingface_hub` for downloads. [Gemma 4 E4B](#gemma-4-e4b-text)
+also needs the `tfi` Python bindings. From the
 repository root, set `export PYTHONPATH="$PWD/python"`. To install
 the package and Hub dependencies together use `python -m pip install -e "python[hf]"`.
 
@@ -24,10 +24,8 @@ from indranet_hf import convert, translate_config
 summary = convert("path/to/checkpoint", "model.safetensors", dtype="auto")
 ```
 
-To save a [transformer program](../../docs/models.md#transformer-program-files),
-run the [offline compiler](../../docs/api.md#optional-offline-compiler) on
-the converted `model.safetensors`. It reads the embedded configuration or
-compiled decoder. Keep the weights with the program for inference.
+Every conversion embeds a [transformer program](../../docs/models.md#transformer-program-files).
+The resulting checkpoint runs without the compiler.
 
 ## Supported models
 
@@ -62,12 +60,12 @@ The [decoder definition](gemma4.py) reads the text stack from
 or a standalone `gemma4_text` export. The upstream download includes the full
 checkpoint. Conversion drops the vision and audio towers, their adapters and
 unused copies of shared K/V weights. An unknown text parameter fails conversion.
-[Build the offline compiler](../../docs/api.md#optional-offline-compiler) before converting.
+[Build the offline compiler](../../docs/api.md#offline-compiler) before converting.
 
 ```bash
 python -m pip install numpy huggingface_hub nanobind
 make python PYTHON=python
-export TFI_COMPILER="$PWD/build/compiler/tfi_compile"
+export TFI_COMPILER="$PWD/build/tfi_compile"
 export PYTHONPATH="$PWD/python"
 python -m indranet_hf google/gemma-4-E4B-it gemma-4-e4b-it-text-fp16.safetensors --dtype float16
 ```
@@ -79,10 +77,9 @@ travels with the checkpoint. Inference requires no compiler installation.
 
 ## What it writes
 
-- **Model definition** — Gemma 4 E4B stores its compiled program as `tfi_program`. Other
-  families use IndraNet's own `config`. Hugging Face's `config.json` alone
-  doesn't describe the computation: part of it is in each family's modeling code, and that part is
-  encoded here (`families.py`). Layers that differ (sliding window, RoPE base, rotated fraction or
+- **Model definition** — All families store the compiled program as `tfi_program`.
+  The converter translates the Hugging Face configuration and each family's
+  modeling conventions using `families.py`. Layers that differ (sliding window, RoPE base, rotated fraction or
   scaling) become `layer_overrides`. The original `config.json` is kept in the file's metadata as
   `hf_config`. Hub downloads record `hf_repo` and, when the snapshot path
   identifies the revision, `hf_commit`.

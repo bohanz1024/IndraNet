@@ -1,6 +1,6 @@
 """Convert Hugging Face checkpoints into IndraNet model files for the tfi engine.
 
-Local conversion uses NumPy. Gemma 4 E4B text also needs the compiled tfi bindings.
+Local conversion uses NumPy and tfi_compile. Gemma 4 E4B text also needs the compiled tfi bindings.
 Use huggingface_hub for downloads. From the repository root:
 
     python -m indranet_hf path/to/hf-folder model.safetensors      # or a Hub repo id

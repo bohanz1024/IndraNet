@@ -27,29 +27,31 @@
 #include <utility>
 #include <vector>
 
-#include "analysis/testing.h"    // internal: patching batch sizes
-#include "generation/sampling.h"  // internal: the sampler's weights
+#include "analysis/testing.h"     // internal: patching batch sizes
 #include "backend/backend.h"      // internal: the GPU backend interface
 #include "backend/chunks.h"       // internal: chunked GPU work (portable half)
 #include "core/buffers.h"         // internal: the capture store's kept memory
 #include "core/gemm.h"            // internal: the CPU's linear algebra
-#include "model/transformer/ops.h"            // internal: the passes' building blocks
-#include "model/transformer/placement.h"      // internal: CPU or GPU, and the tests' switches
-#include "model/transformer/planner.h"        // internal: row batches of the passes of a job
-#include "support/half.h"         // internal: fp16 conversion
-#include "support/vmath.h"        // internal: vectorizable exp / erf / tanh
-#include "text/regex.h"            // internal: tokenizer split patterns
-#include "text/unicode.h"          // internal: UTF-8, categories, NFC
+#include "generation/sampling.h"  // internal: the sampler's weights
+#include "lowering.h"             // test fixtures go through the offline compiler
+#include "model/loading.h"
+#include "model/transformer/ops.h"        // internal: the passes' building blocks
+#include "model/transformer/placement.h"  // internal: CPU or GPU, and the tests' switches
+#include "model/transformer/planner.h"    // internal: row batches of the passes of a job
+#include "support/half.h"                 // internal: fp16 conversion
+#include "support/vmath.h"                // internal: vectorizable exp / erf / tanh
+#include "text/regex.h"                   // internal: tokenizer split patterns
+#include "text/unicode.h"                 // internal: UTF-8, categories, NFC
 #include "tfi/analysis.h"
 #include "tfi/batch.h"
 #include "tfi/generate.h"
 #include "tfi/jlens.h"
 #include "tfi/json.h"
-#include "tfi/transformer.h"
 #include "tfi/runtime.h"
 #include "tfi/safetensors.h"
 #include "tfi/settings.h"
 #include "tfi/tokenizer.h"
+#include "tfi/transformer.h"
 
 using namespace tfi;
 
@@ -102,6 +104,17 @@ struct HalfTolerance {
     explicit HalfTolerance(const TransformerModel& m) : prev(g_half_tol) { g_half_tol = std::max(prev, tol_for(m, 0)); }
     ~HalfTolerance() { g_half_tol = prev; }
 };
+
+// All synthetic models have real MLIR schedules. The runtime only verifies
+// and binds them, exactly as it does for a file produced by tfi_compile.
+inline TransformerModel compiled_model(const ModelConfig& cfg, std::map<std::string, Tensor> tensors,
+                                       WeightFormat format = WeightFormat::fp32) {
+    auto program = detail::decoder_graph(cfg, tensors.contains("unembed.weight"));
+    compiler::lower(program, cfg, false);
+    std::map<std::string, Weight> weights;
+    for (auto& [name, tensor] : tensors) weights.emplace(name, detail::make_weight(std::move(tensor), format));
+    return program.bind(cfg, std::move(weights), format);
+}
 
 // Random weights with exactly the tensor names and shapes indranet's state_dict uses.
 inline TransformerModel random_model(ModelConfig cfg, uint64_t seed = 0, WeightFormat format = WeightFormat::fp32) {
@@ -162,7 +175,7 @@ inline TransformerModel random_model(ModelConfig cfg, uint64_t seed = 0, WeightF
         }
     }
     if (cfg.norm_position != "post") norm("ln_final", cfg, d);
-    return TransformerModel(cfg, w, format);
+    return compiled_model(cfg, w, format);
 }
 
 inline ModelConfig tiny(std::function<void(ModelConfig&)> edit = nullptr) {
@@ -432,22 +445,21 @@ inline float direct_ov_path(const TransformerModel& m, const std::vector<std::pa
 inline TransformerModel rounded_copy(const TransformerModel& m) {
     std::map<std::string, Tensor> w;
     for (const auto& [name, weight] : m.weights()) w[name] = weight.to_tensor();
-    return TransformerModel(m.cfg(), w);
+    return compiled_model(m.cfg(), w);
 }
 
-// A safetensors file of `tensors` with `cfg_json` as its config; dtype(name) picks "F32", "F16" or
+// A safetensors file with an embedded program compiled from `cfg_json`; dtype(name) picks "F32", "F16" or
 // "BF16" (rounded to nearest even) for each tensor. aligned: as indranet_hf writes files, the data and
 // every matrix start on a 16 KiB boundary, with __padding tensors filling the gaps.
 inline void write_safetensors(const std::string& path, const std::string& cfg_json,
                               const std::map<std::string, Tensor>& tensors,
                               const std::function<std::string(const std::string&)>& dtype, bool aligned = false) {
     constexpr size_t kAlign = 16384;
-    std::string escaped;
-    for (char ch : cfg_json) {
-        if (ch == '"' || ch == '\\') escaped += '\\';
-        escaped += ch;
-    }
-    std::string header = "{\"__metadata__\": {\"config\": \"" + escaped + "\"}", data;
+    const auto cfg = ModelConfig::from_json(cfg_json);
+    auto program = detail::decoder_graph(cfg, tensors.contains("unembed.weight"));
+    program.config = cfg_json;
+    compiler::lower(program, cfg, false);
+    std::string header = R"({"__metadata__":{"tfi_program":)" + json::quote(detail::program_json(program)) + "}", data;
     int pads = 0;
     for (const auto& [name, t] : tensors) {
         const std::string type = dtype(name);
@@ -506,7 +518,7 @@ inline void check_load_layout(const std::string& path, const std::string& cfg_js
     write_safetensors(path, cfg_json, w, dtype, aligned);
     for (auto& [name, weight] : w)
         for (float& v : weight.data) v = stored(v, dtype(name));  // what the file holds
-    const TransformerModel want16(cfg, w, WeightFormat::fp16), want32(cfg, w);
+    const auto want16 = compiled_model(cfg, w, WeightFormat::fp16), want32 = compiled_model(cfg, w);
     const TransformerModel got16 = TransformerModel::load(path, WeightFormat::fp16),
                            got32 = TransformerModel::load(path);
     std::remove(path.c_str());

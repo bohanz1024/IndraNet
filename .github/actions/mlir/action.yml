@@ -1,0 +1,16 @@
+name: Set up MLIR
+description: Install the matched LLVM and MLIR SDK used by the offline compiler and tests
+runs:
+  using: composite
+  steps:
+    - uses: mamba-org/setup-micromamba@v2
+      with:
+        environment-name: tfi-mlir
+        create-args: --override-channels -c conda-forge mlir=21.1.8
+        cache-environment: true
+        init-shell: none
+        generate-run-shell: true
+    - shell: micromamba-shell {0}
+      run: |
+        test -f "$CONDA_PREFIX/lib/cmake/mlir/MLIRConfig.cmake"
+        echo "MLIR_DIR=$CONDA_PREFIX/lib/cmake/mlir" >> "$GITHUB_ENV"

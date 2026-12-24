@@ -6,7 +6,7 @@ import json
 import sys
 from pathlib import Path
 
-from . import SUPPORTED_MODEL_TYPES, Unsupported, convert, translate_config
+from . import SUPPORTED_MODEL_TYPES, convert, translate_config
 from .convert import resolve
 
 
@@ -30,7 +30,7 @@ def main(argv=None) -> int:
         if not a.out:
             ap.error("OUT is required unless --config-only")
         s = convert(a.source, a.out, dtype=a.dtype, vocab=not a.no_vocab, revision=a.revision)
-    except (Unsupported, FileNotFoundError, ImportError) as e:
+    except (ValueError, RuntimeError, FileNotFoundError, ImportError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
     c = s["config"]

@@ -250,7 +250,8 @@ def test_converted_files_are_page_aligned(tmp_path):
     raw = (tmp_path / "out.safetensors").read_bytes()
     n = struct.unpack("<Q", raw[:8])[0]
     header = json.loads(raw[8:8 + n])
-    header.pop("__metadata__")
+    meta = header.pop("__metadata__")
+    assert "config" not in meta and json.loads(meta["tfi_program"])["reverse"]["steps"]
     start = 8 + n
     assert start % tensors.ALIGN == 0
     mats = {k: v for k, v in header.items() if len(v["shape"]) == 2}

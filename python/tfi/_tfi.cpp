@@ -562,7 +562,8 @@ NB_MODULE(_tfi, mod) {
                 nb::gil_scoped_release release;
                 return TransformerModel::load(path, fp16 ? WeightFormat::fp16 : WeightFormat::fp32);
             },
-            "path"_a, "fp16"_a = false, "Load a model; fp16 keeps the matrices in half precision (half the memory).")
+            "path"_a, "fp16"_a = false, "Load the embedded transformer program or the matching .tfi file. "
+            "Set fp16 to keep matrices in half precision.")
         .def_static(
             "load_program",
             [](const std::string& path, const std::string& program, bool fp16) {

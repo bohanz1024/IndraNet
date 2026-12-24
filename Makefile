@@ -8,7 +8,7 @@ PREFIX ?= /usr/local
 # type lets CXXFLAGS (including sanitizer builds) choose the optimization level.
 export OBJCXXFLAGS ?= $(CXXFLAGS)
 configure = cmake -G "Unix Makefiles" -S . -B "$1" -DTFI_METAL:BOOL=$(METAL) \
-	-UCMAKE_CXX_FLAGS -UCMAKE_OBJCXX_FLAGS \
+	-UTFI_BUILD_COMPILER -UCMAKE_CXX_FLAGS -UCMAKE_OBJCXX_FLAGS \
 	-DCMAKE_BUILD_TYPE=$(if $(strip $(CXXFLAGS)),Custom,Release) $(CMAKE_ARGS)
 
 # Serialize top-level requests. The generated Makefiles inherit make -j.
@@ -21,7 +21,7 @@ configure:
 	$(call configure,$(BUILD))
 
 # Keep the output paths used by the examples and CI as make targets.
-tools := indra tfi_golden tfi_tests tfi_bench tfi_tune
+tools := indra tfi_compile tfi_golden tfi_tests tfi_bench tfi_tune
 .PHONY: $(addprefix $(BUILD)/,$(tools)) $(BUILD)/libtfi.a
 $(addprefix $(BUILD)/,$(tools)): configure
 	$(MAKE) -C "$(BUILD)" $(@F)
@@ -40,7 +40,7 @@ python:
 		-DPython_EXECUTABLE="$$(command -v "$(PYTHON)")"
 	$(MAKE) -C "$(BUILD)/python" _tfi
 
-install: $(BUILD)/libtfi.a
+install: all
 	cmake --install "$(BUILD)" --prefix "$(PREFIX)"
 
 clean:

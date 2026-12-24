@@ -24,7 +24,11 @@ else()
   set(tfi_tools_default OFF)
 endif()
 option(TFI_BUILD_TOOLS "Build indra, tfi_golden and tfi_tests" ${tfi_tools_default})
-option(TFI_BUILD_COMPILER "Build the offline tfi_compile tool (requires MLIR)" OFF)
+option(TFI_BUILD_COMPILER "Build tfi_compile and enable MLIR-generated test models" ${TFI_BUILD_TOOLS})
+if(TFI_BUILD_COMPILER AND NOT MLIR_DIR AND NOT DEFINED ENV{MLIR_DIR}
+   AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/build/mlir/lib/cmake/mlir/MLIRConfig.cmake")
+  set(MLIR_DIR "${CMAKE_CURRENT_SOURCE_DIR}/build/mlir/lib/cmake/mlir")
+endif()
 
 # The library's layers, lowest first (docs/architecture.md). A layer may use only the layers below it; tfi_deps_<layer>
 # lists them. The library is one archive of every layer; TFI_CHECK_LAYERS also builds each layer as a shared
@@ -111,35 +115,37 @@ if(TFI_CHECK_LAYERS)
   endforeach()
 endif()
 
+if(TFI_BUILD_COMPILER)
+  add_subdirectory(compiler tfi-compiler)
+endif()
+
 if(TFI_BUILD_TOOLS)
   add_executable(indra tools/indra.cpp)
   add_executable(tfi_golden tests/golden.cpp)
 
-  file(GLOB tfi_unit_sources CONFIGURE_DEPENDS tests/unit/*.cpp)  # one file per group, and main.cpp
-  add_executable(tfi_tests ${tfi_unit_sources})
-  target_include_directories(tfi_tests PRIVATE src)  # the tests reach internals too
-
   add_executable(tfi_bench EXCLUDE_FROM_ALL tools/bench/bench.cpp)
   add_executable(tfi_tune EXCLUDE_FROM_ALL tools/bench/tune.cpp)
-  foreach(tool indra tfi_golden tfi_tests tfi_bench tfi_tune)
+  foreach(tool indra tfi_golden tfi_bench tfi_tune)
     target_link_libraries(${tool} PRIVATE tfi)
     target_compile_options(${tool} PRIVATE -Wall -Wextra)
   endforeach()
 
   enable_testing()
-  # One test per group (tests/unit/<group>.cpp), so ctest -R gpu runs part and ctest -j runs them side by side.
-  foreach(group core analysis grad fp16 gpu)
-    add_test(NAME unit_${group} COMMAND tfi_tests --group ${group})
-  endforeach()
+  if(TFI_BUILD_COMPILER)
+    file(GLOB tfi_unit_sources CONFIGURE_DEPENDS tests/unit/*.cpp)
+    add_executable(tfi_tests ${tfi_unit_sources})
+    target_include_directories(tfi_tests PRIVATE src)
+    target_compile_options(tfi_tests PRIVATE -Wall -Wextra)
+    target_link_libraries(tfi_tests PRIVATE tfi_compiler)
+    foreach(group core analysis grad fp16 gpu)
+      add_test(NAME unit_${group} COMMAND tfi_tests --group ${group})
+    endforeach()
+  endif()
   find_package(Python3 COMPONENTS Interpreter)
   if(Python3_FOUND)
     add_test(NAME layers COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_layers.py
              WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
   endif()
-endif()
-
-if(TFI_BUILD_COMPILER)
-  add_subdirectory(compiler)
 endif()
 
 # cmake --install: the library, its headers and a CMake package, so that other projects can

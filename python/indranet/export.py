@@ -1,8 +1,8 @@
 """Export trained models (and reference activations) for the C++ interpretability tools.
 
 Files are safetensors: an 8-byte little-endian header length, a JSON header, then raw
-tensor bytes. The model's config is stored as JSON in the header metadata, so a single
-file fully describes the model.
+tensor bytes. The header embeds the forward and backward program produced by
+tfi_compile, so the model can run without the compiler.
 
     from indranet.export import export_model
     export_model(model, "model.safetensors")                     # float32
@@ -21,6 +21,8 @@ from typing import Dict, List, Optional, Sequence, Union
 
 import torch
 from torch import Tensor
+
+from indranet_compiler import compile_program
 
 from .model import DecoderLM
 
@@ -74,7 +76,7 @@ def _check_supported(model: DecoderLM) -> None:
 
 def export_model(model: DecoderLM, path: Union[str, Path], vocab: Optional[Sequence[str]] = None,
                  metadata: Optional[Dict[str, str]] = None, dtype: str = "float32") -> None:
-    """Write weights and config. Tied unembedding weights are stored once.
+    """Compile the decoder and write the program and weights. Tied unembedding weights are stored once.
 
     ``vocab`` (one string per token id) lets the C++ tools take ``--text`` input and print
     tokens as text. ``metadata`` adds free-form string entries to the file header.
@@ -99,7 +101,10 @@ def export_model(model: DecoderLM, path: Union[str, Path], vocab: Optional[Seque
     if model.cfg.tie_embeddings:
         state.pop("unembed.weight", None)
     meta = dict(metadata or {})
-    meta.update({"format": "indranet", "format_version": FORMAT_VERSION, "config": json.dumps(model.cfg.to_dict())})
+    if "config" in meta or "tfi_program" in meta:
+        raise ValueError("config and tfi_program are reserved model metadata")
+    program = compile_program(model.cfg.to_dict(), {name: list(t.shape) for name, t in state.items()})
+    meta.update({"format": "indranet", "format_version": FORMAT_VERSION, "tfi_program": program})
     if vocab is not None:
         meta["vocab"] = json.dumps(list(vocab))
     tensors, kept = {}, []

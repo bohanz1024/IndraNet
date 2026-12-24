@@ -81,10 +81,10 @@
 ## Tests
 
 Run these commands from the repository root. The C++ suite needs a C++20
-toolchain and CMake 3.21 or newer. The Python suite also needs Python 3.9+.
+toolchain, CMake 3.21 or newer and the [MLIR SDK](api.md#offline-compiler). The Python suite also needs Python 3.9+.
 
 ```bash
-make test
+make build/tfi_compile test
 python -m pip install -e "python[dev]"
 python -m pytest
 ```
@@ -126,16 +126,16 @@ ctest --test-dir build-cmake -R unit_gpu
 
 ### Model program checks
 
-The [C++ tests](../tests/unit/program.cpp) run without MLIR. They reject
+The [C++ tests](../tests/unit/program.cpp) compile fixtures through MLIR. They reject
 invalid programs, load a legal alternative schedule, check capture and edit
 order, and compare the edited keys with the cache. Run this case alone with
 `make test GROUPS=core FILTER="program verification"`.
 
-For an end-to-end check, [build the compiler](api.md#optional-offline-compiler)
+For an end-to-end check, [build the compiler](api.md#offline-compiler)
 and run the [Python integration tests](../python/tests/test_tfi.py).
 
 ```bash
-TFI_COMPILER="$PWD/build/compiler/tfi_compile" \
+TFI_COMPILER="$PWD/build/tfi_compile" \
     python -m pytest -q python/tests/test_tfi.py python/tests/test_mdl.py python/tests/test_gemma4.py \
     -k "offline_program or mdl or gemma4"
 ```
@@ -144,9 +144,9 @@ These tests inspect the rewritten MLIR, compare both loaders for FP32 and
 FP16 cached decoding and patching, and check that an incompatible checkpoint
 or illegal kernel fails. They also check that the compiler refuses to write
 over its input. Set `TFI_COMPILER` to the executable you want to test.
-If the variable is unset, pytest looks in `build/compiler/` and skips these
-cases when the tool is absent. The default CI builds exercise the runtime
-without building the optional compiler.
+The tests also reject configuration-only loads, check automatic lookup of a
+matching `.tfi` and reuse it with different weights while the compiler is
+unavailable. CI builds the tool before running export and integration tests.
 
 The [MDL tests](../python/tests/test_mdl.py) compare compiled execution
 with PyTorch and direct loading. They check captured activations, K/V
@@ -156,7 +156,7 @@ a new intermediate preserves the other block's projection groups. The
 tests compare stateless branches and a custom attention equation against
 PyTorch derivatives, check masked packed execution and reject unsafe
 row mixing. The [native program tests](../tests/unit/program.cpp) also
-exercise tensor instructions without an MLIR installation.
+exercise the lowered tensor instructions.
 A decoder sharing K/V without side inputs checks head
 patching against whole-prompt edits. The [Gemma tests](../python/tests/test_gemma4.py)
 exercise per-layer inputs with and without K/V sharing. They compare joined

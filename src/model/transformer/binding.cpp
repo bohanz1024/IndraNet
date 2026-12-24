@@ -250,17 +250,12 @@ bool detail::needs_resume_state(const TransformerModel& m) {
 
 bool detail::cpu_vjp(const TransformerModel& m) { return Executable::get(m).cpu_vjp; }
 
-void TransformerModel::bind_program(const detail::DecoderProgram* external) {
+TransformerModel::TransformerModel(const detail::DecoderProgram& p, ModelConfig cfg,
+                                   std::map<std::string, Weight> weights, WeightFormat format)
+    : cfg_(std::move(cfg)), format_(format), w_(std::move(weights)) {
     (void)detail::knob(detail::Knob::threads);
     if (cfg_.d_mlp == 0) cfg_.d_mlp.reset();
-    const bool separate = w_.contains("unembed.weight");
-    detail::DecoderProgram native;
-    if (external) detail::verify_program(*external, cfg_, separate);
-    else {
-        native = detail::build_program(cfg_, separate);
-        detail::specialize_program(native, cfg_);
-    }
-    const auto& p = external ? *external : native;
+    detail::verify_program(p, cfg_, w_.contains("unembed.weight"));
     detail::verify_weights(p, [&](const std::string& name) {
         const auto* w = weight_or_null(name);
         return w ? &w->shape : nullptr;

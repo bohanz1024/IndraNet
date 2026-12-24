@@ -4,21 +4,21 @@
 
 MDL describes a causal decoder with tensor operations. Use it to express a
 decoder whose projections, normalizations, residual paths or attention state
-need an explicit definition. If a checkpoint already contains an IndraNet
-configuration or a compiled decoder, load it with `tfi.TransformerModel.load`.
+need an explicit definition. Use `tfi.TransformerModel.load` with a compiled
+decoder embedded in the checkpoint or saved alongside it as a `.tfi` file.
 
 ## Compile a decoder
 
-Build the [offline compiler](api.md#optional-offline-compiler) and the Python
+Build the [offline compiler](api.md#offline-compiler) and the Python
 bindings. Run the example from the repository root with PyTorch installed.
 
 ```bash
 export PYTHONPATH="$PWD/python:$PWD"
-export TFI_COMPILER="$PWD/build/compiler/tfi_compile"
+export TFI_COMPILER="$PWD/build/tfi_compile"
 ```
 
 This example creates a small decoder and checks the compiled model against
-the same weights loaded from their configuration.
+the program embedded by the PyTorch exporter.
 
 ```python
 import numpy as np

@@ -1,7 +1,6 @@
-"""Shared native binding and optional compiler fixtures."""
+"""Shared native binding and offline compiler fixtures."""
 import ctypes
 import importlib.util
-import os
 import shutil
 import subprocess
 import sys
@@ -24,10 +23,8 @@ def tfi():
 
 @pytest.fixture(scope="session")
 def compiler():
-    compiler = Path(os.environ.get("TFI_COMPILER", ROOT / "build" / "compiler" / "tfi_compile"))
-    if "TFI_COMPILER" not in os.environ and not compiler.is_file():
-        pytest.skip("build with TFI_BUILD_COMPILER=ON or set TFI_COMPILER")
-    return compiler
+    from indranet_compiler import compiler_path
+    return Path(compiler_path())
 
 
 @pytest.fixture(scope="session")

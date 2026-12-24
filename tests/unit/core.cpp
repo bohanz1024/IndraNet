@@ -201,16 +201,16 @@ void test_bias_parts() {
     for (auto& [name, w] : zeroed)
         if (name.find("_proj.bias") != std::string::npos) std::ranges::fill(w.data, 0.f);
     const Tokens t = seq(9, 4);
-    CHECK(max_abs_diff(TransformerModel(qkv, zeroed).forward(t), m.forward(t)) > 1e-3f);
+    CHECK(max_abs_diff(compiled_model(qkv, zeroed).forward(t), m.forward(t)) > 1e-3f);
     // a bias the config doesn't name: refused, whichever part it belongs to
     for (const char* extra : {"blocks.0.attn.o_proj.bias", "blocks.1.mlp.down.bias"}) {
         auto more = w;
         more[extra] = Tensor({16}, std::vector<float>(16, 0.f));
-        CHECK_THROWS(TransformerModel(qkv, more));
+        CHECK_THROWS(compiled_model(qkv, more));
     }
     auto fewer = w;
     fewer.erase("blocks.1.attn.v_proj.bias");
-    CHECK_THROWS(TransformerModel(qkv, fewer));
+    CHECK_THROWS(compiled_model(qkv, fewer));
     // a layer's own setting decides for that layer
     const ModelConfig per_layer =
         tiny([](ModelConfig& c) { c.layer_overrides[1] = json::parse(R"({"bias": ["o"]})"); });
@@ -330,7 +330,7 @@ void test_weight_shapes_checked() {
             t = Tensor(s, std::vector<float>(t.data.begin(), t.data.begin() + shape_numel(s)));
             bool threw = false;
             try {
-                TransformerModel bad(cfg, shorter);
+                TransformerModel bad = compiled_model(cfg, shorter);
             } catch (const std::runtime_error&) { threw = true; }
             if (!threw)
                 std::printf("     %s: accepted %s with shape %s\n", name.c_str(), e.first.c_str(),
@@ -340,7 +340,7 @@ void test_weight_shapes_checked() {
             missing.erase(e.first);
             threw = false;
             try {
-                TransformerModel bad(cfg, missing);
+                TransformerModel bad = compiled_model(cfg, missing);
             } catch (const std::runtime_error&) { threw = true; }
             if (!threw) std::printf("     %s: accepted a model without %s\n", name.c_str(), e.first.c_str());
             all &= threw;
@@ -390,13 +390,13 @@ void test_d_mlp_zero_is_default() {
         for (const auto& [name, weight] : source.weights()) w[name] = weight.to_tensor();
         bool loads = true;
         try {
-            const TransformerModel m(zero, w);
+            const TransformerModel m = compiled_model(zero, w);
             CHECK(same_values(m.forward(seq(6, 4)), source.forward(seq(6, 4))));
             ModelConfig direct = zero;
             direct.d_mlp = 0;
-            CHECK(!TransformerModel(direct, w).cfg().d_mlp);
+            CHECK(!compiled_model(direct, w).cfg().d_mlp);
             direct.layer_overrides[1] = json::parse(R"({"sliding_window":0})");
-            CHECK_THROWS(TransformerModel(direct, w));
+            CHECK_THROWS(compiled_model(direct, w));
         } catch (const std::exception& e) {
             loads = false;
             std::printf("     %s, d_mlp 0: %s\n", mlp, e.what());

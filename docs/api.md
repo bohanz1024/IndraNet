@@ -1,6 +1,6 @@
 # Building and the APIs
 
-[Back to the README](../README.md) · [Offline compiler](#optional-offline-compiler) · [C++](#c-api) · [Python](#python-bindings) · [Hook shapes](#hook-shapes) · [Batches](#batches-and-prefixes) · [Analysis](#analysis)
+[Back to the README](../README.md) · [Offline compiler](#offline-compiler) · [C++](#c-api) · [Python](#python-bindings) · [Hook shapes](#hook-shapes) · [Batches](#batches-and-prefixes) · [Analysis](#analysis)
 
 Use `tfi` to run and inspect an exported model. The separate
 [`indranet` package](../python/README.md) builds and trains PyTorch models.
@@ -10,13 +10,20 @@ The [converter](../python/indranet_hf/README.md) accepts supported Hugging Face 
 
 CMake 3.21+ defines the C++ targets and installation rules. The root Makefile
 configures CMake in `build/` and runs the generated Makefiles. Run these
-shortcuts from the repository root with a C++20 compiler.
+shortcuts from the repository root with a C++20 compiler. The default
+build includes the [offline compiler](#offline-compiler) and tests, which
+need the LLVM and MLIR development tools.
+
+To deploy existing programs without that toolchain, configure CMake with
+`-DTFI_BUILD_COMPILER=OFF` or run `make CMAKE_ARGS=-DTFI_BUILD_COMPILER=OFF`.
+This builds the runtime and CLI. The Python bindings also build independently
+of MLIR.
 
 ```bash
-make                    # build/indra, build/libtfi.a, build/tfi_tests and build/tfi_golden
+make                    # runtime, CLI, tfi_compile and test binaries
 make test               # C++ unit tests
 make bench              # build/tfi_bench and build/tfi_tune
-make install            # library, headers, license, tfi.pc and CMake package under PREFIX
+make install            # install built targets and development files under PREFIX
 python -m pip install . # install the compiled tfi bindings and NumPy
 ```
 
@@ -43,7 +50,7 @@ Use `--device` with the CLI, `tfi.set_device` in Python or `set_device` from
 
 ### Example checkpoint
 
-The examples use the same two-layer model and integer token IDs. Install
+The examples use the same two-layer model and integer token IDs. Build `tfi_compile` and install
 `python -m pip install -e python` for this export step. The weights are random,
 so use this example to check shapes and calls. For text, use a checkpoint
 with a [tokenizer or vocabulary](models.md#text-input).
@@ -58,15 +65,13 @@ model = DecoderLM.from_preset("tiny").eval()
 export_model(model, "tiny.safetensors")
 ```
 
-### Optional offline compiler
+### Offline compiler
 
-`TransformerModel.load` uses the embedded program or builds one from the configuration. To inspect
-the compiler's choices or reuse a saved program across runs, build
-`tfi_compile` and use `load_program`. Both loaders return the same model type.
-To compile a [model defined in MDL](mdl.md), pass `--graph model.json`.
-Omit that flag for a configuration or program embedded in the checkpoint.
-Only the offline tool needs LLVM and MLIR. The default build leaves
-`TFI_BUILD_COMPILER` off.
+Transformer export requires `tfi_compile`. Both Python exporters embed the
+MLIR-compiled program in the checkpoint. `TransformerModel.load` reads the
+embedded program first, then looks for `tiny.tfi` next to `tiny.safetensors`
+if the program is absent. Use `load_program` to choose a file explicitly.
+All three cases use the same runtime. Missing or invalid programs are errors.
 
 The compiler needs matching LLVM and MLIR development packages. If you already
 have them, set `MLIR_DIR` to the directory containing `MLIRConfig.cmake` and
@@ -89,22 +94,28 @@ build/mlir/bin/llvm-config --version
 build/mlir/bin/mlir-tblgen --version
 ```
 
-Build the tool in its own directory and compile the [example checkpoint](#example-checkpoint).
-The default path below uses that local installation without changing your shell's
-compiler or search path.
+Build the tool before exporting the [example checkpoint](#example-checkpoint).
+The exporters find the local build automatically. Set `TFI_COMPILER` to
+use an executable elsewhere.
 
 ```bash
-cmake -S . -B build/compiler -DTFI_BUILD_COMPILER=ON \
-    -DMLIR_DIR="${MLIR_DIR:-$PWD/build/mlir/lib/cmake/mlir}"
-cmake --build build/compiler --target tfi_compile --parallel
-build/compiler/tfi_compile tiny.safetensors -o tiny.tfi --dump-mlir 2>tiny.mlir
+make -j4 build/tfi_compile
+export TFI_COMPILER="$PWD/build/tfi_compile"
+```
+
+To save the embedded program separately, or compile an existing IndraNet
+checkpoint that contains only a configuration and weights, run
+
+```bash
+build/tfi_compile tiny.safetensors -o tiny.tfi --dump-mlir 2>tiny.mlir
 ```
 
 The [program file](models.md#transformer-program-files) is `tiny.tfi`.
 The optional `--dump-mlir` prints the rewritten graph to standard error.
 The command above saves it in `tiny.mlir` for inspection. Keep the LLVM
 installation available to the compiler if it links a shared LLVM library.
-To run the model elsewhere, take the checkpoint and the `.tfi` file with you.
+For deployment, copy the checkpoint alone if it embeds its program. Otherwise
+copy the matching `.tfi` alongside it.
 
 In C++, replace the load line in the [example below](#c-api) with this call.
 
@@ -143,12 +154,12 @@ with `x.named(name)` and return explicit K/V updates for cached attention. `defi
 the offline tool and returns the compiled JSON. Its command-line equivalent is
 
 ```bash
-build/compiler/tfi_compile weights.safetensors --graph model.json -o model.tfi
+build/tfi_compile weights.safetensors --graph model.json -o model.tfi
 ```
 
 Use `TransformerModel.load_program` with the checkpoint and the resulting
-file. [Gemma 4 E4B text](mdl.md#gemma-4-e4b-text) embeds the compiled
-program during conversion, so `TransformerModel.load` suffices. Use
+file. Exported checkpoints, including [Gemma 4 E4B text](mdl.md#gemma-4-e4b-text),
+embed the program for `TransformerModel.load`. Use
 `model.kv_source(layer)` to locate the producer of a layer's keys and
 values. A stateless block has no cache tensors to read. Both loaders
 support the same generation and analysis APIs. Head-specific analyses
@@ -237,7 +248,7 @@ With `make install` and `pkg-config` installed, compile directly with
 
 | Header | API |
 |---|---|
-| [transformer.h](../include/tfi/transformer.h) | `TransformerModel::load`, [`load_program`](#optional-offline-compiler), `forward`, `forward_from`, `run_with_cache`, `run_with_gradients`, hooks and KV caches |
+| [transformer.h](../include/tfi/transformer.h) | `TransformerModel::load`, [`load_program`](#offline-compiler), `forward`, `forward_from`, `run_with_cache`, `run_with_gradients`, hooks and KV caches |
 | [batch.h](../include/tfi/batch.h) | `BatchOptions`, `BatchRows`, `run_batch` and `prefill` |
 | [analysis.h](../include/tfi/analysis.h) | Lenses, attribution, patching, head scores, ablation and weight analysis |
 | [jlens.h](../include/tfi/jlens.h) | `JacobianLens`, fit and merge operations and token vectors |
@@ -261,7 +272,7 @@ for [row selection and captures](#batches-and-prefixes) across suffixes.
 ## Python bindings
 
 The Python snippets below run in order after the [example export](#example-checkpoint).
-If you compiled the checkpoint, replace the load call below with
+To explicitly select a separate program file, use
 `tfi.TransformerModel.load_program("tiny.safetensors", "tiny.tfi")`.
 Both loaders accept `fp16=True` for
 [half-precision storage](models.md#file-formats).

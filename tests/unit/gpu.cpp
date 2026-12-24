@@ -1155,7 +1155,7 @@ void test_gpu_half_counts() {
     for (auto& [name, t] : w)
         if (name.find("v_proj.weight") != std::string::npos || name.find("o_proj.weight") != std::string::npos)
             for (float& v : t.data) v *= 30000.f;
-    const TransformerModel big(cfg, w, WeightFormat::fp16);
+    const TransformerModel big = compiled_model(cfg, w, WeightFormat::fp16);
     set_device(Device::Gpu);
     for (const TransformerModel* model : {&m, &big}) {
         const int64_t over = model == &big;
@@ -1837,7 +1837,7 @@ void test_gpu_circuits(const TransformerModel& m) {
     // float32 from the same fp16 weights), and really fp16 (composition differs from float32 in its last bits).
     std::map<std::string, Tensor> w;
     for (const auto& [name, weight] : m.weights()) w[name] = weight.to_tensor();
-    const TransformerModel m16(m.cfg(), w, WeightFormat::fp16);
+    const TransformerModel m16 = compiled_model(m.cfg(), w, WeightFormat::fp16);
     set_use_gpu(false);
     const Composition c16 = composition_scores(m16);
     const Tensor o16 = ov_copying_scores(m16, n), p16 = ov_pair_copying_scores(m16, n);
@@ -1860,7 +1860,7 @@ void test_gpu_circuits(const TransformerModel& m) {
         for (auto& [name, w] : wb)
             if (name.find("o_proj.weight") != std::string::npos || (scale < 1e6f && name == "embed.weight"))
                 for (float& v : w.data) v *= scale;
-        const TransformerModel big(m.cfg(), wb, WeightFormat::fp16);
+        const TransformerModel big = compiled_model(m.cfg(), wb, WeightFormat::fp16);
         set_use_gpu(false);
         const Composition bc = composition_scores(big);
         const Tensor oc_big = ov_copying_scores(big, n), pc_big = ov_pair_copying_scores(big, n);

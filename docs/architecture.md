@@ -4,9 +4,10 @@
 
 The `tfi` library has seven layers. The [CLI](../tools/indra.cpp) and
 [Python bindings](../python/tfi/_tfi.cpp) call the public API in `include/tfi/`.
-The optional [offline compiler](../compiler/) is a separate executable. It
-compiles [MDL](#model-description-language) or a checkpoint schema into
-[one decoder program](#transformer-programs). Only the compiler links LLVM and MLIR.
+The [offline compiler](../compiler/) lowers [MDL](#model-description-language)
+or a decoder schema through MLIR into [one decoder program](#transformer-programs).
+The runtime requires that program. LLVM and MLIR stay in the compiler and
+the tests that compile their own models.
 
 ## Layers
 
@@ -125,7 +126,7 @@ checks the surrounding uses and observations so a rewrite cannot hide a
 requested result. Hook callbacks and captures stay in the runtime.
 
 ```text
-                    MDL
+             MDL or decoder schema
                      ↓
                     MLIR
                ┌─────┴─────┐
@@ -171,11 +172,17 @@ it reads and the inputs receiving gradient contributions. Typed sums combine
 multiple contributions, including those from shared K/V readers. The
 compiler exports the resulting instructions and the last read of each save.
 
-A configuration-only checkpoint and the C++ constructor use the same
-builder and derivative rules in memory. Their default schedule requires
-no compiler installation. A checkpoint can instead embed both compiled
-directions in `tfi_program`. An external [program file](models.md#transformer-program-files)
-can accompany a checkpoint or raw weights. See the [API example](api.md#optional-offline-compiler).
+The exporters pass a decoder definition or a weight schema to `tfi_compile`
+and embed the resulting forward and backward instructions in `tfi_program`.
+The schema contains configuration and shapes. The compiler never needs the
+tensor values. The exporters reuse the compiled result for repeated exports
+with the same schema in one process.
+
+`TransformerModel::load` reads that program or, when absent, a sibling
+[program file](models.md#transformer-program-files) with the same stem.
+`load_program` selects the program explicitly. A configuration alone cannot
+create a model. The runtime checks an external program against any stored
+configuration and never generates a schedule. See the [API example](api.md#offline-compiler).
 
 ### From program to execution
 

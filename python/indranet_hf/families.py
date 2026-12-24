@@ -400,6 +400,7 @@ class Gemma4Text:
 
     def plan(self, cfg, shards, multimodal):
         # Use the graph's parameter declarations as the conversion schema.
+        from indranet_compiler import compiler_path
         from .gemma4 import decoder
         definition = decoder(cfg)
         names = set(shards.names())
@@ -424,7 +425,7 @@ class Gemma4Text:
         for i in range(cfg["first_shared"], cfg["n_layers"]):
             for key in ("k_proj", "v_proj", "k_norm"):
                 ignored.add(f"{prefix}layers.{i}.self_attn.{key}.weight")
-        return outs, ignored, definition.compile(max_seq_len=cfg["max_seq_len"])
+        return outs, ignored, definition.compile(compiler=compiler_path(), max_seq_len=cfg["max_seq_len"])
 
 
 FAMILIES = {

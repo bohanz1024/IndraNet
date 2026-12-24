@@ -288,7 +288,7 @@ void test_jacobian_lens(const TransformerModel& m) {
         for (const auto& [name, weight] : m.weights()) w[name] = weight.to_tensor();
         const int64_t tk = 11;
         for (int64_t j = 0; j < d; ++j) w.at("embed.weight").data[tk * d + j] = std::numeric_limits<float>::quiet_NaN();
-        const TransformerModel bad(m.cfg(), w, m.weight_format());
+        const TransformerModel bad = compiled_model(m.cfg(), w, m.weight_format());
         std::vector<Tokens> clean = prompts;
         for (Tokens& t : clean)
             for (int64_t& x : t) x = x == tk ? tk + 1 : x;

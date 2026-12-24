@@ -191,7 +191,7 @@ void test_fp16_model(const TransformerModel& m16) {
     std::map<std::string, Tensor> w;
     for (const auto& [name, weight] : m16.weights()) w[name] = weight.to_tensor();
     w["embed.weight"].data[3] = 1e5f;
-    const TransformerModel big(m16.cfg(), w, WeightFormat::fp16);
+    const TransformerModel big = compiled_model(m16.cfg(), w, WeightFormat::fp16);
     CHECK(!big.weight("embed.weight").is_fp16());
     CHECK(big.fp32_weights() == std::vector<std::string>{"embed.weight"});
 }

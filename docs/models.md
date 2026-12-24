@@ -4,7 +4,9 @@
 
 ## File formats
 
-Models built in PyTorch with the [indranet package](../python/README.md) are exported in one file:
+[Build the compiler](api.md#offline-compiler) before exporting a PyTorch model
+from the [indranet package](../python/README.md). The checkpoint includes the
+compiled transformer program and its weights.
 
 ```python
 from indranet import DecoderLM
@@ -51,13 +53,16 @@ contribute to resident memory as the model reads them.
 
 ## Transformer program files
 
-The checkpoint is sufficient for normal use. The [offline compiler](api.md#optional-offline-compiler)
-can also save a program for a supported decoder. Each file has a different role.
+Every transformer needs a compiled program. New exports embed it in
+`tfi_program`. To use a checkpoint containing only configuration and weights,
+run `build/tfi_compile model.safetensors -o model.tfi` once. Keep both files
+together. `load` uses the matching file when the checkpoint has no embedded
+program. `load_program` and `--program` take precedence over either location.
 
 | File | Contents | Used by |
 |---|---|---|
-| `model.safetensors` | Model configuration or compiled program, weights and any vocabulary or tokenizer | `load`, `load_program`, `indra` and `tfi_compile` |
-| `model.tfi` | A JSON description of the decoder and its execution choices | `load_program`, `indra --program` and `tfi_bench --program` with the checkpoint |
+| `model.safetensors` | Weights, embedded program on export, and any vocabulary or tokenizer | `load`, `load_program`, `indra` and `tfi_compile` |
+| `model.tfi` | Compiled forward and backward programs in JSON | Automatic sibling lookup, `load_program` or `--program` with the weights |
 | `model.mlir` | Optional text dump of the rewritten graph from `--dump-mlir` | People inspecting the compiler output |
 
 ### When to reuse a program
@@ -104,18 +109,19 @@ This layout covers the [decoder operations supported by TFI](architecture.md#tra
 Sparse autoencoders, transcoders and probes keep their own safetensors loaders.
 
 [MDL source](mdl.md) uses `"format": "tfi.mdl"` and belongs to the offline
-compiler. A checkpoint stores either a decoder `config` or a compiled
-`tfi_program`. Source definitions cannot be loaded as programs.
+compiler. The runtime requires a compiled `tfi_program` or an external
+program. Decoder configuration in the program supplies dimensions and
+numerical attributes. A separate checkpoint `config` can serve as compiler
+input and as a compatibility check for an external program.
 
 ## Converting Hugging Face checkpoints
 
 Check the converter's [supported model types](../python/indranet_hf/README.md#supported-models)
 against `model_type` in the checkpoint's `config.json`. Local conversion
-needs NumPy with `python/` on the import path. Hub downloads also need
-`huggingface_hub`. [Gemma 4 E4B text](mdl.md#gemma-4-e4b-text) requires the
-Python bindings and `tfi_compile` for conversion. Its embedded program works
-directly with `TransformerModel.load` and `indra`. For
-specialized decoders, run the following commands from the repository root.
+needs NumPy and `tfi_compile` with `python/` on the import path. Hub downloads
+also need `huggingface_hub`. [Gemma 4 E4B text](mdl.md#gemma-4-e4b-text)
+uses the Python bindings to define its MDL graph. The first command only
+prints the translated configuration. The second writes a complete checkpoint.
 
 ```bash
 PYTHONPATH=python python -m indranet_hf path/to/checkpoint --config-only

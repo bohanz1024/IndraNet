@@ -25,7 +25,7 @@ patching and head ablation unless explicitly selected with `--only`.
 
 ## Compare the two loaders
 
-After [compiling the tiny checkpoint](../../docs/api.md#optional-offline-compiler),
+After [compiling the tiny checkpoint](../../docs/api.md#offline-compiler),
 run the same workloads with and without `--program` from the repository root.
 
 ```bash
@@ -37,9 +37,9 @@ build/tfi_bench tiny.safetensors --device cpu --fp32 --threads 4 --warmup \
     --program tiny.tfi
 ```
 
-The direct run builds its schedule from the checkpoint. The second run reads
-and verifies the saved program. Both costs appear in `load`. Offline compilation
-is separate. Compare `per_ms` for the same workload and unit in each file.
+The direct run reads the embedded program. The second run selects the
+external program explicitly. Both verify and bind a compiled schedule during
+`load`. Offline compilation is separate. Compare `per_ms` for the same workload and unit in each file.
 Repeat the pair in alternating order to check how much timings vary. Only the
 second JSON file includes the `program` path.
 

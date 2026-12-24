@@ -9,6 +9,8 @@ from typing import Dict, List, Optional, Union
 
 import numpy as np
 
+from indranet_compiler import compile_program
+
 from . import families, tensors, vocab as vocab_mod
 from .families import IGNORED, Out, Unsupported
 
@@ -135,9 +137,8 @@ def convert(source: Union[str, Path], out: Union[str, Path], dtype: str = "auto"
     meta = {"format": "indranet", "format_version": FORMAT_VERSION, "source": "huggingface",
             "hf_model_type": hf["model_type"], "hf_config": json.dumps(hf)}
     if program is None:
-        meta["config"] = json.dumps(cfg)
-    else:
-        meta["tfi_program"] = program
+        program = compile_program(cfg, {name: list(shape) for name, (_, shape, _) in plan.items()})
+    meta["tfi_program"] = program
     if not Path(source).is_dir():  # downloaded: which repository, at which commit
         meta["hf_repo"] = str(source)
         commit = hub_commit(folder)

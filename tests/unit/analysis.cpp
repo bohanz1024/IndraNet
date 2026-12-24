@@ -135,7 +135,7 @@ void test_score_boundaries() {
         weights.at("embed.weight").row_view(i)[0] = 1;
         weights.at("unembed.weight").row_view(i)[0] = scores[i];
     }
-    const TransformerModel m(cfg, std::move(weights));
+    const TransformerModel m = compiled_model(cfg, std::move(weights));
     const Tokens expected{0, 3, 2, 1};
     for (const auto& entry : logit_lens(m, {0, 1}, 0, 1, 4)) {
         CHECK(entry.target_rank == 3 && entry.top_tokens == expected);
@@ -598,7 +598,7 @@ void test_optimized_patching_matches_naive(const TransformerModel& m, bool cpu_p
         // count; with the GPU off, its CPU passes.
         std::map<std::string, Tensor> w;
         for (const auto& [name, weight] : m.weights()) w[name] = weight.to_tensor();
-        const TransformerModel m16(m.cfg(), w, WeightFormat::fp16);
+        const TransformerModel m16 = compiled_model(m.cfg(), w, WeightFormat::fp16);
         set_use_gpu(false);
         const Tensor cpu16 = patch_residual(m16, t, corrupt, "attn_out", 8, 1, 2).effect;
         set_use_gpu(true);
@@ -893,7 +893,7 @@ void test_copying_and_positional() {
         w[p + "v_proj.weight"] = I;
         w[p + "o_proj.weight"] = I;
     }
-    TransformerModel id(m.cfg(), w);
+    TransformerModel id = compiled_model(m.cfg(), w);
     const Tensor copy = ov_copying_scores(id);
     CHECK(copy.data[0] > 0.9f);
     CHECK_NEAR(ov_path_copying(id, {{0, 0}, {1, 0}}), copy.data[0], 1e-6);  // identity twice is still identity
@@ -1321,7 +1321,7 @@ void test_generation_stops() {
     auto& embed = weights.at("embed.weight");
     std::ranges::fill(embed.data, 0.f);
     for (int i = 0; i < 3; ++i) embed.row_view(i)[i] = 1.f;
-    TransformerModel m(base.cfg(), std::move(weights));
+    TransformerModel m = compiled_model(base.cfg(), std::move(weights));
     const double prob = std::exp(1.) / (std::exp(1.) + m.cfg().vocab_size - 1);
     const std::vector<Tokens> prompts = {{1, 2}, {4, 5, 6}, {3}};
     const Tensor inputs = m.embed({0, 1, 2});
@@ -2305,7 +2305,7 @@ void test_runtime_interface() {
     std::map<std::string, Tensor> flipped;
     for (const auto& [name, w] : base.weights()) flipped[name] = w.to_tensor();
     for (float& x : flipped.at("unembed.weight").data) x = -x;
-    const TransformerModel contrary(untied, flipped);
+    const TransformerModel contrary = compiled_model(untied, flipped);
     GenerateOptions u = o;
     u.max_new_tokens = 60;
     const Tokens alone = generate(base, prompt, u);

@@ -1,4 +1,4 @@
-// The runtime accepts the same program with or without a compiler installation.
+// The runtime checks the schedules produced by the offline compiler.
 #include "tests.h"
 
 #include "model/program/program.h"
@@ -28,9 +28,9 @@ void test_tensor_program(const std::string& path) {
         emit("multiply", {1, 1});
         emit("add", {0, 2});
     }
-    auto p = detail::build_program(cfg, false, {}, bodies);
+    auto p = detail::decoder_graph(cfg, false, {}, bodies);
     p.config = text;
-    detail::specialize_program(p, cfg);
+    compiler::lower(p, cfg, false);
     const auto serialized = detail::program_json(p);
     CHECK(detail::program_json(detail::parse_program(serialized)) == serialized);
     Tensor table({50, 8});
@@ -57,9 +57,9 @@ void test_shared_program(const std::string& path) {
                              R"("qk_norm":true,"bias":["qkv"],"d_mlp":48,"norm_position":"sandwich","embed_scale":true})";
     const auto cfg = ModelConfig::from_json(text);
     const detail::DecoderLayout layout{4, {{0, 2, true}, {1, 0, true}, {0, 2, false}}};
-    auto p = detail::build_program(cfg, false, layout);
+    auto p = detail::decoder_graph(cfg, false, layout);
     p.config = text;
-    detail::specialize_program(p, cfg);
+    compiler::lower(p, cfg, false);
     CHECK(p.state[2] == p.state[0]);
     CHECK(!p.weights.contains("blocks.2.attn.k_proj.weight"));
     CHECK(!p.weights.contains("blocks.2.attn.v_proj.weight"));
@@ -109,9 +109,10 @@ void test_program() {
                              R"("qk_norm":true,"d_mlp":0,"layer_overrides":{"1":{"mlp":"none"},)"
                              R"("2":{"norm":"layernorm","positional":"none","parallel_residual":true}}})";
     const auto cfg = ModelConfig::from_json(text);
-    auto program = detail::build_program(cfg, false);
+    auto program = detail::decoder_graph(cfg, false);
     program.config = text;
-    detail::specialize_program(program, cfg);
+    CHECK_THROWS(detail::verify_program(program, cfg, false));
+    compiler::lower(program, cfg, false);
     const auto serialized = detail::program_json(program);
     auto decoded = detail::parse_program(serialized);
     detail::verify_program(decoded, cfg, false);
@@ -144,9 +145,9 @@ void test_program() {
     auto other = cfg;
     other.d_head = cfg.head_dim();
     other.attn_scale = float(1. / std::sqrt(double(cfg.head_dim())));
-    detail::verify_program(decoded, other, false);
+    decoded.check_config(other);
     other.norm_eps *= 2;
-    CHECK_THROWS(detail::verify_program(decoded, other, false));
+    CHECK_THROWS(decoded.check_config(other));
     auto unknown = serialized;
     unknown.replace(unknown.find("tfi.program"), 11, "tfi.invalid");
     CHECK_THROWS(detail::parse_program(unknown));
@@ -159,6 +160,7 @@ void test_program() {
         weights.push_back({name, "F32", w.shape, w.dim() == 2 ? w.data() : w.f32().ptr()});
     const auto path = std::format("/tmp/tfi_program_{}", ::getpid());
     save_safetensors(path, weights, {{"config", text}});
+    CHECK_THROWS(TransformerModel::load(path));
     for (auto& v : decoded.values) {
         v.group = -1;
         if (v.op == "multiply" || v.op == "merge" || v.op == "identity") v.kernel = v.op;

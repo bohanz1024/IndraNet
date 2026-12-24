@@ -518,7 +518,7 @@ std::optional<detail::DecoderProgram> contract_decoder(const Graph& graph, int64
     layout.side = plan.side;
     for (const auto& layer : plan.layers) layout.layers.push_back(layer);
     auto config = config_text(plan, max_seq_len);
-    auto program = detail::build_program(ModelConfig::from_json(config), !plan.config.tie_embeddings, layout);
+    auto program = detail::decoder_graph(ModelConfig::from_json(config), !plan.config.tie_embeddings, layout);
     program.config = std::move(config);
     if (program.weights.size() != plan.weights.size()) throw std::invalid_argument("MDL weight count mismatch");
     for (const auto& [key, shape] : program.weights) {

@@ -59,6 +59,7 @@ jobs:
             platform: macos-arm64
     steps:
       - uses: actions/checkout@v7
+      - uses: ./.github/actions/mlir
       - name: Build
         run: make all test
       - name: Package CLI, static library and headers

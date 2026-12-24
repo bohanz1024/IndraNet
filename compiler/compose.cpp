@@ -286,7 +286,7 @@ struct Composer {
             R"("tie_embeddings":{},"final_logit_softcap":{},"layer_overrides":{{{}}}}})",
             vocab, width, ends.size(), limit, heads, kv, dim, norm, eps, bias ? R"(["norm"])" : "false", tied, cap,
             overrides);
-        auto program = detail::build_program(ModelConfig::from_json(text), !tied, layout, bodies);
+        auto program = detail::decoder_graph(ModelConfig::from_json(text), !tied, layout, bodies);
         program.config = std::move(text);
         for (const auto& [role, id] : roles) {
             require(program.weights.at(role) == values[id].shape, "weight shape mismatch for " + role);

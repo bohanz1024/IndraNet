@@ -8,11 +8,18 @@ mlir_tablegen(TFIOps.h.inc -gen-op-decls)
 mlir_tablegen(TFIOps.cpp.inc -gen-op-defs)
 add_custom_target(tfi_ops DEPENDS ${TABLEGEN_OUTPUT})
 
-add_executable(tfi_compile compile.cpp mdl.cpp compose.cpp recognition.cpp lowering.cpp)
-add_dependencies(tfi_compile tfi_ops)
+# Tests generate their fixtures with the same MLIR lowering as the CLI.
+# Neither the runtime library nor its consumers link this target.
+add_library(tfi_compiler STATIC mdl.cpp compose.cpp recognition.cpp lowering.cpp)
+add_dependencies(tfi_compiler tfi_ops)
+target_include_directories(tfi_compiler PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} PRIVATE ../src)
+target_include_directories(tfi_compiler SYSTEM PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
+target_link_libraries(tfi_compiler PUBLIC tfi PRIVATE MLIRIR)
+target_compile_options(tfi_compiler PRIVATE -Wall -Wextra)
+
+add_executable(tfi_compile compile.cpp)
 target_include_directories(tfi_compile PRIVATE ../src)
-target_include_directories(tfi_compile SYSTEM PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
-target_link_libraries(tfi_compile PRIVATE tfi MLIRIR)
+target_link_libraries(tfi_compile PRIVATE tfi_compiler)
 target_compile_options(tfi_compile PRIVATE -Wall -Wextra)
 # Keep the SDK search path on installs that link the shared LLVM library.
 set_target_properties(tfi_compile PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"

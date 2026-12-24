@@ -18,6 +18,33 @@ def close(actual, expected):
     np.testing.assert_allclose(actual, expected, rtol=3e-5, atol=3e-6)
 
 
+@pytest.mark.parametrize("options", [
+    dict(norm_position="post", norm="layernorm", positional="learned", mlp="mlp", bias=True),
+    dict(norm_position="post", norm="none", positional="sinusoidal", mlp="none"),
+    dict(norm_position="sandwich", norm="none"),
+    dict(norm_position="sandwich", positional="alibi", attn_logit_softcap=2.0),
+    dict(mlp="none", parallel_residual=True),
+    dict(n_kv_heads=2, qk_norm=True, rope_scaling=dict(type="linear", factor=2.0),
+         layer_overrides={1: dict(d_mlp=40, sliding_window=3)}),
+])
+def test_export_keeps_native_blocks(tfi, tmp_path, options):
+    cfg = ModelConfig(vocab_size=32, d_model=16, n_heads=4, n_layers=2, max_seq_len=32, **options)
+    path = tmp_path / "model.safetensors"
+    export_model(DecoderLM(cfg), path)
+    program = json.loads(tfi.read_metadata(str(path))["tfi_program"])
+    resolved = json.loads(program["config"])
+    assert resolved["norm_position"] == cfg.norm_position
+    assert resolved["parallel_residual"] == cfg.parallel_residual
+    assert all(v["op"] != "tensor" for v in program["values"])
+    assert sum(s["op"] == "attention_vjp" for s in program["reverse"]["steps"]) == cfg.n_layers
+    for layer in range(cfg.n_layers):
+        ports = {v["port"]: v for v in program["values"] if v["layer"] == layer}
+        group = ports["q_proj"]["group"]
+        assert group >= 0 and group == ports["k_proj"]["group"] == ports["v_proj"]["group"]
+        if cfg.mlp == "swiglu":
+            assert ports["hidden"]["kernel"] == "glu"
+
+
 def test_compiled_decoder_regions(tfi, compiler, tmp_path, capfd):
     from examples.mdl_decoder import decoder
     torch.manual_seed(50)
@@ -102,12 +129,22 @@ def test_reject_unrepresentable_mdl(tfi, compiler, tmp_path):
         assert error.value.returncode == 1 and path.read_text() == original
 
 
+def test_conflicting_residual_declaration(compiler):
+    from indranet_compiler import decoder, mdl
+    cfg = ModelConfig(vocab_size=32, d_model=16, n_heads=4, n_layers=1, parallel_residual=True)
+    graph = json.loads(decoder(cfg.to_dict()).text)
+    entry = next(v for v in graph["values"] if v["op"] == "residual")
+    entry["attrs"]["parallel"] = False
+    with pytest.raises(subprocess.CalledProcessError):
+        mdl.Definition(json.dumps(graph)).compile(compiler=compiler, max_seq_len=32)
+
+
 def test_implicit_mlp_width(tfi, compiler, tmp_path):
     from examples.mdl_decoder import decoder
     checkpoint, path = tmp_path / "implicit.safetensors", tmp_path / "implicit.tfi"
     cfg = ModelConfig(vocab_size=32, d_model=16, n_heads=4, n_layers=2)
     export_model(DecoderLM(cfg), checkpoint)
-    # The exported config leaves d_mlp unset. MDL specifies the resolved width.
+    # The training config leaves d_mlp unset. Both definitions resolve the same width.
     decoder(32, 16, 4, 64, 2).compile(checkpoint, path, compiler=compiler)
     model = tfi.TransformerModel.load_program(str(checkpoint), str(path))
     tokens = [1, 3, 7]

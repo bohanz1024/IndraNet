@@ -1,8 +1,8 @@
 # indranet_hf: Hugging Face checkpoints for the engine
 
 Conversion requires NumPy and the [offline compiler](../../docs/api.md#offline-compiler).
-Install `huggingface_hub` for downloads. [Gemma 4 E4B](#gemma-4-e4b-text)
-also needs the `tfi` Python bindings. From the
+All model families use the [Python MDL frontend](../../docs/mdl.md).
+Install `huggingface_hub` for downloads. From the
 repository root, set `export PYTHONPATH="$PWD/python"`. To install
 the package and Hub dependencies together use `python -m pip install -e "python[hf]"`.
 
@@ -63,8 +63,8 @@ unused copies of shared K/V weights. An unknown text parameter fails conversion.
 [Build the offline compiler](../../docs/api.md#offline-compiler) before converting.
 
 ```bash
-python -m pip install numpy huggingface_hub nanobind
-make python PYTHON=python
+python -m pip install numpy huggingface_hub
+make build/tfi_compile
 export TFI_COMPILER="$PWD/build/tfi_compile"
 export PYTHONPATH="$PWD/python"
 python -m indranet_hf google/gemma-4-E4B-it gemma-4-e4b-it-text-fp16.safetensors --dtype float16

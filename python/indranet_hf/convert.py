@@ -9,7 +9,7 @@ from typing import Dict, List, Optional, Union
 
 import numpy as np
 
-from indranet_compiler import compile_program
+from indranet_compiler import compile_program, decoder
 
 from . import families, tensors, vocab as vocab_mod
 from .families import IGNORED, Out, Unsupported
@@ -109,12 +109,12 @@ def convert(source: Union[str, Path], out: Union[str, Path], dtype: str = "auto"
     cfg = fam.config(hf)
     shards = tensors.Shards(shard_files(folder))
     names = set(shards.names())
-    program = None
     if isinstance(fam, families.Gemma4Text):
-        outs, ignored, program = fam.plan(cfg, shards, hf["model_type"] == "gemma4")
+        outs, ignored, definition = fam.plan(cfg, shards, hf["model_type"] == "gemma4")
         names -= ignored
     else:
         outs = fam.tensors(cfg, names)
+        definition = None
 
     missing = sorted({o.src for o in outs.values()} - names)
     if missing:
@@ -125,20 +125,23 @@ def convert(source: Union[str, Path], out: Union[str, Path], dtype: str = "auto"
     if leftover:
         raise Unsupported(f"{len(leftover)} tensors have no IndraNet counterpart (a variant this converter doesn't "
                           f"know?), e.g. {leftover[:3]}")
-    if program is None:
+    if definition is None:
         if shards.shape(outs["embed.weight"].src)[0] != cfg["vocab_size"]:
             raise Unsupported(f"the embedding has {shards.shape(outs['embed.weight'].src)[0]} rows, "
                               f"but config.json says vocab_size={cfg['vocab_size']}")
         cfg["bias"] = families.bias_setting(cfg, outs)
+        definition = decoder(cfg)
 
     plan, kept = _plan(cfg, outs, shards, dtype)
     if kept:
         warnings.warn(f"kept in float32 (values outside the asked type's range): {', '.join(kept)}")
     meta = {"format": "indranet", "format_version": FORMAT_VERSION, "source": "huggingface",
             "hf_model_type": hf["model_type"], "hf_config": json.dumps(hf)}
-    if program is None:
-        program = compile_program(cfg, {name: list(shape) for name, (_, shape, _) in plan.items()})
-    meta["tfi_program"] = program
+    try:
+        meta["tfi_program"] = compile_program(definition, cfg["max_seq_len"],
+                                              {name: shape for name, (_, shape, _) in plan.items()})
+    except ValueError as e:
+        raise Unsupported(str(e)) from e
     if not Path(source).is_dir():  # downloaded: which repository, at which commit
         meta["hf_repo"] = str(source)
         commit = hub_commit(folder)

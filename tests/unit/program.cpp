@@ -6,31 +6,10 @@
 
 namespace {
 
-// Exercise portable tensor schedules in builds without the offline compiler.
 // Both uses of h contribute to its derivative. Neither block owns a cache.
 void test_tensor_program(const std::string& path) {
-    const std::string text = R"({"vocab_size":50,"d_model":8,"n_layers":2,"n_heads":1,"positional":"none",)"
-                             R"("mlp":"none","norm":"none","tie_embeddings":true})";
-    const auto cfg = ModelConfig::from_json(text);
-    std::vector<detail::BlockBody> bodies(2);
-    for (int i = 0; i < 2; ++i) {
-        auto emit = [&](std::string op, Shape inputs) -> detail::ProgramValue& {
-            auto& v = bodies[i].values.emplace_back();
-            v.op = "tensor";
-            v.tensor.op = std::move(op);
-            v.inputs = std::move(inputs);
-            v.shape = {-1, 8};
-            return v;
-        };
-        auto& h = emit("activate", {0});
-        h.port = i ? "residual" : "output";  // custom names can coincide with native roles
-        h.tensor.mode = "tanh";
-        emit("multiply", {1, 1});
-        emit("add", {0, 2});
-    }
-    auto p = detail::decoder_graph(cfg, false, {}, bodies);
-    p.config = text;
-    compiler::lower(p, cfg, false);
+    auto p = fixture_program("branched", 2048);
+    const auto cfg = ModelConfig::from_json(p.config);
     const auto serialized = detail::program_json(p);
     CHECK(detail::program_json(detail::parse_program(serialized)) == serialized);
     Tensor table({50, 8});
@@ -53,13 +32,8 @@ void test_tensor_program(const std::string& path) {
 }
 
 void test_shared_program(const std::string& path) {
-    const std::string text = R"({"vocab_size":50,"d_model":32,"n_layers":3,"n_heads":4,"n_kv_heads":2,)"
-                             R"("qk_norm":true,"bias":["qkv"],"d_mlp":48,"norm_position":"sandwich","embed_scale":true})";
-    const auto cfg = ModelConfig::from_json(text);
-    const detail::DecoderLayout layout{4, {{0, 2, true}, {1, 0, true}, {0, 2, false}}};
-    auto p = detail::decoder_graph(cfg, false, layout);
-    p.config = text;
-    compiler::lower(p, cfg, false);
+    auto p = fixture_program("shared", 2048);
+    const auto cfg = ModelConfig::from_json(p.config);
     CHECK(p.state[2] == p.state[0]);
     CHECK(!p.weights.contains("blocks.2.attn.k_proj.weight"));
     CHECK(!p.weights.contains("blocks.2.attn.v_proj.weight"));
@@ -109,10 +83,10 @@ void test_program() {
                              R"("qk_norm":true,"d_mlp":0,"layer_overrides":{"1":{"mlp":"none"},)"
                              R"("2":{"norm":"layernorm","positional":"none","parallel_residual":true}}})";
     const auto cfg = ModelConfig::from_json(text);
-    auto program = detail::decoder_graph(cfg, false);
-    program.config = text;
-    CHECK_THROWS(detail::verify_program(program, cfg, false));
-    compiler::lower(program, cfg, false);
+    auto program = fixture_program(cfg);
+    auto missing = program;
+    missing.values.front().kernel.clear();
+    CHECK_THROWS(detail::verify_program(missing, cfg, false));
     const auto serialized = detail::program_json(program);
     auto decoded = detail::parse_program(serialized);
     detail::verify_program(decoded, cfg, false);

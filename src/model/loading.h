@@ -6,14 +6,8 @@
 
 namespace tfi::detail {
 
-// The offline compiler checks the weight schema without loading tensor data.
-struct CheckpointSchema {
-    std::map<std::string, Shape> weights;
-    std::string config, program;
-    bool integer_weights = false;
-};
-
-CheckpointSchema inspect_checkpoint(const std::string& path);
+// Read the same metadata as load_weights, collecting shapes instead of float values.
+SafeTensors inspect_checkpoint(const std::string& path, std::map<std::string, Shape>& shapes);
 Weight make_weight(Tensor t, WeightFormat format);
 SafeTensors load_weights(const std::string& path, WeightFormat format, std::map<std::string, Weight>& weights);
 

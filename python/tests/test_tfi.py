@@ -117,14 +117,18 @@ def test_offline_program(tfi, compiler, tmp_path, fp16):
 
 
 def test_offline_program_export_reuse(tfi, tmp_path):
-    from indranet_compiler import _compile
+    from indranet_compiler import _compile, compile_program, decoder
 
     _compile.cache_clear()
     model, path = exported(tmp_path)
     before = tfi.read_metadata(str(path))["tfi_program"]
-    export_model(DecoderLM(model.cfg), path, dtype="float16")
+    # Training-only options and weight precision leave the MDL equations unchanged.
+    export_model(DecoderLM(tiny(dropout=0.1, init_std=0.01)), path, dtype="float16")
     assert _compile.cache_info().hits == 1
     assert tfi.read_metadata(str(path))["tfi_program"] == before
+    source = decoder(model.cfg.to_dict())
+    with pytest.raises(ValueError, match="embed.weight"):
+        compile_program(source, model.cfg.max_seq_len, {**source.parameters(), "embed.weight": (1, 2)})
     export_model(DecoderLM(tiny(norm_eps=0.02)), path)
     assert tfi.read_metadata(str(path))["tfi_program"] != before
 
@@ -137,9 +141,16 @@ def test_offline_program_required_and_reusable(tfi, compiler, tmp_path, monkeypa
     save_safetensors(model.state_dict(), weights, metadata)
     with pytest.raises(RuntimeError, match="missing compiled transformer program"):
         tfi.TransformerModel.load(str(weights))
-    result = subprocess.run([compiler, weights, "-o", program, "--dump-mlir"],
-                            capture_output=True, text=True, check=True)
-    assert "tfi.project_group" in result.stderr
+    for args in ([weights], ["--schema"]):
+        rejected = subprocess.run([compiler, *args, "-o", program], capture_output=True, text=True)
+        assert rejected.returncode != 0 and not program.exists()
+
+    from indranet_compiler import decoder
+    definition = decoder(model.cfg.to_dict())
+    result = subprocess.run([compiler, weights, "--graph", "-", "-o", program, "--dump-mlir"],
+                            input=definition.text, capture_output=True, text=True, check=True)
+    assert "tfi.expr" in result.stderr and "tfi.project_group" in result.stderr
+    assert json.loads(program.read_text()) == json.loads(tfi.read_metadata(str(embedded))["tfi_program"])
     monkeypatch.setenv("TFI_COMPILER", str(tmp_path / "missing"))
     m = tfi.TransformerModel.load(str(embedded))
     np.testing.assert_array_equal(tfi.TransformerModel.load(str(weights)).forward(TOKENS), m.forward(TOKENS))

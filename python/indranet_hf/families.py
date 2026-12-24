@@ -399,22 +399,17 @@ class Gemma4Text:
                     max_seq_len=size("max_position_embeddings"), final_logit_softcap=c.get("final_logit_softcapping"))
 
     def plan(self, cfg, shards, multimodal):
-        # Use the graph's parameter declarations as the conversion schema.
-        from indranet_compiler import compiler_path
+        # Map the declared MDL parameters to the source checkpoint.
         from .gemma4 import decoder
         definition = decoder(cfg)
         names = set(shards.names())
         prefix = find_prefix(names, "embed_tokens.weight")
         outs = {}
-        for v in json.loads(definition.text)["values"]:
-            if v["op"] != "param":
-                continue
-            source = prefix + v["name"]
+        for name in definition.parameters():
+            source = prefix + name
             if source not in names:
                 raise Unsupported(f"missing Gemma 4 text weight {source}")
-            if shards.shape(source) != tuple(v["shape"]):
-                raise Unsupported(f"{source} has shape {shards.shape(source)}, expected {v['shape']}")
-            outs[v["name"]] = Out(source)
+            outs[name] = Out(source)
 
         # Some releases serialize unused K/V parameters even on reuse layers.
         # Ignore only those names and the known non-text towers and adapters.
@@ -425,7 +420,7 @@ class Gemma4Text:
         for i in range(cfg["first_shared"], cfg["n_layers"]):
             for key in ("k_proj", "v_proj", "k_norm"):
                 ignored.add(f"{prefix}layers.{i}.self_attn.{key}.weight")
-        return outs, ignored, definition.compile(compiler=compiler_path(), max_seq_len=cfg["max_seq_len"])
+        return outs, ignored, definition
 
 
 FAMILIES = {

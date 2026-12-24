@@ -20,7 +20,7 @@ struct Composer {
     const std::vector<Value>& values;
     const Regions& regions;
     detail::DecoderLayout layout;
-    Ports roles;
+    Ports roles, ports;
     std::map<Id, std::string> names;
     std::set<std::string> states;
     Id rows = 0, positions = -1;
@@ -61,7 +61,8 @@ struct Composer {
         return id;
     }
 
-    std::string block(Id layer, Id start, Id end, detail::BlockBody& body) {
+    std::string block(Id layer, Id start, Id end, BlockBody& block) {
+        auto& body = block.values;
         const auto prefix = std::format("blocks.{}.", layer);
         const auto attn = prefix + "attn.";
         const auto& result = values[end];
@@ -74,6 +75,7 @@ struct Composer {
             states.insert(attn + "k");
             states.insert(attn + "v");
             layout.layers.push_back(native->layout);
+            block.ports = std::move(native->ports);
             return native->fields;
         }
         layout.layers.push_back({layer});
@@ -107,6 +109,7 @@ struct Composer {
             if (x.op == "linear" || x.op == "normalize" || x.op == "rope") {
                 if (x.op == "rope") require(x.inputs[1] == positions, "RoPE needs absolute positions");
                 work.push_back(x.inputs[0]);
+                require(!x.scaling, "scaled RoPE requires a recognized decoder block");
             } else if (id == k || id == v) {
                 work.push_back(x.inputs[1]);
             } else {
@@ -140,7 +143,9 @@ struct Composer {
         for (auto id : active) {
             const auto& x = instruction(id);
             if (x.name == prefix + "hook_resid_pre") {
-                require(x.op == "identity" && x.inputs.front() == start, "invalid block entry");
+                require((x.op == "identity" || (x.op == "residual" && x.mode == "sequential")) &&
+                            x.inputs.front() == start,
+                        "invalid block entry");
                 local[id] = 0;
                 continue;
             }
@@ -150,23 +155,23 @@ struct Composer {
                 Id src = local.at(x.inputs[1]);
                 const auto port = attn + (id == k ? "hook_k" : "hook_v");
                 if (values[x.inputs[1]].name != port) {
-                    auto& edge = body.values.emplace_back();
+                    auto& edge = body.emplace_back();
                     edge.op = "tensor";
                     edge.tensor.op = "identity";
                     edge.port = port;
                     edge.inputs = {src};
                     edge.shape = {kv, -1, dim};
-                    src = std::ssize(body.values);
+                    src = std::ssize(body);
                 }
-                auto& update = body.values.emplace_back();
+                auto& update = body.emplace_back();
                 update.op = "tensor";
                 update.tensor.op = id == k ? "history_k" : "history_v";
                 update.inputs = {src};
                 update.shape = {kv, -2, dim};
-                local[id] = std::ssize(body.values);
+                local[id] = std::ssize(body);
                 continue;
             }
-            auto& out = body.values.emplace_back();
+            auto& out = body.emplace_back();
             out.op = "tensor";
             out.tensor = x;
             if (x.op != "param" && x.name != prefix + "hook_resid_post") out.port = x.name;
@@ -177,7 +182,6 @@ struct Composer {
             }
             auto weight = [&](Id j) {
                 auto name = parameter(j);
-                body.weights.emplace(name, values[j].shape);
                 out.weights.push_back(std::move(name));
             };
             if (x.op == "param") {
@@ -190,15 +194,15 @@ struct Composer {
             } else {
                 for (auto j : x.inputs) out.inputs.push_back(local.at(j));
             }
-            local[id] = std::ssize(body.values);
+            local[id] = std::ssize(body);
         }
         if (start == end) {
-            auto& identity = body.values.emplace_back();
+            auto& identity = body.emplace_back();
             identity.op = "tensor";
             identity.tensor.op = "identity";
             identity.inputs = {0};
             identity.shape = {-1, width};
-        } else require(!body.values.empty() && local.at(end) == std::ssize(body.values), "empty residual block");
+        } else require(!body.empty() && local.at(end) == std::ssize(body), "empty residual block");
         return std::format(R"("n_heads":{},"n_kv_heads":{},"d_head":{},"attn_scale":{},"sliding_window":{})", heads, kv,
                            dim, scale, window ? std::to_string(window) : "null");
     }
@@ -231,6 +235,7 @@ struct Composer {
             }
         }
         require(x >= 0, "missing token embedding");
+        ports["lookup"] = ports["embedding"] = x;
         const auto table = values[x].inputs[1];
         parameter(table, "embed.weight");
         const auto vocab = values[table].shape[0];
@@ -254,6 +259,7 @@ struct Composer {
         bool bias = false;
         if (final.op == "normalize" && final.inputs.size() >= 2 && (final.name.empty() || final.name == "hook_final") &&
             (ends.empty() || ends.back() != last) && values[final.inputs[1]].op == "param") {
+            ports["final"] = last;
             norm = final.mode;
             eps = final.number;
             bias = final.inputs.size() == 3;
@@ -262,7 +268,7 @@ struct Composer {
             last = final.inputs[0];
         }
         if (ends.empty() || ends.back() != last) ends.push_back(last);
-        std::vector<detail::BlockBody> bodies;
+        std::vector<BlockBody> bodies;
         std::string overrides;
         int64_t heads = 1, kv = 1, dim = width;
         for (auto end : ends) {
@@ -286,15 +292,7 @@ struct Composer {
             R"("tie_embeddings":{},"final_logit_softcap":{},"layer_overrides":{{{}}}}})",
             vocab, width, ends.size(), limit, heads, kv, dim, norm, eps, bias ? R"(["norm"])" : "false", tied, cap,
             overrides);
-        auto program = detail::decoder_graph(ModelConfig::from_json(text), !tied, layout, bodies);
-        program.config = std::move(text);
-        for (const auto& [role, id] : roles) {
-            require(program.weights.at(role) == values[id].shape, "weight shape mismatch for " + role);
-            program.bindings.emplace(role, values[id].name);
-        }
-        if (std::ranges::all_of(program.bindings, [](const auto& kv) { return kv.first == kv.second; }))
-            program.bindings.clear();
-        return program;
+        return emit_program(graph, roles, ports, std::move(text), std::move(layout), std::move(bodies));
     }
 };
 

@@ -279,6 +279,7 @@ void reverse_ssa(mlir::ModuleOp module, ::tfi::detail::DecoderProgram& graph) {
         for (auto i : v.inputs) state.addOperands(values.at(i));
         result_type(rw, state, v.shape, v.integer, values.size());
         attributes(rw, state, v);
+        if (v.scaling) state.addAttribute("scaling", rw.getStringAttr(rotary_scaling(*v.scaling)));
         values.push_back(rw.create(state)->getResult(0));
     }
     mlir::OperationState outputs(module->getLoc(), OutputsOp::getOperationName());

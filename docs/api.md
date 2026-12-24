@@ -12,7 +12,8 @@ CMake 3.21+ defines the C++ targets and installation rules. The root Makefile
 configures CMake in `build/` and runs the generated Makefiles. Run these
 shortcuts from the repository root with a C++20 compiler. The default
 build includes the [offline compiler](#offline-compiler) and tests, which
-need the LLVM and MLIR development tools.
+need the LLVM and MLIR development tools. The native tests use Python 3.9+
+to generate MDL fixtures.
 
 To deploy existing programs without that toolchain, configure CMake with
 `-DTFI_BUILD_COMPILER=OFF` or run `make CMAKE_ARGS=-DTFI_BUILD_COMPILER=OFF`.
@@ -103,13 +104,15 @@ make -j4 build/tfi_compile
 export TFI_COMPILER="$PWD/build/tfi_compile"
 ```
 
-To save the embedded program separately, or compile an existing IndraNet
-checkpoint that contains only a configuration and weights, run
+To extract a checkpoint's embedded program and inspect its MLIR, run
 
 ```bash
 build/tfi_compile tiny.safetensors -o tiny.tfi --dump-mlir 2>tiny.mlir
 ```
 
+Extraction preserves the stored schedule. If the checkpoint contains only
+weights and configuration, supply [MDL source](mdl.md) with
+`--graph decoder.json` or pipe it to `--graph -`.
 The [program file](models.md#transformer-program-files) is `tiny.tfi`.
 The optional `--dump-mlir` prints the rewritten graph to standard error.
 The command above saves it in `tiny.mlir` for inspection. Keep the LLVM

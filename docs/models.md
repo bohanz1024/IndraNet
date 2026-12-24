@@ -54,10 +54,12 @@ contribute to resident memory as the model reads them.
 ## Transformer program files
 
 Every transformer needs a compiled program. New exports embed it in
-`tfi_program`. To use a checkpoint containing only configuration and weights,
-run `build/tfi_compile model.safetensors -o model.tfi` once. Keep both files
-together. `load` uses the matching file when the checkpoint has no embedded
-program. `load_program` and `--program` take precedence over either location.
+`tfi_program`. For a checkpoint with just configuration and weights, reuse
+a matching program or compile its [MDL definition](mdl.md) once with
+`build/tfi_compile model.safetensors --graph decoder.json -o model.tfi`.
+Keep both files together. `load` uses the matching file when the checkpoint
+has no embedded program. `load_program` and `--program` take precedence over
+either location.
 
 | File | Contents | Used by |
 |---|---|---|
@@ -110,17 +112,20 @@ Sparse autoencoders, transcoders and probes keep their own safetensors loaders.
 
 [MDL source](mdl.md) uses `"format": "tfi.mdl"` and belongs to the offline
 compiler. The runtime requires a compiled `tfi_program` or an external
-program. Decoder configuration in the program supplies dimensions and
-numerical attributes. A separate checkpoint `config` can serve as compiler
-input and as a compatibility check for an external program.
+program. The compiler derives the program's `config` from the MDL equations.
+For example, it records the actual MLP width even when training used a
+default width. Training settings such as dropout and weight initialization
+stay out of the program. A separate checkpoint `config` can supply the
+context limit and lets the compiler and loader check compatibility.
 
 ## Converting Hugging Face checkpoints
 
 Check the converter's [supported model types](../python/indranet_hf/README.md#supported-models)
 against `model_type` in the checkpoint's `config.json`. Local conversion
 needs NumPy and `tfi_compile` with `python/` on the import path. Hub downloads
-also need `huggingface_hub`. [Gemma 4 E4B text](mdl.md#gemma-4-e4b-text)
-uses the Python bindings to define its MDL graph. The first command only
+also need `huggingface_hub`. All converters, including
+[Gemma 4 E4B text](mdl.md#gemma-4-e4b-text), use the pure Python MDL frontend.
+The first command only
 prints the translated configuration. The second writes a complete checkpoint.
 
 ```bash

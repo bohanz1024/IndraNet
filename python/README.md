@@ -121,8 +121,10 @@ when the pattern has no hooks and attention logits have no softcap. Capturing
 ## Export for the engine
 
 [Build the offline compiler](../docs/api.md#offline-compiler) before exporting.
-`export_model` compiles the decoder schema and embeds the result in the file.
-Repeated exports with the same schema reuse the program within one process.
+`export_model` builds the [MDL definition](../docs/mdl.md) and embeds
+the compiled program in the file. Repeated exports in one process can
+reuse the same program across weight changes. Each export checks the
+parameter names and shapes.
 
 ```python
 from indranet.export import export_model

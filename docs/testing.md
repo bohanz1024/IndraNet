@@ -81,7 +81,9 @@
 ## Tests
 
 Run these commands from the repository root. The C++ suite needs a C++20
-toolchain, CMake 3.21 or newer and the [MLIR SDK](api.md#offline-compiler). The Python suite also needs Python 3.9+.
+toolchain, CMake 3.21 or newer, the [MLIR SDK](api.md#offline-compiler)
+and Python 3.9+. The native tests generate MDL fixtures with the same
+frontend as the exporters using only the Python standard library.
 
 ```bash
 make build/tfi_compile test
@@ -144,14 +146,16 @@ These tests inspect the rewritten MLIR, compare both loaders for FP32 and
 FP16 cached decoding and patching, and check that an incompatible checkpoint
 or illegal kernel fails. They also check that the compiler refuses to write
 over its input. Set `TFI_COMPILER` to the executable you want to test.
-The tests also reject configuration-only loads, check automatic lookup of a
+The tests also reject configuration-only compilation and loads, check automatic lookup of a
 matching `.tfi` and reuse it with different weights while the compiler is
 unavailable. CI builds the tool before running export and integration tests.
 
 The [MDL tests](../python/tests/test_mdl.py) compare compiled execution
 with PyTorch and direct loading. They check captured activations, K/V
 prefixes, patch effects and rejection of unsupported equations or invalid
-instructions. Mixed blocks check that changing a normalization or observing
+instructions. Export tests check that grouped projections, fused gates,
+normalization boundaries and attention gradients survive compilation.
+Mixed blocks check that changing a normalization or observing
 a new intermediate preserves the other block's projection groups. The
 tests compare stateless branches and a custom attention equation against
 PyTorch derivatives, check masked packed execution and reject unsafe

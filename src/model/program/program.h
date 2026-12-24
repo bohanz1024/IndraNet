@@ -32,13 +32,6 @@ struct ProgramValue {
     TensorOp tensor{};  // attributes of a primitive, empty for contracted regions
 };
 
-// Within a block, operand zero is the incoming residual. Each subsequent
-// index names a tensor instruction. The last result is the outgoing residual.
-struct BlockBody {
-    std::vector<ProgramValue> values;
-    std::map<std::string, Shape> weights;
-};
-
 struct LayerLayout {
     int64_t source = 0, pairs = 0;
     bool value_norm = false;
@@ -80,10 +73,6 @@ struct DecoderProgram {
     void check_layout(const DecoderProgram& embedded) const;
 };
 
-// Input to MLIR only. The logical graph has no kernels, lifetimes or reverse
-// instructions and cannot be bound to a model until lowered.
-DecoderProgram decoder_graph(const ModelConfig& cfg, bool separate_unembed, const DecoderLayout& layout = {},
-                             const std::vector<BlockBody>& bodies = {});
 Adjoint adjoint(const DecoderProgram& program, int64_t id);
 std::string program_json(const DecoderProgram& program);
 DecoderProgram parse_program(const std::string& text);

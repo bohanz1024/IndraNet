@@ -78,8 +78,28 @@ Shape infer(Value& v, const json::Value& attrs, const Graph& graph, Symbols& sym
         return v.shape;
     }
     for (size_t i = 0; i < n; ++i) {
-        const bool expected = (op == "embedding" && i == 0) || (op == "rope" && i == 1);
+        const bool expected = ((op == "embedding" || op == "sinusoidal") && i == 0) || (op == "rope" && i == 1);
         require(arg(i).integer == expected, "invalid operand dtype for " + op);
+    }
+    if (op == "residual") {
+        fields(attrs, {"parallel"});
+        arity(1);
+        require(shape(0).size() == 2 && v.name.ends_with(".hook_resid_pre"), "invalid residual entry");
+        v.mode = attrs.at("parallel").as_bool() ? "parallel" : "sequential";
+        return shape(0);
+    }
+    if (op == "sinusoidal") {
+        fields(attrs, {"width"});
+        arity(1);
+        const auto width = integer(attrs.at("width"));
+        require(shape(0).size() == 1 && width > 0, "invalid sinusoidal position vectors");
+        return {shape(0)[0], width};
+    }
+    if (op == "alibi") {
+        fields(attrs, {});
+        arity(1);
+        require(shape(0).size() == 3 && shape(0)[0] > 0, "ALiBi expects head-major scores");
+        return shape(0);
     }
     if (op == "scale" || op == "softcap" || op == "causal_mask") {
         const char* key = op == "scale" ? "factor" : op == "softcap" ? "cap" : "window";
@@ -104,7 +124,11 @@ Shape infer(Value& v, const json::Value& attrs, const Graph& graph, Symbols& sym
         v.start = integer(attrs.at("start"));
         v.stop = integer(attrs.at("stop"));
     } else if (op == "rope") {
-        fields(attrs, {"theta", "fraction"});
+        if (const auto* scaling = attrs.find("scaling")) {
+            fields(attrs, {"theta", "fraction", "scaling"});
+            object(*scaling);
+            v.scaling = RopeScaling::from_json(*scaling);
+        } else fields(attrs, {"theta", "fraction"});
         v.number = number(attrs.at("theta"));
         v.fraction = number(attrs.at("fraction"));
     } else fields(attrs, {});

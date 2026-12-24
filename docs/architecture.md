@@ -5,7 +5,7 @@
 The `tfi` library has seven layers. The [CLI](../tools/indra.cpp) and
 [Python bindings](../python/tfi/_tfi.cpp) call the public API in `include/tfi/`.
 The [offline compiler](../compiler/) lowers [MDL](#model-description-language)
-or a decoder schema through MLIR into [one decoder program](#transformer-programs).
+through MLIR into [one decoder program](#transformer-programs).
 The runtime requires that program. LLVM and MLIR stay in the compiler and
 the tests that compile their own models.
 
@@ -126,7 +126,9 @@ checks the surrounding uses and observations so a rewrite cannot hide a
 requested result. Hook callbacks and captures stay in the runtime.
 
 ```text
-             MDL or decoder schema
+       PyTorch, Hugging Face or custom code
+                     ↓
+                    MDL
                      ↓
                     MLIR
                ┌─────┴─────┐
@@ -149,8 +151,9 @@ recompile a model to change a prompt, hook or batch.
 
 ### Forward and reverse programs
 
-The [decoder builder](../src/model/program/frontend.cpp) assigns each
-value an index, a layer, a role, operands and a type. Query rows and visible
+The [compiler](../compiler/emit.cpp) uses the matched MDL values and
+parameter bindings to assign each instruction an index, a layer, a role,
+operands and a type. Query rows and visible
 keys have distinct dynamic dimensions. Each block has a residual entry
 and either a pair of K/V result indices or no persistent state. A shared
 reader points to its producer's pair.
@@ -172,11 +175,14 @@ it reads and the inputs receiving gradient contributions. Typed sums combine
 multiple contributions, including those from shared K/V readers. The
 compiler exports the resulting instructions and the last read of each save.
 
-The exporters pass a decoder definition or a weight schema to `tfi_compile`
-and embed the resulting forward and backward instructions in `tfi_program`.
-The schema contains configuration and shapes. The compiler never needs the
-tensor values. The exporters reuse the compiled result for repeated exports
-with the same schema in one process.
+PyTorch and Hugging Face exporters use the [standard decoder](../python/indranet_compiler/decoder.py)
+or the [Gemma text decoder](../python/indranet_hf/gemma4.py) to express
+the equations in MDL. The [export helper](../python/indranet_compiler/__init__.py)
+checks the parameter names and shapes on each export. It sends MDL to
+`tfi_compile` and embeds the forward and backward instructions in
+`tfi_program`. Exports in one process reuse the result for the same
+compiler path, MDL source and context limit. Weight values stay out of
+the compiler.
 
 `TransformerModel::load` reads that program or, when absent, a sibling
 [program file](models.md#transformer-program-files) with the same stem.
@@ -186,9 +192,10 @@ configuration and never generates a schedule. See the [API example](api.md#offli
 
 ### From program to execution
 
-The [verifier](../src/model/program/program.cpp) checks resolved configuration,
-weights, dependencies, entry points, K/V outputs, legal kernels, reverse
-instructions and lifetimes. [Binding](../src/model/transformer/binding.cpp)
+The [graph verifier](../src/model/program/verify.cpp) checks resolved
+configuration, weights, dependencies, entry points and K/V outputs.
+The [schedule verifier](../src/model/program/program.cpp) checks legal
+kernels, reverse instructions and lifetimes. [Binding](../src/model/transformer/binding.cpp)
 turns the two schedules into forward and backward steps over small sets
 of reusable tensor slots. It maps roles to hook names and determines
 which activations the backward pass must save.

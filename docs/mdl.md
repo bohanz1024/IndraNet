@@ -2,10 +2,12 @@
 
 [Back to the README](../README.md) · [Architecture](architecture.md#model-description-language) · [File format](models.md#transformer-program-files)
 
-MDL describes a causal decoder with tensor operations. Use it to express a
-decoder whose projections, normalizations, residual paths or attention state
-need an explicit definition. Use `tfi.TransformerModel.load` with a compiled
-decoder embedded in the checkpoint or saved alongside it as a `.tfi` file.
+MDL describes a causal decoder with tensor operations. All transformer
+exports use this frontend, including the [standard decoder](../python/indranet_compiler/decoder.py)
+and [Gemma 4 E4B text](../python/indranet_hf/gemma4.py). The compiler
+accepts the resulting MDL source. Use `tfi.TransformerModel.load` with
+the compiled program embedded in the checkpoint or saved alongside it as
+a `.tfi` file.
 
 ## Compile a decoder
 
@@ -37,6 +39,15 @@ model = tfi.TransformerModel.load_program("example.safetensors", "example.tfi")
 direct = tfi.TransformerModel.load("example.safetensors")
 tokens = [1, 7, 7, 2, 1]
 np.testing.assert_array_equal(model.forward(tokens), direct.forward(tokens))
+```
+
+To inspect the exact definition the PyTorch exporter used for this model,
+run the following with the same `cfg`.
+
+```python
+from indranet_compiler import decoder as standard_decoder
+definition = standard_decoder(cfg.to_dict())
+print(definition.parameters())
 ```
 
 `definition.text` holds the MDL source. `compile` returns the compiled JSON.
@@ -117,12 +128,20 @@ metric, grads = tfi.metric_gradients(branch, tokens, -1, 7, 3, names=["branch0"]
 | Tensor layout | `identity`, `reshape`, `transpose`, `slice`, `concat` |
 | Projections | `linear`, `matmul` or `@` |
 | Normalization and reduction | `normalize`, `softmax`, `mean`, `sum` |
-| Sequence operations | `embedding`, `rope`, `causal_mask`, `state` |
+| Sequence operations | `embedding`, `sinusoidal`, `rope`, `alibi`, `causal_mask`, `state` |
+| Block boundaries | `residual`, `block` |
 
 `mean` and `sum` remove one static axis. Use `reshape` to restore a
 singleton axis for broadcasting. Tensor arithmetic follows trailing-axis
 broadcasting. A numeric factor works with multiplication or division by
 a scalar. Linear and normalization weights must be parameters.
+
+The standard decoder uses `mdl.sinusoidal(positions, width)` for fixed
+input positions, `mdl.rope(x, positions, scaling=...)` for scaled rotary
+embeddings and `mdl.alibi(scores)` for a linear attention bias. These
+forms require a recognized decoder or attention block. A named
+`mdl.residual(x, parallel=True)` marks parallel branches at a block
+entry, including attention-only layers where the MLP branch is absent.
 
 A new block can combine these operations without a new C++ model class.
 The compiler keeps recognized regions optimized. It can also lower a

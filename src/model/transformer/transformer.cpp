@@ -330,8 +330,8 @@ TransformerModel TransformerModel::load_weights(const std::string& path, const s
         std::ifstream in(source, std::ios::binary);
         if (!in) {
             if (!file.empty()) throw std::runtime_error("cannot open " + source);
-            throw std::runtime_error("missing compiled transformer program for " + path + ". Run tfi_compile " + path +
-                                     " -o " + source);
+            throw std::runtime_error("missing compiled transformer program for " + path + ". Supply " + source +
+                                     " or compile with tfi_compile " + path + " --graph MODEL.json -o " + source);
         }
         program = detail::parse_program(std::string(std::istreambuf_iterator<char>(in), {}));
         if (embedded != st.metadata.end()) {

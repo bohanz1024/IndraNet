@@ -105,12 +105,12 @@ struct HalfTolerance {
     ~HalfTolerance() { g_half_tol = prev; }
 };
 
-// All synthetic models have real MLIR schedules. The runtime only verifies
-// and binds them, exactly as it does for a file produced by tfi_compile.
+// Compile synthetic models through the same MDL and MLIR pipeline as the CLI.
+detail::DecoderProgram fixture_program(const std::string& name, int64_t limit);
+detail::DecoderProgram fixture_program(const ModelConfig& cfg);
 inline TransformerModel compiled_model(const ModelConfig& cfg, std::map<std::string, Tensor> tensors,
                                        WeightFormat format = WeightFormat::fp32) {
-    auto program = detail::decoder_graph(cfg, tensors.contains("unembed.weight"));
-    compiler::lower(program, cfg, false);
+    auto program = fixture_program(cfg);
     std::map<std::string, Weight> weights;
     for (auto& [name, tensor] : tensors) weights.emplace(name, detail::make_weight(std::move(tensor), format));
     return program.bind(cfg, std::move(weights), format);
@@ -456,9 +456,7 @@ inline void write_safetensors(const std::string& path, const std::string& cfg_js
                               const std::function<std::string(const std::string&)>& dtype, bool aligned = false) {
     constexpr size_t kAlign = 16384;
     const auto cfg = ModelConfig::from_json(cfg_json);
-    auto program = detail::decoder_graph(cfg, tensors.contains("unembed.weight"));
-    program.config = cfg_json;
-    compiler::lower(program, cfg, false);
+    const auto program = fixture_program(cfg);
     std::string header = R"({"__metadata__":{"tfi_program":)" + json::quote(detail::program_json(program)) + "}", data;
     int pads = 0;
     for (const auto& [name, t] : tensors) {

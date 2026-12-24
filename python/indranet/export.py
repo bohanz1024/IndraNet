@@ -22,7 +22,7 @@ from typing import Dict, List, Optional, Sequence, Union
 import torch
 from torch import Tensor
 
-from indranet_compiler import compile_program
+from indranet_compiler import compile_program, decoder
 
 from .model import DecoderLM
 
@@ -103,7 +103,8 @@ def export_model(model: DecoderLM, path: Union[str, Path], vocab: Optional[Seque
     meta = dict(metadata or {})
     if "config" in meta or "tfi_program" in meta:
         raise ValueError("config and tfi_program are reserved model metadata")
-    program = compile_program(model.cfg.to_dict(), {name: list(t.shape) for name, t in state.items()})
+    program = compile_program(decoder(model.cfg.to_dict()), model.cfg.max_seq_len,
+                              {name: t.shape for name, t in state.items()})
     meta.update({"format": "indranet", "format_version": FORMAT_VERSION, "tfi_program": program})
     if vocab is not None:
         meta["vocab"] = json.dumps(list(vocab))

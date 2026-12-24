@@ -14,17 +14,13 @@ static void check_metadata(const SafeTensors& header) {
         throw std::invalid_argument("checkpoint has both a decoder config and a compiled program");
 }
 
-CheckpointSchema inspect_checkpoint(const std::string& path) {
-    CheckpointSchema schema;
-    const auto header = load_safetensors(path, {}, [&](const std::string& key, const RawTensor& raw) {
-        if (!schema.weights.emplace(key, raw.shape).second) throw std::runtime_error("duplicate weight " + key);
+SafeTensors inspect_checkpoint(const std::string& path, std::map<std::string, Shape>& shapes) {
+    auto header = load_safetensors(path, {}, [&](const std::string& key, const RawTensor& raw) {
+        if (!shapes.emplace(key, raw.shape).second) throw std::runtime_error("duplicate weight " + key);
         return true;
     });
     check_metadata(header);
-    schema.integer_weights = !header.int_tensors.empty();
-    if (header.metadata.contains("config")) schema.config = header.metadata.at("config");
-    if (header.metadata.contains("tfi_program")) schema.program = header.metadata.at("tfi_program");
-    return schema;
+    return header;
 }
 
 // One weight in `format`: with fp16, 2-D weights whose values fit become half precision.

@@ -10,7 +10,7 @@ add_custom_target(tfi_ops DEPENDS ${TABLEGEN_OUTPUT})
 
 # Tests generate their fixtures with the same MLIR lowering as the CLI.
 # Neither the runtime library nor its consumers link this target.
-add_library(tfi_compiler STATIC mdl.cpp compose.cpp recognition.cpp lowering.cpp)
+add_library(tfi_compiler STATIC mdl.cpp compose.cpp emit.cpp recognition.cpp lowering.cpp)
 add_dependencies(tfi_compiler tfi_ops)
 target_include_directories(tfi_compiler PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} PRIVATE ../src)
 target_include_directories(tfi_compiler SYSTEM PRIVATE ${CMAKE_CURRENT_BINARY_DIR})

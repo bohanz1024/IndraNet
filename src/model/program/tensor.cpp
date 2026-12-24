@@ -153,7 +153,7 @@ Shape tensor_shape(const TensorOp& v, const std::vector<Shape>& args, const Shap
         require(args[0].size() == 3 && args[0].back() > 0 && args[1] == Shape{args[0][1]}, "invalid rotary operands");
         require(float(v.number) > 0 && v.fraction > 0 && v.fraction <= 1, "invalid RoPE settings");
         const auto rot = static_cast<int64_t>(args[0].back() * v.fraction);
-        require(rot > 0 && rot % 2 == 0, "invalid rotary width");
+        require(rot >= 2, "invalid rotary width");
         return args[0];
     }
     throw std::invalid_argument("unknown tensor instruction " + op);

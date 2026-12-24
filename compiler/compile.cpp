@@ -1,4 +1,4 @@
-// Compile a decoder definition or a checkpoint header without reading tensor values.
+// Compile MDL or extract a verified program without reading checkpoint tensor values.
 #include <charconv>
 #include <filesystem>
 #include <fstream>
@@ -17,67 +17,51 @@ namespace {
 
 using namespace tfi;
 
-// Exporters know the shapes before writing a potentially multi-GB file.
-// Run the same MLIR pipeline and weight checks used for checkpoint headers.
-detail::CheckpointSchema read_schema(std::istream& in) {
-    const auto root = json::parse({std::istreambuf_iterator<char>(in), {}});
-    detail::CheckpointSchema schema;
-    schema.config = root.at("config").as_string();
-    const auto& weights = root.at("weights");
-    if (!weights.is_object()) throw std::invalid_argument("expected a weight table");
-    for (size_t i = 0; i < weights.keys.size(); ++i) {
-        const auto& dims = weights.values[i];
-        if (!dims.is_array()) throw std::invalid_argument("expected a weight shape");
-        Shape shape;
-        for (const auto& d : dims.array) shape.push_back(d.as_int());
-        if (!schema.weights.emplace(weights.keys[i], std::move(shape)).second)
-            throw std::invalid_argument("duplicate weight " + weights.keys[i]);
-    }
-    return schema;
-}
-
-std::string compile(const std::string& path, const std::string& source, int64_t limit, bool dump, bool from_stdin) {
-    detail::CheckpointSchema schema;
-    if (from_stdin) schema = read_schema(std::cin);
-    else if (!path.empty()) schema = detail::inspect_checkpoint(path);
+std::string compile(const std::string& path, const std::string& source, int64_t limit, bool dump) {
+    std::map<std::string, Shape> shapes;
+    const auto header = path.empty() ? SafeTensors{} : detail::inspect_checkpoint(path, shapes);
+    const auto embedded = header.metadata.find("tfi_program");
+    const auto config = header.metadata.find("config");
     detail::DecoderProgram program;
     ModelConfig cfg;
-    if (!schema.program.empty()) {
-        program = detail::parse_program(schema.program);
+    if (embedded != header.metadata.end()) {
+        program = detail::parse_program(embedded->second);
         cfg = ModelConfig::from_json(program.config);
         detail::verify_program(program, cfg, program.weights.contains("unembed.weight"));
-    } else if (!schema.config.empty()) {
-        cfg = ModelConfig::from_json(schema.config);
     }
     if (!source.empty()) {
-        std::ifstream file(source);
-        if (!file) throw std::runtime_error("cannot open MDL source " + source);
-        auto graph = compiler::parse_mdl(json::parse({std::istreambuf_iterator<char>(file), {}}));
+        if (config != header.metadata.end()) cfg = ModelConfig::from_json(config->second);
+        std::ifstream file;
+        if (source != "-") {
+            file.open(source);
+            if (!file) throw std::runtime_error("cannot open MDL source " + source);
+        }
+        std::istream& in = source == "-" ? std::cin : file;
+        auto graph = compiler::parse_mdl(json::parse({std::istreambuf_iterator<char>(in), {}}));
         auto decoder = compiler::lower_mdl(std::move(graph), limit ? limit : cfg.max_seq_len, dump);
-        if (!schema.program.empty()) decoder.check_layout(program);
-        if (!schema.config.empty() || !schema.program.empty()) decoder.check_config(cfg);
+        if (embedded != header.metadata.end()) decoder.check_layout(program);
+        if (config != header.metadata.end() || embedded != header.metadata.end()) decoder.check_config(cfg);
         cfg = ModelConfig::from_json(decoder.config);
         program = std::move(decoder);
-    } else if (schema.program.empty()) {
-        if (schema.config.empty()) throw std::runtime_error("expected a decoder checkpoint or --graph MDL.json");
-        program = detail::decoder_graph(cfg, schema.weights.contains("unembed.weight"));
-        program.config = schema.config;
+    } else if (embedded == header.metadata.end()) {
+        throw std::runtime_error("no embedded transformer program. Supply --graph MDL.json");
     }
-    if (from_stdin || !path.empty()) {
-        if ((from_stdin || !source.empty()) &&
-            (schema.integer_weights || schema.weights.size() != program.weights.size()))
+    if (!path.empty()) {
+        if (!header.int_tensors.empty() || shapes.size() != program.weights.size())
             throw std::invalid_argument("transformer parameter count mismatch");
         detail::verify_weights(program, [&](const std::string& key) -> const Shape* {
             auto binding = program.bindings.find(key);
-            auto it = schema.weights.find(binding == program.bindings.end() ? key : binding->second);
-            return it == schema.weights.end() ? nullptr : &it->second;
+            auto it = shapes.find(binding == program.bindings.end() ? key : binding->second);
+            return it == shapes.end() ? nullptr : &it->second;
         });
     }
-    // A compiled checkpoint is already reusable. Preserve its exact schedule
-    // unless the caller supplied a new definition or requested the MLIR dump.
-    if (schema.program.empty() || !source.empty() || dump) {
+    // Extraction preserves the verified schedule, even when inspecting MLIR.
+    if (!source.empty()) {
         compiler::lower(program, cfg, dump);
         detail::verify_program(program, cfg, program.weights.contains("unembed.weight"));
+    } else if (dump) {
+        auto inspection = program;
+        compiler::lower(inspection, cfg, true);
     }
     return detail::program_json(program);
 }
@@ -87,17 +71,15 @@ std::string compile(const std::string& path, const std::string& source, int64_t 
 int main(int argc, char** argv) {
     std::string checkpoint, source, output;
     int64_t limit = 0;
-    bool dump = false, from_stdin = false;
+    bool dump = false;
     auto usage = [] {
-        std::cerr
-            << "usage: tfi_compile [MODEL.safetensors | --schema] [--graph MDL.json] [--max-seq-len N] -o MODEL.tfi "
-               "[--dump-mlir]\n";
+        std::cerr << "usage: tfi_compile [MODEL.safetensors] [--graph MDL.json] [--max-seq-len N] -o MODEL.tfi "
+                     "[--dump-mlir]\n";
         return 2;
     };
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg(argv[i]);
         if (arg == "--dump-mlir" && !dump) dump = true;
-        else if (arg == "--schema" && !from_stdin) from_stdin = true;
         else if (arg == "--graph" && source.empty() && i + 1 < argc) source = argv[++i];
         else if (arg == "-o" && output.empty() && i + 1 < argc) output = argv[++i];
         else if (arg == "--max-seq-len" && !limit && i + 1 < argc) {
@@ -107,14 +89,13 @@ int main(int argc, char** argv) {
         } else if (checkpoint.empty() && !arg.starts_with('-')) checkpoint = arg;
         else return usage();
     }
-    if (output.empty() || (from_stdin && (!checkpoint.empty() || !source.empty())) ||
-        (source.empty() && ((!from_stdin && checkpoint.empty()) || limit)))
-        return usage();
+    if (output.empty() || (source.empty() && (checkpoint.empty() || limit))) return usage();
     try {
         for (const auto& input : {checkpoint, source})
-            if (!input.empty() && std::filesystem::exists(output) && std::filesystem::equivalent(input, output))
+            if (!input.empty() && input != "-" && std::filesystem::exists(output) &&
+                std::filesystem::equivalent(input, output))
                 throw std::runtime_error("output would overwrite an input");
-        const auto text = compile(checkpoint, source, limit, dump, from_stdin);
+        const auto text = compile(checkpoint, source, limit, dump);
         auto err = llvm::writeToOutput(output, [&](llvm::raw_ostream& out) {
             out << text << '\n';
             return llvm::Error::success();

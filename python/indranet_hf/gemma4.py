@@ -1,7 +1,8 @@
 """The Gemma 4 E4B text decoder. All tensor operations are standard MDL."""
 from __future__ import annotations
 
-from tfi import mdl
+from indranet_compiler import mdl
+from indranet_compiler.decoder import attention
 
 
 def _rotate(x, positions, theta, fraction):
@@ -14,23 +15,6 @@ def _rotate(x, positions, theta, fraction):
         return rotated
     return mdl.concat(mdl.slice(rotated, -1, 0, count), mdl.slice(x, -1, count, half),
                       mdl.slice(rotated, -1, half, half + count), mdl.slice(x, -1, half + count, 2 * half), axis=-1)
-
-
-def _attention(q, k, v, window, site):
-    # Keep grouped query heads together. Broadcast the KV group axis instead
-    # of expanding every stored key and value to the query head count.
-    heads, rows, width = q.shape
-    kv, keys, _ = k.shape
-    groups = heads // kv
-    q = mdl.reshape(q, (kv, groups, rows, width))
-    k = mdl.reshape(k, (kv, 1, keys, width))
-    v = mdl.reshape(v, (kv, 1, keys, width))
-    scores = mdl.reshape(q @ mdl.transpose(k, (0, 1, 3, 2)), (heads, rows, keys))
-    # Gemma 4 normalizes Q and K and uses a score multiplier of 1.
-    pattern = mdl.softmax(mdl.causal_mask(scores, window=window)).named(site + "hook_pattern")
-    z = mdl.reshape(pattern, (kv, groups, rows, keys)) @ v
-    z = mdl.transpose(mdl.reshape(z, (heads, rows, width)), (1, 0, 2)).named(site + "hook_z")
-    return mdl.reshape(z, (rows, heads * width))
 
 
 @mdl.model
@@ -84,7 +68,7 @@ def decoder(c):
             shared[kind] = (append(k.named(hook + "hook_k"), hook + "k"),
                             append(v.named(hook + "hook_v"), hook + "v"))
         k, v = shared[kind]
-        z = _attention(q, k, v, window, hook)
+        z = attention(q, k, v, site=hook, scale=1, window=window)
         h = norm(project(z, attn + "o_proj", width), layer + "post_attention_layernorm")
         x = (x + h.named(site + "hook_attn_out")).named(site + "hook_resid_mid")
 

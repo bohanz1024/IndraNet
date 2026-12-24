@@ -331,6 +331,97 @@ class NeoX:
         return outs
 
 
+class Gemma4Text:
+    """E4B's dense causal text stack, from a full or text-only checkpoint."""
+
+    def config(self, hf: dict) -> dict:
+        c = hf.get("text_config") if hf.get("model_type") == "gemma4" else hf
+        if not isinstance(c, dict) or c.get("model_type") != "gemma4_text":
+            raise Unsupported("Gemma 4 needs a gemma4_text configuration")
+        for flag in ("attention_bias", "attention_k_eq_v", "enable_moe_block", "use_double_wide_mlp"):
+            if c.get(flag):
+                raise Unsupported(f"Gemma 4 E4B text does not support {flag}")
+        if (c.get("use_bidirectional_attention") not in (None, "vision") or
+                not c.get("tie_word_embeddings", True) or not hf.get("tie_word_embeddings", True) or
+                c.get("hidden_activation") != "gelu_pytorch_tanh"):
+            raise Unsupported("expected a causal Gemma 4 text model with tied embeddings and tanh GELU")
+
+        def size(key):
+            n = c.get(key)
+            if type(n) is not int or n <= 0:
+                raise Unsupported(f"Gemma 4 requires a positive {key}")
+            return n
+
+        layers, heads, kv = size("num_hidden_layers"), size("num_attention_heads"), size("num_key_value_heads")
+        if heads % kv or size("vocab_size_per_layer_input") != size("vocab_size"):
+            raise Unsupported("invalid Gemma 4 grouped heads or per-layer vocabulary")
+        kinds, shared = c.get("layer_types"), c.get("num_kv_shared_layers")
+        if (not isinstance(kinds, list) or len(kinds) != layers or not all(isinstance(k, str) for k in kinds)
+                or kinds[-1] != "full_attention"
+                or set(kinds) != {"sliding_attention", "full_attention"}):
+            raise Unsupported("invalid Gemma 4 layer_types")
+        if type(shared) is not int or not 0 <= shared < layers or set(kinds[:layers - shared]) != set(kinds):
+            raise Unsupported("each shared attention type needs a KV producer")
+        # Newer Transformers saves global head widths as per-layer overrides.
+        overrides = c.get("per_layer_config", {})
+        ropes = c.get("rope_parameters")
+        if not isinstance(overrides, dict) or not isinstance(ropes, dict):
+            raise Unsupported("expected Gemma 4 per-layer settings and RoPE parameters")
+        attention = {}
+        for i, kind in enumerate(kinds):
+            override = overrides.get(str(i), overrides.get(i, {}))
+            if not isinstance(override, dict) or set(override) - {"head_dim"}:
+                raise Unsupported(f"unsupported Gemma 4 layer override at {i}")
+            local = kind == "sliding_attention"
+            dim = override.get("head_dim", size("head_dim") if local else c.get("global_head_dim"))
+            rope = ropes.get(kind)
+            if (not isinstance(rope, dict) or rope.get("rope_type") != ("default" if local else "proportional")
+                    or rope.get("factor", 1) != 1 or not isinstance(rope.get("rope_theta"), (int, float))
+                    or rope["rope_theta"] <= 0):
+                raise Unsupported(f"unsupported Gemma 4 RoPE for {kind}")
+            fraction = rope.get("partial_rotary_factor", 1.0)
+            if (type(dim) is not int or dim <= 0 or dim % 2 or not isinstance(fraction, (int, float))
+                    or not 0 < fraction <= 1
+                    or int(dim * fraction / 2) == 0 or (local and fraction != 1)):
+                raise Unsupported(f"invalid head width or rotary fraction for {kind}")
+            spec = (dim, rope["rope_theta"], fraction, size("sliding_window") if local else 0)
+            if attention.setdefault(kind, spec) != spec:
+                raise Unsupported(f"inconsistent head dimensions for {kind}")
+        return dict(n_layers=layers, n_heads=heads, n_kv_heads=kv, d_model=size("hidden_size"),
+                    d_mlp=size("intermediate_size"), vocab_size=size("vocab_size"), tie_embeddings=True,
+                    layer_types=kinds, first_shared=layers - shared, attention=attention,
+                    per_layer_width=size("hidden_size_per_layer_input"), norm_eps=c.get("rms_norm_eps", 1e-6),
+                    max_seq_len=size("max_position_embeddings"), final_logit_softcap=c.get("final_logit_softcapping"))
+
+    def plan(self, cfg, shards, multimodal):
+        # Use the graph's parameter declarations as the conversion schema.
+        from .gemma4 import decoder
+        program = decoder(cfg)
+        names = set(shards.names())
+        prefix = find_prefix(names, "embed_tokens.weight")
+        outs = {}
+        for v in json.loads(program.text)["values"]:
+            if v["op"] != "param":
+                continue
+            source = prefix + v["name"]
+            if source not in names:
+                raise Unsupported(f"missing Gemma 4 text weight {source}")
+            if shards.shape(source) != tuple(v["shape"]):
+                raise Unsupported(f"{source} has shape {shards.shape(source)}, expected {v['shape']}")
+            outs[v["name"]] = Out(source)
+
+        # Some releases serialize unused K/V parameters even on reuse layers.
+        # Ignore only those names and the known non-text towers and adapters.
+        ignored = set()
+        if multimodal:
+            ignored.update(k for k in names if k.startswith(("model.audio_tower.", "model.vision_tower.",
+                                                            "model.embed_audio.", "model.embed_vision.")))
+        for i in range(cfg["first_shared"], cfg["n_layers"]):
+            for key in ("k_proj", "v_proj", "k_norm"):
+                ignored.add(f"{prefix}layers.{i}.self_attn.{key}.weight")
+        return outs, ignored, program.text
+
+
 FAMILIES = {
     "llama": LlamaStyle(),
     "mistral": LlamaStyle(windows="all"),
@@ -340,6 +431,8 @@ FAMILIES = {
     "gemma": LlamaStyle(gemma=1, tie=True),
     "gemma2": LlamaStyle(windows="gemma2", gemma=2, tie=True),
     "gemma3_text": LlamaStyle(windows="gemma3", gemma=3, qk_norm=True, tie=True),
+    "gemma4": Gemma4Text(),
+    "gemma4_text": Gemma4Text(),
     "gpt2": GPT2(),
     "gpt_neox": NeoX(),
 }

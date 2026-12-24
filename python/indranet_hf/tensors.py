@@ -20,6 +20,7 @@ NUMPY = {"F32": np.float32, "F16": np.float16, "BF16": np.uint16, "F64": np.floa
 ALIGN = 16384
 PADDING = "__padding"  # prefix of the filler tensors that keep the data free of holes, as safetensors requires
 FP16_MAX = 65504.0
+CAST_ELEMENTS = 1 << 24  # bound the fp32 scratch space even for multi-GB embedding tables
 
 
 class Shards:
@@ -83,6 +84,15 @@ def cast(a: np.ndarray, dtype: str, target: str) -> Optional[np.ndarray]:
     outside fp16's range, or rounding to bf16's infinity)."""
     if dtype == target:
         return a
+    if a.ndim == 2 and a.shape[0] > 1 and a.size > CAST_ELEMENTS:
+        step = max(1, CAST_ELEMENTS // a.shape[1])
+        result = np.empty(a.shape, dtype=NUMPY[target])
+        for start in range(0, len(a), step):
+            block = cast(a[start:start + step], dtype, target)
+            if block is None:
+                return None
+            result[start:start + step] = block
+        return result
     if target == "F32":
         return to_f32(a, dtype)
     if target == "BF16" and dtype == "F64":
@@ -139,7 +149,8 @@ def write(path: Path, tensors: Dict[str, Tuple[str, Tuple[int, ...], "callable"]
                 a = np.ascontiguousarray(produce(), dtype=NUMPY[dtype])
                 if a.shape != tuple(shape):
                     raise AssertionError(f"{name}: produced shape {a.shape}, planned {tuple(shape)}")
-                f.write(a.tobytes())
+                f.write(a)
+                del a
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, path)

@@ -41,6 +41,14 @@ def test_bf16_rounding_matches_torch():
     assert np.array_equal(tensors.bf16_to_f32(ours), x.bfloat16().float().numpy())
 
 
+def test_large_embedding_cast(monkeypatch):
+    monkeypatch.setattr(tensors, "CAST_ELEMENTS", 20)
+    x = tensors.f32_to_bf16(np.arange(90, dtype=np.float32).reshape(10, 9))
+    np.testing.assert_array_equal(tensors.cast(x, "BF16", "F16"), tensors.bf16_to_f32(x).astype(np.float16))
+    x[-1, -1] = 0x7F80
+    assert tensors.cast(x, "BF16", "F16") is None
+
+
 def test_cast_refuses_values_that_dont_fit():
     big = np.array([[70000.0, 1.0]], np.float32)
     assert tensors.cast(big, "F32", "F16") is None

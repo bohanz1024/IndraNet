@@ -7,6 +7,7 @@
 #include <string>
 
 #include "backend/backend_impl.h"
+#include "core/gemm.h"
 #include "support/settings.h"
 
 namespace tfi {
@@ -33,6 +34,25 @@ bool gpu_attention_tensor_on() { return g_attn_tensor.load(); }
 void set_gpu_half_outputs(bool on) { g_half_outputs = on; }
 bool gpu_half_outputs_on() { return g_half_outputs.load(); }
 
+// Keep the established kernel unless a comparable causal measurement
+// beats it by a clear margin. Actual pipeline availability is checked by
+// the backend. A timing can suppress a variant, never enable one.
+AttentionVariant attention_variant(const Calibration& p, const Gpu::Seq::AttnShape& a, bool half, bool backward) {
+    using enum AttentionVariant;
+    if (!a.single_sequence || !a.blocks || a.Tp || a.window || a.cap || a.has_slopes || a.half_prefix ||
+        a.D > 128 || a.D % 8 || a.block_rows % 16) return automatic;
+    const auto* t = p.sample(a.D, a.rows, a.H, a.Hkv, half);
+    if (!t || Gpu::Seq::attn_block_rows(t->rows) != a.block_rows) return automatic;
+    if (backward) {
+        if (!t->backward_us || !t->tensor_backward_us) return automatic;
+        return t->backward_us < .95 * t->tensor_backward_us ? row : tensor;
+    }
+    const auto baseline = t->tensor_us ? t->tensor_us : t->tiled_us;
+    if (t->row_us && t->row_us < .95 * baseline && (!t->tiled_us || t->row_us < t->tiled_us)) return row;
+    if (t->tiled_us && t->tiled_us < .95 * baseline) return tiled;
+    return automatic;
+}
+
 void count_split(int64_t chunks) {
     ++g_split_dispatches;
     g_split_chunks += chunks;
@@ -51,14 +71,30 @@ namespace {
 struct Built {
     const char* name;
     std::unique_ptr<Gpu> (*make)();
+    DeviceProbe probe;
 };
 constexpr Built kBuilt[] = {
 #ifdef TFI_WITH_METAL
-    {"metal", &make_metal_gpu},
+    {"metal", &make_metal_gpu, &probe_metal},
 #endif
-    {nullptr, nullptr},  // the end (and an array that is never empty)
+    {nullptr, nullptr, nullptr},  // the end (and an array that is never empty)
 };
 }  // namespace
+
+Gpu::Caps Gpu::discover() {
+    const char* env = std::getenv("TFI_BACKEND");
+    for (const auto& b : kBuilt) {
+        if (!b.name || (env && *env && std::string_view(env) != b.name)) continue;
+        auto caps = b.probe();
+        if (*caps.name) return caps;
+    }
+    return {};
+}
+
+namespace {
+[[maybe_unused]] const auto registered =
+    (register_device_probe(&Gpu::discover, gemm_prefers_batches() ? "blas" : "portable"), true);
+}
 
 std::unique_ptr<Gpu> Gpu::create() {
     const char* env = std::getenv("TFI_BACKEND");

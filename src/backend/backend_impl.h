@@ -43,11 +43,15 @@ struct Gpu::BatchBackend {
 // The settings backends read (set_gpu_attention_tensor, set_gpu_half_outputs).
 bool gpu_attention_tensor_on();
 bool gpu_half_outputs_on();
+enum class AttentionVariant { automatic, row, tiled, tensor };
+AttentionVariant attention_variant(const Calibration& p, const Gpu::Seq::AttnShape& shape, bool half, bool backward);
+
 // The counters behind Seq::split_counts and Seq::half_output_counts.
 void count_split(int64_t chunks);
 void count_half_output(bool f32_skipped);
 
 // The backends built into the library, each made by its own file; null when it has no device.
+Gpu::Caps probe_metal();
 std::unique_ptr<Gpu> make_metal_gpu();  // backend/metal/metal.mm (macOS)
 
 }  // namespace detail

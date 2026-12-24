@@ -12,7 +12,7 @@
 // every model, precision and workload, is at least --min-gain (3%) faster and no workload is more than 5% slower.
 // Otherwise the current value stays.
 //
-// What it writes. Only values that differ from the defaults, plus an "about" record (date, machine, models, and the
+// What it writes. Overrides of the current defaults, plus an "about" record (date, machine, models, and the
 // keys the tuner set). A key in the file that the tuner did not set is a hand-set value: it is kept, and not tuned,
 // unless --overwrite. --from-defaults starts from the defaults instead of the user's file (for a preset, with --out).
 #include <fcntl.h>
@@ -41,12 +41,12 @@
 #include <utility>
 #include <vector>
 
-#ifdef __APPLE__
-#include <sys/sysctl.h>
-#endif
+#include "support/hardware.h"
 
 #include "tfi/json.h"
 #include "tfi/settings.h"
+
+int hardware_command(const std::vector<std::string>& args);
 
 extern char** environ;
 
@@ -142,14 +142,6 @@ std::string user_file() {
     throw std::runtime_error("neither XDG_CONFIG_HOME nor HOME is set: give --out");
 }
 
-std::string machine_name() {
-#ifdef __APPLE__
-    char buf[256] = {};
-    size_t n = sizeof buf - 1;
-    if (sysctlbyname("machdep.cpu.brand_string", buf, &n, nullptr, 0) == 0) return buf;
-#endif
-    return "unknown";
-}
 
 std::string today() {
     const std::time_t t = std::time(nullptr);
@@ -280,7 +272,9 @@ struct Options {
 };
 
 const char* kUsage =
-    "usage: tfi_tune MODEL... [--fp16] [--fp32] [--knobs a,b] [--quick] [--rounds N] [--min-gain F]\n"
+    "usage: tfi_tune --calibrate [--quick] [--dry-run | --out FILE]\n"
+    "       tfi_tune --profile\n"
+    "       tfi_tune MODEL... [--fp16] [--fp32] [--knobs a,b] [--quick] [--rounds N] [--min-gain F]\n"
     "                [--from-defaults] [--overwrite] [--out FILE] [--dry-run] [--plan] [--bench EXE]\n"
     "Searches the engine's settings with tfi_bench on these models and writes the fastest values into the\n"
     "user's config file (~/.config/tfi/config.json, or --out). Precisions: --fp16, --fp32, or both if neither.\n"
@@ -377,8 +371,10 @@ int run(const Options& o) {
         xdg = std::string(dir) + "/no-user-config";
         fs::create_directories(*xdg);
         setenv("XDG_CONFIG_HOME", xdg->c_str(), 1);
+        setenv("TFI_PROFILE", "none", 1);  // inherited by every candidate benchmark
     }
     reload_settings();
+    const bool calibrated = bool(detail::profile());
     std::map<std::string, Setting> all;
     for (const Setting& s : settings()) all[s.key] = s;
 
@@ -454,7 +450,9 @@ int run(const Options& o) {
                 for (size_t j = 0; j < cand.size(); ++j) {
                     const size_t c = (j + static_cast<size_t>(r)) % cand.size();  // a different order each round
                     Values config = chosen;
-                    config[k->key] = cand[c];
+                    // Benchmark the inherited policy itself. Explicitly assigning
+                    // the same number would suppress calibrated placement.
+                    if (c || !calibrated) config[k->key] = cand[c];
                     for (const auto& [name, ms] : bench.run(targets[ti], w, config)) {
                         double& b = best[ti][c].try_emplace(name, ms).first->second;
                         b = std::min(b, ms);
@@ -491,8 +489,9 @@ int run(const Options& o) {
     }
     const double total = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
 
-    // The file: the keys not tuned now as they were; the tuned ones at this run's values, dropped where they equal
-    // the default.
+    // Preserve keys outside this run. With a profile, even selecting the
+    // compiled default explicitly changes placement. Never freeze an
+    // inherited calibrated value into the user's settings.
     Values values;
     std::set<std::string> tuned;
     for (const auto& [k, v] : existing.values)
@@ -502,13 +501,13 @@ int run(const Options& o) {
         }
     for (const auto& [k, oc] : outcomes) {
         const double v = chosen.contains(k) ? chosen[k] : all[k].value;
-        if (v != all[k].default_value) {
+        if (calibrated ? chosen.contains(k) : v != all[k].default_value) {
             values[k] = v;
             tuned.insert(k);
         }
     }
     std::string about = std::format("{{\"tool\": \"tfi_tune\", \"date\": {}, \"machine\": {}, \"models\": [",
-                                    json_str(today()), json_str(machine_name()));
+                                    json_str(today()), json_str(detail::cpu_caps().name));
     for (size_t i = 0; i < targets.size(); ++i) about += (i ? ", " : "") + json_str(targets[i].label());
     about += "], \"tuned\": [";
     bool first = true;
@@ -551,6 +550,7 @@ int main(int argc, char** argv) {
         return args.empty() ? 2 : 0;
     }
     try {
+        if (args[0] == "--calibrate" || args[0] == "--profile") return hardware_command(args);
         return run(parse(args, argv[0]));
     } catch (const std::exception& e) {
         std::fprintf(stderr, "tfi_tune: %s\n", e.what());

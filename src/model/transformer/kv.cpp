@@ -10,6 +10,7 @@
 #include "model/transformer/execution.h"
 #include "model/transformer/placement.h"
 #include "support/half.h"
+#include "support/hardware.h"
 #include "support/settings.h"
 
 namespace tfi {
@@ -114,12 +115,26 @@ void KVCache::shapes(const TransformerModel& m) {
     }
 }
 
+// Limit geometric spare capacity, never the live prefix or an explicit
+// reservation. Once over budget, grow in smaller geometric increments.
+static int64_t bounded_growth(int64_t need, int64_t target, int64_t budget) {
+    if (budget <= 0 || target <= budget) return target;
+    return std::min(target, std::max(budget, need + std::max<int64_t>(1, need / 8)));
+}
+
 void KVCache::reserve_cpu(int64_t n) const {
+    int64_t budget = 0;
+    if (const auto p = detail::profile(); p && p->memory_budget) {
+        int64_t size = 0;
+        for (const auto& k : k_)
+            if (owns_kv(k)) size += k.H * k.D * (half_ ? 4 : 8);
+        if (size) budget = std::max<int64_t>(1, p->memory_budget / size);
+    }
     for (int pass = 0; pass < 2; ++pass)
         for (Store& t : pass ? v_ : k_) {
             if (!owns_kv(t) || n <= t.cap) continue;
             // geometrically, with room after a prompt, so that appending one position at a time stays linear
-            const int64_t grown = std::max({n + std::max<int64_t>(16, n / 2), 2 * t.cap});
+            const auto grown = bounded_growth(n, std::max(n + std::max<int64_t>(16, n / 2), 2 * t.cap), budget);
             auto regrow = [&](auto& old) {
                 std::remove_reference_t<decltype(old)> g(static_cast<size_t>(t.H * grown * t.D));
                 for (int64_t h = 0; h < t.H; ++h)
@@ -355,23 +370,26 @@ std::shared_ptr<GpuKV> Forward::observed(const TransformerModel& m, std::span<co
 
 // Single and batched device copies have the same regions, upload rules and validity.
 // Reserve the full batch (including sequences sitting this pass out), upload only active histories.
-void Forward::prepare_device() {
+void Forward::prepare_device(std::span<const int64_t> need, bool fresh) {
     auto& device = *storage;
-    const bool fresh = !device || device->gpu.get() != rows.gpu || device->half != rows.fp16 ||
-                       device->starts.size() != caches.size() + 1;
-    std::vector<int64_t> need;
-    for (const KVCache& c : caches) need.push_back(c.len_);
-    if (rows.state.update == StateUpdate::append)
-        for (const Segment& s : segments) need[s.source] += s.len;
-    bool grow = fresh;
-    for (size_t i = 0; !grow && i < need.size(); ++i) grow = need[i] > device->room(i);
-    if (grow) {
+    if (!need.empty()) {
         for (const KVCache& c : caches) c.sync_cpu();
+        int64_t budget = 0;
+        if (const auto p = profile(); p && p->memory_budget) {
+            int64_t size = 0;
+            for (const auto& b : Executable::get(m).blocks)
+                if (b.source == b.layer) size += b.kv_heads * b.width * (rows.fp16 ? 4 : 8);
+            if (size) budget = std::max<int64_t>(1, p->memory_budget / size / std::ssize(need));
+        }
         std::vector<int64_t> starts{0};
         for (size_t i = 0; i < need.size(); ++i) {
             const int64_t n = need[i], hint = i < room.size() ? room[i] : 0;
             int64_t cap = hint >= n ? hint : n + std::max<int64_t>(256, n / 2);
             if (!fresh) cap = std::max(cap, (kind == Kind::sequence ? 2 : 1) * device->room(i));
+            if (hint < n) {
+                cap = bounded_growth(n, cap, budget);
+                if (!fresh) cap = std::max(cap, device->room(i));
+            }
             starts.push_back(starts.back() + cap);
         }
         // Publish only after all allocations succeed. A concurrent suffix may still
@@ -411,15 +429,53 @@ void Forward::prepare_state(Hooks& hooks) {
     for (int64_t l = 0; single && l < L && !hooks.empty() && !pattern; ++l)
         pattern = hooks.matches_unmasked(layer_prefix(l) + "attn.hook_pattern");
     const bool fresh = single && caches.front().empty();
-    rows.gpu = pattern ? nullptr : cached_pass_gpu(m, rows.rows(), fresh);
-    rows.fused = rows.gpu != nullptr;
+
     // Only preparing the mirrors mutates a shared prefix. Callbacks, GPU recording,
     // execution and capture delivery all run outside this lock.
     std::unique_lock<std::mutex> lock;
     if (prepare) lock = std::unique_lock(*prepare);
+    std::vector<int64_t> need;
+    bool replace = false;
+    auto plan_storage = [&](Gpu* gpu) {
+        const auto& device = *storage;
+        replace = !device || device->gpu.get() != gpu || device->half != rows.fp16 ||
+                  device->starts.size() != caches.size() + 1;
+        for (const KVCache& c : caches) need.push_back(c.len_);
+        if (rows.state.update == StateUpdate::append)
+            for (const Segment& s : segments) need[s.source] += s.len;
+        if (replace) return;
+        for (size_t i = 0; i < need.size(); ++i)
+            if (need[i] > device->room(i)) return;
+        need.clear();  // reuse all regions
+    };
+    CacheTraffic traffic;
+    const bool measured = !fresh && !pattern && storage && profile();
+    if (measured) {
+        plan_storage(m.has_gpu() ? m.gpu() : nullptr);
+        // A repair can read only an early prefix, but both mirrors synchronize
+        // to len_. Suffix branches with the same source pay for that copy once.
+        std::vector<bool> seen(caches.size());
+        for (const auto& s : segments) {
+            traffic.longest = std::max(traffic.longest, s.start);
+            if (seen[s.source]) continue;
+            seen[s.source] = true;
+            const auto& c = caches[s.source];
+            traffic.upload += need.empty() ? c.len_ - c.gpu_len_ : c.len_;
+            traffic.download += c.len_ - c.cpu_len_;
+        }
+        // Growing device storage reads back even the inactive regions.
+        if (!need.empty())
+            for (const auto& c : caches) traffic.upload += c.len_ - c.cpu_len_;
+        traffic.resident = traffic.longest && !traffic.upload;
+    }
+    rows.gpu = pattern ? nullptr : cached_pass_gpu(m, rows.rows(), fresh, traffic);
+    rows.fused = rows.gpu != nullptr;
     if (rows.fused) {
         rows.round_kv = rows.fp16;
-        if (storage) prepare_device();
+        if (storage) {
+            if (!measured) plan_storage(rows.gpu);
+            prepare_device(need, replace);
+        }
         return;
     }
     if (fresh) {
@@ -434,7 +490,9 @@ void Forward::prepare_state(Hooks& hooks) {
         }
     }
     // Even a discarded suffix must attend to K/V at the cache's precision.
-    if ((needs_resume_state(m) || Executable::get(m).tensor_layers) && !fresh) rows.gpu = single_pass_gpu(m, 0, rows.rows());
+    if ((needs_resume_state(m) || Executable::get(m).tensor_layers) && !fresh &&
+        (pattern || !gpu_attention_fits(m, 0) || !profile()))
+        rows.gpu = single_pass_gpu(m, 0, rows.rows());
     if (rows.fp16) add_kv_rounding(hooks, L);
     if (rows.state.update == StateUpdate::discard) return;
     k.resize(L);

@@ -1,4 +1,5 @@
 #include "support/settings.h"
+#include "support/hardware.h"
 
 #include <algorithm>
 #include <array>
@@ -40,6 +41,8 @@ static_assert(std::size(kSpecs) == kCount);
 struct Base {
     std::array<double, kCount> value{};
     std::array<std::string, kCount> source;
+    detail::Profile hardware;
+    std::array<bool, kCount> automatic{};
 };
 
 std::mutex g_mutex;  // guards everything below but g_value and g_loaded
@@ -47,6 +50,9 @@ Base g_base;
 std::array<std::optional<double>, kCount> g_override;  // set_setting's
 std::array<std::atomic<double>, kCount> g_value;       // in effect: what knob() reads
 std::atomic<bool> g_loaded{false};
+std::array<std::atomic<bool>, kCount> g_explicit{};
+detail::Profile g_profile;
+std::atomic<bool> g_profile_loaded{false};
 
 int index_of(const std::string& key) {
     for (int i = 0; i < kCount; ++i)
@@ -103,6 +109,7 @@ void apply_file(const std::string& path, Base& base) {
                 throw std::runtime_error(std::format("settings: {}: {}: {}", path, key, why));
             base.value[i] = v;
             base.source[i] = path;
+            base.automatic[i] = false;
         }
     }
 }
@@ -116,6 +123,31 @@ std::string user_file() {
 Base read_base() {
     Base b;
     for (int i = 0; i < kCount; ++i) b.value[i] = kSpecs[i].def, b.source[i] = "default";
+    const auto path = detail::profile_path();
+    b.hardware = detail::read_profile(path);
+    if (b.hardware) {
+        const auto& p = *b.hardware;
+        auto adapt = [&](Knob knob, double value) {
+            const auto i = static_cast<int>(knob);
+            b.value[i] = std::clamp(value, kSpecs[i].min, kSpecs[i].max);
+            b.source[i] = path;
+            b.automatic[i] = true;
+        };
+        adapt(Knob::threads, p.workers);
+        adapt(Knob::direct_query_rows, p.direct_queries);
+        adapt(Knob::prefix_tile, p.prefix_tile);
+        adapt(Knob::causal_block_rows, p.causal_block);
+        if (p.memory_budget > 0) {
+            adapt(Knob::capture_pool_bytes, p.memory_budget / 2);
+            adapt(Knob::batch_logits_bytes, p.memory_budget / 8);
+            adapt(Knob::circuits_run_bytes, p.memory_budget / 4);
+        }
+        if (p.has_gpu()) {
+            adapt(Knob::commit_linears, p.commit);
+            // Bound a chunk to a quarter of a second at measured FP32 throughput.
+            adapt(Knob::chunk_flops, .25 * 2.e9 * p.gpu32.gemm);
+        }
+    }
     if (const std::string user = user_file(); !user.empty() && file_exists(user)) apply_file(user, b);
     if (const char* named = std::getenv("TFI_CONFIG"); named && *named) apply_file(named, b);
     if (const char* env = std::getenv("TFI_THREADS"))  // as before: a positive whole number, else ignored
@@ -123,13 +155,19 @@ Base read_base() {
             const int i = static_cast<int>(Knob::threads);
             b.value[i] = n;
             b.source[i] = "TFI_THREADS";
+            b.automatic[i] = false;
         }
     return b;
 }
 
 // With g_mutex held: g_value from g_base and the overrides.
 void publish() {
-    for (int i = 0; i < kCount; ++i) g_value[i].store(g_override[i].value_or(g_base.value[i]));
+    std::atomic_store(&g_profile, g_base.hardware);
+    g_profile_loaded.store(bool(g_base.hardware), std::memory_order_release);
+    for (int i = 0; i < kCount; ++i) {
+        g_value[i].store(g_override[i].value_or(g_base.value[i]));
+        g_explicit[i].store(g_override[i] || (!g_base.automatic[i] && g_base.source[i] != "default"));
+    }
 }
 
 void ensure_loaded() {
@@ -176,6 +214,16 @@ std::string number_json(double v, bool integer) {
 double detail::knob(Knob k) {
     ensure_loaded();
     return g_value[static_cast<int>(k)].load(std::memory_order_relaxed);
+}
+
+bool detail::explicit_knob(Knob k) {
+    ensure_loaded();
+    return g_explicit[static_cast<int>(k)].load(std::memory_order_relaxed);
+}
+
+detail::Profile detail::profile() {
+    ensure_loaded();
+    return g_profile_loaded.load(std::memory_order_acquire) ? std::atomic_load(&g_profile) : nullptr;
 }
 
 void detail::set_knob(Knob k, double value) { set_index(static_cast<int>(k), value, /*clamp=*/true); }

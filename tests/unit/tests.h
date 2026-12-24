@@ -12,6 +12,7 @@ void test_topk();
 void test_matmul();
 void test_symmetric_eigen();
 void test_settings();
+void test_hardware();
 void test_buffer_pool();
 void test_planner_batches();
 void test_cache_and_hooks(const std::string& name, const TransformerModel& m);

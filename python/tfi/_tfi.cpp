@@ -334,7 +334,9 @@ NB_MODULE(_tfi, mod) {
         "Where computations run: 'cpu', 'both' (default: the GPU for large batched work) or 'gpu'.");
     mod.def("device", [] { return std::string(device_name(device())); });
     mod.def("set_num_threads", &set_num_threads, "n"_a,
-            "Threads for patching, ablation and means (0: the setting cpu.threads, TFI_THREADS, else every core).");
+            "Set the thread limit for patching, ablation and means. Zero clears the process override of "
+            "cpu.threads. A positive TFI_THREADS takes precedence over config files, then the optional "
+            "hardware profile, then the hardware thread count. TFI_PROFILE=none disables the profile.");
     mod.def("num_threads", &num_threads);
     mod.def(
         "settings",
@@ -352,9 +354,11 @@ NB_MODULE(_tfi, mod) {
             }
             return out;
         },
-        "The engine's settings (thresholds, batch sizes): {key: {value, default, min, max, source, help}}. They "
-        "choose where and in what batches work runs, not what it computes. Sources: the defaults, "
-        "~/.config/tfi/config.json, a file named in TFI_CONFIG, TFI_THREADS, then set_settings.");
+        "Return {key: {value, default, min, max, source, help}} for the engine's settings. In increasing "
+        "order of precedence, sources are compiled defaults, an optional tfi_tune --calibrate hardware "
+        "profile, the user config file, TFI_CONFIG, positive TFI_THREADS and process overrides such as "
+        "set_settings. TFI_PROFILE selects a profile file. TFI_PROFILE=none disables it. Explicit settings "
+        "win even when equal to the compiled default.");
     mod.def("setting", &setting, "key"_a, "The value in effect for a setting.");
     mod.def(
         "set_settings",

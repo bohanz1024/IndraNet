@@ -3,12 +3,14 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <limits>
 
 #include "backend/backend.h"
 #include "backend/device.h"
 #include "model/transformer/binding.h"
 #include "model/transformer/ops.h"
 #include "support/settings.h"
+#include "support/hardware.h"
 #include "tfi/device.h"
 #include "tfi/transformer.h"
 
@@ -25,6 +27,25 @@ void set_gpu_attention(bool on) { g_gpu_attention = on; }
 void set_gpu_attention_tiled(bool on) { g_attn_tiled = on; }
 bool gpu_attention_tiled() { return g_attn_tiled.load(); }
 
+// The measured product already includes weight reads. Charge separately
+// for CPU/device transitions, work on the attention matrices, dispatch and
+// command completion. FP16 storage with FP32 gradients uses the FP32 curve.
+Cost estimate(const Calibration& p, const Region& r) {
+    const bool half = r.half && !r.backward;
+    const auto& cpu = half ? p.cpu16 : p.cpu32;
+    const auto& gpu = half ? p.gpu16 : p.gpu32;
+    const double work = r.rows * r.weights * (r.backward ? 3. : 1.);
+    const double attn = r.attention * (r.backward ? 3. : 1.);
+    const double cpu_us = (work / cpu.at(r.rows) + r.cpu_bytes / p.cpu_gbps +
+                           attn / p.cpu_attention_gmac) / 1000.;
+    if (!p.has_gpu()) return {cpu_us, std::numeric_limits<double>::infinity()};
+    const auto extra = (r.cold ? p.startup_us : 0.) + r.submissions * p.submit_us +
+                       r.layers * (r.backward ? 2 : 1) * p.dispatch_us;
+    const double gpu_us = (work / gpu.at(r.rows) + r.gpu_bytes / std::min(p.gpu_gbps, p.cpu_gbps) +
+                           attn / gpu.gemm) / 1000.;
+    return {cpu_us, extra + gpu_us};
+}
+
 // The settings placement.gpu_min_rows and placement.gpu_min_work (support/settings.h). The tests' setters override
 // them, 0 or less resetting.
 int64_t gpu_min_rows() {
@@ -37,6 +58,10 @@ void set_gpu_min_rows(int64_t rows) {
 }
 double gpu_min_work() {
     if (gpu_only()) return 0;  // GPU-only: no threshold
+    if (const auto p = profile(); p && p->has_gpu() && !explicit_knob(Knob::gpu_min_work)) {
+        const auto saved = 1. / p->cpu32.gemm - 1. / p->gpu32.gemm;
+        if (saved > 0.) return p->startup_us * 1000 / saved;
+    }
     return knob(Knob::gpu_min_work);
 }
 void set_gpu_min_work(double multiply_adds) {
@@ -69,23 +94,92 @@ namespace {
 bool may_use_gpu() { return use_gpu() && Gpu::any_built(); }
 // Whether the model's batched and single passes multiply on the GPU with fp16 inputs (fp16 weights).
 bool fp16_passes(const TransformerModel& m) { return m.weight_format() == WeightFormat::fp16; }
+
+// An explicit threshold (even the compiled default) owns its decision.
+Profile measured(bool half) {
+    auto p = profile();
+    if (!p || !p->has_gpu() || gpu_only() || explicit_knob(Knob::gpu_min_rows) || explicit_knob(Knob::gpu_min_work) ||
+        explicit_knob(half ? Knob::gpu_row_work_fp16 : Knob::gpu_row_work_fp32)) return {};
+    return p;
+}
+
+bool choose_region(const TransformerModel& m, const Calibration& p, int64_t layer, int64_t rows,
+                   bool backward, const CacheTraffic& cache = {}) {
+    const auto count = m.cfg().n_layers - layer;
+    const bool half = fp16_passes(m);
+    const double weights = block_weights_per_layer(m) * count;
+    Region region{rows, count, backward ? 2 * count : 1, weights};
+    region.half = half;
+    region.backward = backward;
+    region.resident = cache.resident;
+    region.gpu_bytes = 2. * rows * m.cfg().d_model * sizeof(float);
+    for (int64_t l = layer; l < m.cfg().n_layers; ++l) {
+        const auto& b = block_program(m, l);
+        if (b.kv_heads == 0) continue;
+        if (b.source == l) {
+            const double bytes = 2. * b.kv_heads * b.width * (half ? 2 : 4);
+            region.gpu_bytes += cache.upload * bytes;
+            region.cpu_bytes += cache.download * bytes;
+        }
+        const double live = b.window ? std::min(b.window, cache.longest + rows) : cache.longest + rows;
+        region.attention += double(rows) * (live + std::min<double>(live, cache.longest + 1)) * b.heads * b.width;
+    }
+    // Preserve auto-start for models whose steady-state one-token passes
+    // already amortize the launch overhead. Otherwise charge a cold start.
+    if (!m.has_gpu()) {
+        Region decode{1, count, 1, weights};
+        decode.half = half;
+        region.cold = !knob_int(Knob::gpu_start) || !estimate(p, decode).prefer_gpu();
+    }
+    return estimate(p, region).prefer_gpu(region.resident);
+}
+
+bool explicit_single() {
+    return explicit_knob(Knob::decode_weights) || explicit_knob(Knob::gpu_start) ||
+           explicit_knob(Knob::single_pass_layer_weights) || explicit_knob(Knob::single_pass_row_work);
+}
+
+bool measured_projection(const TransformerModel& m, const Calibration& p, int64_t rows, int64_t batch,
+                         double weights, bool half = false) {
+    Region region{rows, 1, (rows + batch - 1) / batch, weights};
+    region.half = half;
+    region.cold = !m.has_gpu();
+    region.gpu_bytes = 2. * rows * m.cfg().d_model * sizeof(float);
+    return estimate(p, region).prefer_gpu();
+}
+
+int64_t configured_gpu_rows(int64_t most, double per_layer, bool fp16) {
+    if (most <= 1 || per_layer <= 0) return most;
+    const double rows = std::ceil(knob(fp16 ? Knob::gpu_row_work_fp16 : Knob::gpu_row_work_fp32) / per_layer);
+    return std::clamp<int64_t>(static_cast<int64_t>(std::min(rows, 1e18)), 1, most);
+}
 }  // namespace
 
 int64_t gpu_rows(const TransformerModel& m, bool fp16) {
     const int64_t most = gpu_min_rows();  // 1 in GPU-only mode
     const double per_layer = block_weights_per_layer(m);
-    if (most <= 1 || per_layer <= 0) return most;
-    const double rows = std::ceil(knob(fp16 ? Knob::gpu_row_work_fp16 : Knob::gpu_row_work_fp32) / per_layer);
-    return std::clamp<int64_t>(static_cast<int64_t>(std::min(rows, 1e18)), 1, most);
+    if (auto p = measured(fp16); p && most > 1 && per_layer > 0) {
+        for (int64_t rows = 1; rows <= 1024; rows *= 2) {
+            Region r{rows, 1, 1, per_layer, 0., 2. * rows * m.cfg().d_model * sizeof(float)};
+            r.half = fp16;
+            if (estimate(*p, r).prefer_gpu()) return rows;
+        }
+        return INT64_MAX / 4;
+    }
+    return configured_gpu_rows(most, per_layer, fp16);
 }
 
 Gpu* projection_gpu(const TransformerModel& m, int64_t rows, int64_t batch, double weights) {
+    if (auto p = measured(false); p && batch > 0)
+        return may_use_gpu() && measured_projection(m, *p, rows, batch, weights) ? m.gpu() : nullptr;
     return batch >= gpu_rows(m, false) ? gpu_for_work(m, rows * weights) : nullptr;
 }
 
 Gpu* external_projection_gpu(const TransformerModel& m, int64_t rows, int64_t batch, const Weight& w) {
     // The cost depends on this matrix alone. With half weights the CPU also pays for conversion.
     const double weights = w.numel();
+    if (auto p = measured(false); p && batch > 0 && !explicit_knob(Knob::single_pass_layer_weights))
+        return may_use_gpu() && measured_projection(m, *p, rows, batch, weights) ? m.gpu() : nullptr;
     const bool stage = batch >= 2 && (batch * weights >= knob(Knob::gpu_row_work_fp32) ||
                                       (w.is_fp16() && weights >= knob(Knob::single_pass_layer_weights)));
     return gpu_only() || stage ? gpu_for_work(m, rows * weights) : nullptr;
@@ -96,9 +190,11 @@ Gpu* gpu_for_work(const TransformerModel& m, double work) {
     return m.gpu();
 }
 
-Gpu* single_pass_gpu(const TransformerModel& m, int64_t layer, int64_t T) {
+Gpu* single_pass_gpu(const TransformerModel& m, int64_t layer, int64_t T, bool gradient) {
     if (!may_use_gpu()) return nullptr;
     if (gpu_only() && Executable::get(m).tensor_layers) return m.gpu();
+    if (auto p = measured(!gradient && fp16_passes(m)); p && !explicit_single())
+        return T > 0 && choose_region(m, *p, layer, T, gradient) ? m.gpu() : nullptr;
     // placement.gpu_start: a large model's passes are judged as if the GPU had started, which their first such pass
     // then does.
     const bool started =
@@ -108,9 +204,11 @@ Gpu* single_pass_gpu(const TransformerModel& m, int64_t layer, int64_t T) {
     return on ? m.gpu() : nullptr;
 }
 
-Gpu* cached_pass_gpu(const TransformerModel& m, int64_t rows, bool fresh) {
+Gpu* cached_pass_gpu(const TransformerModel& m, int64_t rows, bool fresh, const CacheTraffic& cache) {
     if (!g_gpu_resident.load() || !may_use_gpu() || !gpu_attention_fits(m, 0)) return nullptr;
     if (fresh) return single_pass_gpu(m, 0, rows);
+    if (auto p = measured(fp16_passes(m)); p && !explicit_single())
+        return choose_region(m, *p, 0, rows, false, cache) ? m.gpu() : nullptr;
     if (gpu_only() || rows >= gpu_rows(m, fp16_passes(m)) || block_weights(m) >= knob(Knob::decode_weights))
         return m.gpu();
     return nullptr;
@@ -130,6 +228,8 @@ bool unembed_on_gpu(const TransformerModel& m, const RowBatch* batch, const Tens
     if (!batch || !batch->gpu || !normed.size(-1)) return false;
     if (batch->whole || gpu_only()) return true;
     const int64_t rows = full_rows ? full_rows : normed.numel() / normed.size(-1);
+    if (auto p = measured(batch->fp16); p && !explicit_knob(Knob::gpu_unembed_rows_fp32))
+        return measured_projection(m, *p, rows, rows, m.unembed().numel(), batch->fp16);
     return rows >= (batch->fp16 ? gpu_rows(m, true) : knob_int(Knob::gpu_unembed_rows_fp32));
 }
 
@@ -170,16 +270,34 @@ bool gradient_attention_on_gpu(const TransformerModel& m, Gpu& gpu, int64_t laye
            (g_attn_tiled.load() && gpu_attention_backward_accelerated(gpu, b.width));
 }
 
-bool gradients_go_to_gpu(const TransformerModel& m, int64_t T) { return T > 0 && single_pass_gpu(m, 0, T) != nullptr; }
+bool gradients_go_to_gpu(const TransformerModel& m, int64_t T) { return T > 0 && single_pass_gpu(m, 0, T, true) != nullptr; }
 
-bool gradient_runs_use_gpu(const TransformerModel& m, int64_t rows) {
+bool overlap_single_gradient(const Calibration& p, int64_t rows, bool started, double per_layer) {
+    // A lone step cannot stack with others. Keep the warm batch cutoff for
+    // running a third job alongside the two baselines. The individual step
+    // still uses single_pass_gpu to pick its device.
+    return p.streams >= 3 && (!started || rows >= configured_gpu_rows(gpu_min_rows(), per_layer, false));
+}
+
+bool gradient_runs_use_gpu(const TransformerModel& m, int64_t steps, int64_t positions) {
     if (!may_use_gpu()) return false;
+    const int64_t rows = steps * positions;
+    if (auto p = measured(false); p && !explicit_single()) {
+        if (steps == 1 && !overlap_single_gradient(*p, rows, m.has_gpu(), block_weights_per_layer(m))) return false;
+        return choose_region(m, *p, 0, rows, true);
+    }
     if (m.has_gpu()) return rows >= gpu_rows(m, false);
     return 3.0 * static_cast<double>(rows * m.cfg().n_layers) * block_weights_per_layer(m) >= gpu_min_work();
 }
 
 Gpu* pull_back_gpu(const TransformerModel& m, int64_t rows) {
     if (rows < gpu_rows(m, false) || (!gpu_only() && !gpu_attention_fits(m, 0))) return nullptr;
+    if (auto p = measured(false); p && !explicit_single()) {
+        Region r{rows, m.cfg().n_layers, 2, block_weights(m)};
+        r.backward = true;
+        r.cold = !m.has_gpu();
+        return may_use_gpu() && estimate(*p, r).prefer_gpu() ? m.gpu() : nullptr;
+    }
     if (gpu_only() && Executable::get(m).tensor_layers && may_use_gpu()) return m.gpu();
     return gpu_for_work(m, static_cast<double>(rows) * block_weights(m));
 }

@@ -11,6 +11,7 @@
 #include "model/transformer/kv.h"
 #include "model/transformer/placement.h"
 #include "support/parallel.h"
+#include "support/hardware.h"
 
 namespace tfi::detail {
 
@@ -102,7 +103,8 @@ void run_job(const TransformerModel& m, const Job& job, const std::function<void
     std::shared_ptr<GpuKV> observed;
     // Residency is independent of submission width. With multiple waves of parallel
     // batches, submit by block so concurrent batches can interleave their reads.
-    const int threads = num_threads();
+    int64_t threads = num_threads();
+    if (const auto p = profile(); plan.gpu && p && p->has_gpu()) threads = std::min(threads, p->streams);
     const bool fuse = threads == 1 || std::ssize(plan.batches) <= threads;
     auto run = [&](int64_t j, JobBatch& out) {
         const PlanBatch& b = plan.batches[j];
@@ -172,7 +174,7 @@ void run_job(const TransformerModel& m, const Job& job, const std::function<void
         parallel_for(std::ssize(plan.batches), [&](int64_t j) {
             JobBatch out;
             run(j, out);
-        });
+        }, threads);
         return;
     }
     const auto& batches = plan.batches;
@@ -181,7 +183,7 @@ void run_job(const TransformerModel& m, const Job& job, const std::function<void
         while (end < std::ssize(batches) && rows + batches[end].rows <= job.ordered_capture_rows)
             rows += batches[end++].rows;
         std::vector<JobBatch> completed(end - j);
-        parallel_for(end - j, [&](int64_t i) { run(j + i, completed[i]); });
+        parallel_for(end - j, [&](int64_t i) { run(j + i, completed[i]); }, threads);
         for (auto& batch : completed) done(batch, {});
         j = end;
     }

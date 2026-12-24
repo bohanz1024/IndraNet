@@ -22,8 +22,8 @@ namespace tfi::detail {
 // fn(0..n-1) on up to num_threads() threads of their own, for long jobs (whole forward passes). Jobs are
 // independent; the first exception any job throws is re-thrown here after the workers stop.
 template <std::invocable<int64_t> F>
-void parallel_for(int64_t n, F&& fn) {
-    const int64_t workers = std::min<int64_t>(num_threads(), n);
+void parallel_for(int64_t n, F&& fn, int64_t limit = INT64_MAX) {
+    const int64_t workers = std::min<int64_t>({num_threads(), n, limit});
     if (workers <= 1) {
         for (int64_t i = 0; i < n; ++i) fn(i);
         return;

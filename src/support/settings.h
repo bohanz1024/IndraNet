@@ -91,6 +91,7 @@ enum class Knob : int {
 
 // The value in effect (the files are read at the first call).
 double knob(Knob k);
+bool explicit_knob(Knob k);  // includes explicit values equal to the compiled default
 inline int64_t knob_int(Knob k) { return static_cast<int64_t>(knob(k)); }
 // set_setting / reset_setting by enum, for the library's own setters (set_num_threads, the tests' set_gpu_min_rows,
 // ...): a value out of range is clamped to it (the tests' "very large" turns a threshold off), a fraction of a

@@ -1080,7 +1080,8 @@ struct GpuBlocks {
                 c.alibi(),
                 blocks,
                 half_prefix && Tp > 0,
-                block_rows};
+                block_rows,
+                batch && batch->segments_at(layer) == 1};
     }
     // Block `layer`'s attention on the GPU, into zs; with Tp > 0, positions before each segment's
     // start read kPK / kPV (Hkv, Tp, D). Needs write_rows and write_layer_inputs.
@@ -2098,7 +2099,7 @@ bool detail::gradients_on_gpu(const TransformerModel& m, const Tokens& tokens,
                               const NameFilter& filter, ActivationCache* acts, const Hooks* hooks, Tensor& logits,
                               bool last_only) {
     const int64_t T = std::ssize(tokens);
-    detail::Gpu* g = T ? detail::single_pass_gpu(m, 0, T) : nullptr;
+    detail::Gpu* g = T ? detail::single_pass_gpu(m, 0, T, true) : nullptr;
     if (!g) return false;
     Hooks all;  // the caller's hooks, then (acts) a capture of every activation they leave
     if (hooks) all.extend(*hooks);

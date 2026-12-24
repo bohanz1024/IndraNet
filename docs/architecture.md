@@ -13,7 +13,7 @@ the tests that compile their own models.
 
 | Layer | Directory | What it holds | May use |
 |---|---|---|---|
-| support | `src/support/` | JSON, fp16 conversion, vector math, precision diagnostics, threading (`parallel.h`), settings and config files (`settings.h`) | nothing |
+| support | `src/support/` | JSON, fp16 conversion, vector math, precision diagnostics, threading (`parallel.h`), hardware profiles (`hardware.h`), settings and config files (`settings.h`) | nothing |
 | text | `src/text/` | UTF-8, Unicode tables, the split-pattern regex, tokenizers | support |
 | core | `src/core/` | tensors, the float32 matrix multiply and symmetric eigen-decomposition (`gemm.h`), the memory kept for captures (`buffers.h`), weights (fp32 and fp16, memory mapping), configs, safetensors files | support |
 | backend | `src/backend/` | GPU interface (`backend.h`), shared operations (`backend.cpp`), Metal implementation (`metal/`), chunked GPU work, device selection (`device.cpp`) | core, support |
@@ -555,7 +555,8 @@ of `src/analysis/`.
 analyses share these rules so that, for example, attribution patching can use
 the same clean and corrupted baselines as exact patching.
 
-In the default `Device::Both` mode, `gpu_rows(m, fp16)` gives a row threshold.
+Without a hardware profile, the default `Device::Both` mode uses the
+following thresholds. `gpu_rows(m, fp16)` gives a row threshold.
 Divide the [row work setting](settings.md#placement) for the multiply precision
 by the average number of matrix weights per block, round up and clamp to
 `[1, placement.gpu_min_rows]`. With the defaults, a model with 10 million such
@@ -589,6 +590,58 @@ weights per block has a threshold of 100 rows. Placement also depends on the pas
 operations using the same weights and config as the CPU. The
 [unit tests](testing.md) compare the paths. The backend reports device
 capabilities through `Gpu::caps` and separate attention kernel queries.
+
+### Calibrated placement
+
+The optional [calibrator](../tools/bench/README.md#hardware-calibration)
+uses the same CPU primitives and `Gpu::Seq` operations as the model.
+[Hardware discovery](../src/support/hardware.cpp) reads CPU topology,
+OS and memory. The backend registers its own device probe and CPU math
+implementation. Probing Metal reads the device identity, family, feature
+flags, thread limits and buffer limits without compiling pipelines.
+Settings load a matching profile once per process or on explicit reload.
+The [settings precedence](settings.md#where-the-values-come-from) still
+applies. A missing profile skips the probe.
+
+For mixed-device execution, `placement.cpp` estimates CPU and GPU time per
+pass or region. It interpolates product throughput between measured row
+counts on a log scale. Forward uses the selected multiply precision and
+gradient jobs use float32. Estimates include attention work, launch and
+completion overheads, and missing host or device data. Cached branches
+sharing a prefix pay once for the rows missing from the selected mirror.
+Growing device storage also charges for reading back unsynchronized rows.
+A new GPU placement needs an estimated 10% gain. A resident prefix can
+stay on the GPU within 10% of CPU time to avoid repeated transfers.
+Capability checks, hook semantics, device selection and float32 retries
+still apply. Setting a placement threshold explicitly selects the
+threshold rule for the corresponding decision.
+
+The planner uses measured CPU worker and GPU concurrency limits for
+independent batches. It estimates peak live rows and saved gradients,
+including quadratic score tensors, before packing prompts or joining
+layers. The soft memory budget is the smallest available limit among
+one eighth of system memory, one quarter of the GPU working set and
+one quarter of the largest GPU buffer. The budget also bounds spare
+KV capacity and informs capture, logits and circuits defaults. A single
+large item stays intact. Existing cache contents and requested reserve
+hints are preserved. Overlapping independent logits work requires room
+for both buffers and available parallelism.
+
+For single-step attribution, calibrated placement decides separately
+whether the gradient runs on the GPU and whether to overlap it with both
+baselines. Three-way overlap requires at least three measured GPU streams.
+With a warm GPU it also requires enough rows to meet the configured FP32
+batch threshold. Otherwise the individual step can still run on the GPU
+after the corrupted baseline. Multiple steps can stack in a batch and
+use the usual calibrated batch plan.
+
+CPU attention uses measured causal block and FP16 prefix tile sizes and a
+direct-query cutoff. Metal compares timings only for ordinary single-sequence
+causal attention with the same precision, head counts, head width and block
+size, and a row count within a factor of two. A measured alternative needs a
+5% advantage. The backend retains the existing eligibility checks. Prefixes,
+packed batches, windows, position slopes, score caps and unmatched shapes
+keep the established kernel choice, including long-prefix split-key dispatch.
 
 ### Hooks on the GPU
 

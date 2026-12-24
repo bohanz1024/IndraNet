@@ -14,9 +14,11 @@ static int usage(const char* argv0) {
 }
 
 int main(int argc, char** argv) {
-    // The settings come from the defaults (and TFI_THREADS), never from the user's or a project's config file.
+    // Start from compiled defaults and TFI_THREADS. Tests supply their own config files and hardware profiles.
     ::setenv("XDG_CONFIG_HOME", "/nonexistent/tfi-tests", 1);
+    ::setenv("XDG_CACHE_HOME", "/nonexistent/tfi-tests", 1);
     ::unsetenv("TFI_CONFIG");
+    ::unsetenv("TFI_PROFILE");
     std::vector<std::string> only;
     std::string filter;
     bool list = false;
@@ -71,6 +73,7 @@ int main(int argc, char** argv) {
     run("core", "topk: arbitrary k, tied cutoffs and nonfinite scores", test_topk);
     run("core", "matmul", test_matmul);
     run("core", "symmetric eigen-decomposition", test_symmetric_eigen);
+    run("core", "hardware discovery, calibration, placement and attention selection", test_hardware);
     run("core", "settings: files, precedence, bad keys and values", test_settings);
     run("core", "planner: batches of one layer's items, or of several layers' (each joining at its own)", test_planner_batches);
     run("core", "capture memory given back: kept for its size, within memory.capture_pool_bytes", test_buffer_pool);

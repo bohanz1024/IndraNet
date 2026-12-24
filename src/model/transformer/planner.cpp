@@ -1,12 +1,15 @@
 #include "model/transformer/planner.h"
 
 #include <algorithm>
+#include <cmath>
 #include <atomic>
 #include <utility>
 
 #include "backend/backend.h"
 #include "core/gemm.h"
 #include "model/transformer/placement.h"
+#include "model/transformer/binding.h"
+#include "support/hardware.h"
 #include "model/transformer/projection.h"
 #include "support/settings.h"
 #include "tfi/device.h"
@@ -21,14 +24,48 @@ std::atomic<bool> g_share_layers{true};
 
 int64_t rows_setting(Knob k) { return gemm_prefers_batches() ? knob_int(k) : 1; }
 
+// Peak per-request scratch. Native inference reuses its largest layer;
+// gradients retain a tape. Explicit attention scores use both dynamic
+// dimensions. Always admit one unsplit item, even over the soft budget.
+int64_t affordable_rows(const TransformerModel& m, const Calibration& p, int64_t parallel, bool gradient) {
+    if (!p.memory_budget) return INT64_MAX;
+    const auto& program = Executable::get(m);
+    const double d = m.cfg().d_model;
+    double linear = 0, square = 0, saved = program.side * m.cfg().n_layers;
+    for (const auto& b : program.blocks) {
+        double width = 8 * d + b.heads * b.width * 4. + 2. * b.hidden, scores = 0;
+        if (b.shared) saved += 2. * b.width * b.kv_heads;
+        for (const auto& v : b.tensors) {
+            double n = 1;
+            for (auto dim : v.shape)
+                if (dim > 0) n *= dim;
+            if (std::ranges::find(v.shape, -2) != v.shape.end() && std::ranges::find(v.shape, -1) != v.shape.end())
+                scores += n;
+            else width += n;
+        }
+        linear = gradient ? linear + width : std::max(linear, width);
+        square = gradient ? square + scores : std::max(square, scores);
+    }
+    linear += saved;
+    if (linear == 0 && square == 0) return INT64_MAX;
+    const double capacity = p.memory_budget / (double(sizeof(float)) * parallel * (gradient ? 2 : 1));
+    const auto limit = 2 * capacity / (linear + std::sqrt(linear * linear + 4 * square * capacity));
+    return std::max<int64_t>(1, static_cast<int64_t>(limit));
+}
+
 // Attribution patching's gradient runs (steps sequences of P rows), tuned on an M5 Pro: aim for 8 batches running in
 // parallel, at most patching.gradient_batch_rows rows each, and at least the rows of a batch that goes to the GPU
 // (min_gradient_batch_rows).
 int64_t gradient_batch_rows(const TransformerModel& m, int64_t steps, int64_t P) {
     if (g_head_batch_rows) return g_head_batch_rows.load();
     const int64_t min_rows = min_gradient_batch_rows(m);
-    const int64_t most = knob_int(Knob::gradient_batch_rows);
-    const int64_t per = std::min(std::max((steps + 7) / 8, (min_rows + P - 1) / P), std::max<int64_t>(1, most / P));
+    int64_t most = knob_int(Knob::gradient_batch_rows), groups = 8;
+    if (auto p = profile(); p && !explicit_knob(Knob::gradient_batch_rows)) {
+        most = std::min(most, affordable_rows(m, *p, 1, true));
+        if (p->has_gpu()) groups = p->streams;
+    }
+    const auto per = std::min(std::max((steps + groups - 1) / groups, (min_rows + P - 1) / P),
+                              std::max<int64_t>(1, most / P));
     return per * P;
 }
 
@@ -121,17 +158,25 @@ bool shares_layers(JobKind kind) { return kind != JobKind::ablation && g_share_l
 
 void set_share_layers(bool on) { g_share_layers = on; }
 
-std::vector<PlanBatch> make_job_batches(JobKind kind, std::vector<std::vector<int64_t>> items_per_layer,
-                                        const ItemRows& rows) {
-    return shares_layers(kind) ? make_shared_batches(std::move(items_per_layer), rows, batch_rows(kind),
-                                                     knob_int(Knob::shared_batch_rows))
-                               : make_batches(std::move(items_per_layer), rows, batch_rows(kind));
+static std::vector<PlanBatch> schedule(const TransformerModel& m, JobKind kind,
+                                       std::vector<std::vector<int64_t>> items, const ItemRows& rows) {
+    int64_t limit = batch_rows(kind), shared = knob_int(Knob::shared_batch_rows);
+    const auto key = kind == JobKind::patch_residual ? Knob::batch_rows :
+                     kind == JobKind::patch_heads ? Knob::head_batch_rows : Knob::ablation_batch_rows;
+    if (auto p = profile(); p && !explicit_knob(key) && !g_batch_rows && !g_head_batch_rows) {
+        const bool device = use_gpu() && p->has_gpu();
+        const auto parallel = std::min<int64_t>(num_threads(), device ? p->streams : num_threads());
+        limit = std::min(limit, affordable_rows(m, *p, parallel, false));
+        if (!explicit_knob(Knob::shared_batch_rows) && parallel < 4) shared = limit;
+    }
+    return shares_layers(kind) ? make_shared_batches(std::move(items), rows, limit, shared)
+                               : make_batches(std::move(items), rows, limit);
 }
 
 Plan plan_job(const TransformerModel& m, JobKind kind, std::vector<std::vector<int64_t>> items_per_layer,
               const ItemRows& rows, bool ordered) {
     Plan p;
-    p.batches = make_job_batches(kind, std::move(items_per_layer), rows);
+    p.batches = schedule(m, kind, std::move(items_per_layer), rows);
     if (!ordered) std::ranges::stable_sort(p.batches, std::ranges::greater{}, &PlanBatch::cost);
     p.gpu = gpu_for_work(m, gpu_work(m, p.batches));
     return p;
@@ -142,7 +187,7 @@ void plan_together(const TransformerModel& m,
                    const std::vector<ItemRows>& rows) {
     double work = 0;
     for (size_t j = 0; j < jobs.size(); ++j)
-        work += gpu_work(m, make_job_batches(jobs[j].first, jobs[j].second, rows[j]));
+        work += gpu_work(m, schedule(m, jobs[j].first, jobs[j].second, rows[j]));
     if (work >= gpu_min_work()) m.gpu();
 }
 
@@ -150,7 +195,7 @@ GradientPlan plan_gradient_steps(const TransformerModel& m, int64_t steps, int64
     GradientPlan g;
     std::vector<int64_t> all(static_cast<size_t>(steps));
     for (int64_t k = 0; k < steps; ++k) all[static_cast<size_t>(k)] = k;
-    if (!gradient_runs_use_gpu(m, steps * P)) {
+    if (!gradient_runs_use_gpu(m, steps, P)) {
         g.cpu_steps = std::move(all);
         return g;
     }
@@ -163,7 +208,10 @@ GradientPlan plan_gradient_steps(const TransformerModel& m, int64_t steps, int64
 
 // Bound the FP32 input and projected rows of one submission to 64 MiB, or one wider row.
 int64_t projection_rows(int64_t rows, int64_t width) {
-    return std::min({rows, knob_int(Knob::batch_max_rows), std::max<int64_t>(1, (1 << 24) / width)});
+    int64_t floats = 1 << 24;
+    if (const auto p = profile(); p && p->memory_budget)
+        floats = std::min<int64_t>(floats, p->memory_budget / (16 * sizeof(float)));
+    return std::min({rows, knob_int(Knob::batch_max_rows), std::max<int64_t>(1, floats / width)});
 }
 
 int64_t logits_row_limit(const TransformerModel& m) {
@@ -200,8 +248,10 @@ VocabularyPlan plan_vocabulary(const TransformerModel& m, const VocabularyRows& 
         if (plan.gpu) {
             plan.batch = gpu_unembed_rows(m, plan.batch);
             // Keep the full multiply size even when only one logits buffer fits.
-            if (layout.independent && total > plan.batch && 2 * plan.batch <= capacity && num_threads() > 1)
-                plan.buffers = 2;
+            if (layout.independent && total > plan.batch && 2 * plan.batch <= capacity && num_threads() > 1) {
+                const auto p = profile();
+                if (!p || p->streams > 1 || explicit_knob(Knob::batch_logits_bytes)) plan.buffers = 2;
+            }
         }
     }
     return plan;
@@ -213,6 +263,8 @@ std::vector<int64_t> plan_prompts(const TransformerModel& m, const std::vector<i
                                   bool all_logits) {
     if (max_rows <= 0) {
         max_rows = knob_int(Knob::batch_max_rows);
+        if (const auto p = profile(); p && !explicit_knob(Knob::batch_max_rows))
+            max_rows = std::min(max_rows, affordable_rows(m, *p, 1, false));
         if (all_logits)  // every row's logits: a bounded block of them per pass
             max_rows = std::min(max_rows, logits_row_limit(m));
     }

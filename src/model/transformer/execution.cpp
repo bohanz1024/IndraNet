@@ -115,7 +115,7 @@ Tensor Forward::run() {
     const Hooks* active = &hooks;
     if (kind == Kind::sequence && !storage) {
         rows.whole = true;
-        if (first.layer < m.cfg().n_layers) rows.gpu = single_pass_gpu(m, first.layer, first.len);
+        if (first.layer < m.cfg().n_layers) rows.gpu = single_pass_gpu(m, first.layer, first.len, rows.tape != nullptr);
     }
     if (kind == Kind::sequence && !first.capture_rows) {
         // Plain forward uses the caller's hooks in place. Full captures use the store

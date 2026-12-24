@@ -5,9 +5,10 @@
 
 namespace tfi {
 
-// Patching, ablation and head_means run their independent forward passes on this many threads.
-// n = 0 goes back to the setting cpu.threads (tfi/settings.h: a config file or TFI_THREADS), whose default is
-// every core.
+// Limit the threads used for independent passes in patching, ablation and head_means.
+// A positive n overrides cpu.threads for this process. Zero clears that override. A positive TFI_THREADS
+// takes precedence over config files, then the optional hardware profile, then the hardware thread count.
+// TFI_PROFILE=none disables the profile. See tfi/settings.h.
 // Results are the same for any thread count.
 void set_num_threads(int n);
 int num_threads();

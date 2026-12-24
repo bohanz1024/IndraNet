@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "backend/chunks.h"
+#include "support/hardware.h"
 #include "tfi/numerics.h"
 #include "tfi/tensor.h"
 #include "tfi/weight.h"
@@ -56,13 +57,8 @@ class Gpu {
     static bool any_built();
 
     // What a backend offers, for the placement rules and the tests.
-    struct Caps {
-        const char* name = "";             // "metal"
-        bool unified_memory = false;       // the CPU reads and writes device buffers in place (Seq::data, Batch)
-        bool fp16_multiply = false;        // fp16-input multiplies with fp32 sums (the fp16 runs)
-        int64_t max_buffer_bytes = 0;      // the largest single buffer
-        int64_t working_set_bytes = 0;     // what the device should hold at once (0: not known)
-    };
+    using Caps = DeviceCaps;
+    static Caps discover();  // no compute context or pipeline creation
     virtual const Caps& caps() const = 0;
 
     // The largest head size the attention kernels take (their threadgroup arrays hold one head's
@@ -195,6 +191,7 @@ class Gpu::Seq {
         int64_t blocks = 0;
         bool half_prefix = false;  // pk / pv hold fp16 values (a KV cache kept in fp16), 2 per float of the slot
         int64_t block_rows = 32;   // the blocks' most rows: 8 to 128, a multiple of 8 (attn_block_rows)
+        bool single_sequence = false;  // recorded on one segment, comparable to calibration
     };
     // lse >= 0: also each (row, head)'s log of the sum of exp(score) into that slot (rows, H), for
     // attention_backward.

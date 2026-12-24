@@ -1869,6 +1869,34 @@ class MetalGpu final : public Gpu {
     std::unique_ptr<BatchBackend> new_batch() override;
 };
 
+static Gpu::Caps metal_caps(id<MTLDevice> device) {
+    Gpu::Caps info;
+    info.name = "metal";
+    info.device = device.name.UTF8String;
+    info.id = std::to_string(device.registryID);
+    info.unified_memory = device.hasUnifiedMemory;
+    info.fp16_multiply = true;
+    info.max_buffer_bytes = static_cast<int64_t>(device.maxBufferLength);
+    info.working_set_bytes = static_cast<int64_t>(device.recommendedMaxWorkingSetSize);
+    info.max_threads = static_cast<int64_t>(device.maxThreadsPerThreadgroup.width);
+    info.local_bytes = static_cast<int64_t>(device.maxThreadgroupMemoryLength);
+    for (int64_t f = 10; f >= 1; --f)
+        if ([device supportsFamily:static_cast<MTLGPUFamily>(MTLGPUFamilyApple1 + f - 1)]) {
+            info.family = f;
+            break;
+        }
+    info.matrix = info.family >= 7;
+    info.tensor = [device supportsFamily:MTLGPUFamilyApple10];
+    return info;
+}
+
+Gpu::Caps probe_metal() {
+    @autoreleasepool {
+        id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+        return device && MPSSupportsMTLDevice(device) ? metal_caps(device) : Gpu::Caps{};
+    }
+}
+
 std::unique_ptr<Gpu> make_metal_gpu() {
     @autoreleasepool {
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
@@ -1877,11 +1905,7 @@ std::unique_ptr<Gpu> make_metal_gpu() {
         gpu->impl_->device = device;
         gpu->impl_->queue = [device newCommandQueue];
         if (!gpu->impl_->queue) return nullptr;
-        gpu->caps_.name = "metal";
-        gpu->caps_.unified_memory = device.hasUnifiedMemory;
-        gpu->caps_.fp16_multiply = true;
-        gpu->caps_.max_buffer_bytes = static_cast<int64_t>(device.maxBufferLength);
-        gpu->caps_.working_set_bytes = static_cast<int64_t>(device.recommendedMaxWorkingSetSize);
+        gpu->caps_ = metal_caps(device);
         return gpu;
     }
 }
@@ -2500,7 +2524,10 @@ struct MetalSeq final : Gpu::SeqBackend {
                 threadsPerThreadgroup:MTLSizeMake(tg2, 1, 1)];
             return;
         }
-        const bool tiled = A.blocks > 0 && A.D <= 128 && A.D % 8 == 0;
+        const auto p = profile();
+        const auto choice = p && o.lse < 0 && gpu_attention_tensor_on()
+                                ? attention_variant(*p, A, fp16, false) : AttentionVariant::automatic;
+        const bool tiled = A.blocks > 0 && A.D <= 128 && A.D % 8 == 0 && choice != AttentionVariant::row;
         if (tiled) need(o.blk, 4 * A.blocks);
         if (tiled && (A.block_rows < 8 || A.block_rows > 128 || A.block_rows % 8))
             throw std::invalid_argument(std::format(
@@ -2512,7 +2539,8 @@ struct MetalSeq final : Gpu::SeqBackend {
         // positions' keys and values (made here, flagging values outside fp16's range); otherwise on the
         // float32 values, unless those keys and values are fp16 (the tiled kernel then).
         id<MTLComputePipelineState> tensor_k =
-            tiled && A.block_rows % 16 == 0 && gpu_attention_tensor_on() && (half_math || !A.half_prefix)
+            tiled && A.block_rows % 16 == 0 && gpu_attention_tensor_on() && choice != AttentionVariant::tiled &&
+                    (half_math || !A.half_prefix)
                 ? g.attn_tensor_kernel(A.D, half_math)
                 : nil;
         if (tensor_k) {
@@ -2720,7 +2748,10 @@ struct MetalSeq final : Gpu::SeqBackend {
                             0u,       0u,         A.scale,  A.cap};
         // The neural accelerators where available, on the forward pass's blocks of rows.
         using Pipes = std::pair<id<MTLComputePipelineState>, id<MTLComputePipelineState>>;
-        const auto [dq_k, dkv_k] = o.in.blk >= 0 && A.blocks > 0 && A.block_rows % 16 == 0 && gpu_attention_tensor_on()
+        const auto p = profile();
+        const bool row = p && attention_variant(*p, A, false, true) == AttentionVariant::row;
+        const auto [dq_k, dkv_k] = o.in.blk >= 0 && A.blocks > 0 && A.block_rows % 16 == 0 &&
+                                           gpu_attention_tensor_on() && !row
                                        ? g.attn_tensor_bwd(A.D)
                                        : Pipes{};
         if (dq_k && dkv_k) {

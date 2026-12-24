@@ -19,6 +19,26 @@ namespace detail {
 
 class Gpu;
 struct RowBatch;
+struct Calibration;
+
+// Microseconds for one contiguous region. Transfers name only bytes missing
+// from that side, e.g. a cache prefix still valid on both sides costs neither.
+struct Region {
+    int64_t rows = 1, layers = 1, submissions = 1;
+    double weights = 0;  // matrices visited once per pass
+    double cpu_bytes = 0, gpu_bytes = 0;
+    double attention = 0;  // multiply-adds
+    bool half = false, backward = false, resident = false, cold = false;
+};
+struct Cost {
+    double cpu, gpu;
+    bool prefer_gpu(bool resident = false) const { return gpu < cpu * (resident ? 1.10 : .90); }
+};
+Cost estimate(const Calibration& p, const Region& region);
+struct CacheTraffic {
+    int64_t longest = 0, upload = 0, download = 0;  // positions
+    bool resident = false;
+};
 
 // Batched passes and linear layers with at least this many rows use the GPU (smaller ones are
 // faster on the CPU). GPU-only mode (Device::Gpu): 1.
@@ -61,7 +81,7 @@ bool single_pass_on_gpu(int64_t T, int64_t layers, double layer_weights, bool st
                         double min_work);
 // The GPU for a single pass of T rows from `layer` (single_pass_on_gpu), or null. With placement.gpu_start 1, a model
 // of placement.decode_weights weights or more counts as started: its first such pass starts the GPU.
-Gpu* single_pass_gpu(const TransformerModel& m, int64_t layer, int64_t T);
+Gpu* single_pass_gpu(const TransformerModel& m, int64_t layer, int64_t T, bool gradient = false);
 
 // A generated token's pass (forward_cached) goes to the GPU in both mode when the blocks hold at least
 // this many weights: then reading them takes the CPU longer than the GPU's whole pass, fixed costs
@@ -72,7 +92,7 @@ Gpu* single_pass_gpu(const TransformerModel& m, int64_t layer, int64_t T);
 // as a single pass; later ones when the rows are many, the model large (placement.decode_weights), or in GPU-only
 // mode. Never when a layer's heads are too wide for the GPU's attention. (A hook reading the pattern is the caller's to
 // check: only the CPU's cached attention hands it over.)
-Gpu* cached_pass_gpu(const TransformerModel& m, int64_t rows, bool fresh);
+Gpu* cached_pass_gpu(const TransformerModel& m, int64_t rows, bool fresh, const CacheTraffic& cache = {});
 
 // Whether the GPU's attention kernels take every layer from `layer` on (Gpu::kMaxHeadDim).
 bool gpu_attention_fits(const TransformerModel& m, int64_t layer);
@@ -99,14 +119,16 @@ bool gpu_attention_tiled();
 // Whether the gradient recording pass for T tokens runs on the GPU.
 // Its products use float32 even with fp16 weights, unlike forward() there.
 bool gradients_go_to_gpu(const TransformerModel& m, int64_t T);
+// Whether a calibrated single step may overlap both attribution baselines.
+bool overlap_single_gradient(const Calibration& p, int64_t rows, bool started, double per_layer);
 // The GPU for TransformerModel::pull_back of `rows` rows in all (directions x tokens), or null: enough work, and the
 // GPU's attention takes every layer (except in GPU-only mode, where it says why it can't).
 Gpu* pull_back_gpu(const TransformerModel& m, int64_t rows);
-// Attribution patching's gradient runs, `rows` rows in all (steps x positions): whether the GPU takes part (enough
+// Attribution patching's gradient runs (steps x positions): whether to form GPU batches (enough
 // work to repay starting it; a forward and backward pass count as 3 passes), and the fewest rows of a batch that
 // goes to it: a quarter of gpu_rows (float32: gradient passes multiply in float32), where one such sequence already
 // runs faster there.
-bool gradient_runs_use_gpu(const TransformerModel& m, int64_t rows);
+bool gradient_runs_use_gpu(const TransformerModel& m, int64_t steps, int64_t positions);
 int64_t min_gradient_batch_rows(const TransformerModel& m);
 
 // For tests (with a GPU backend): false runs a batched pass's GPU work one linear layer at a time, the residual

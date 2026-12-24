@@ -7,25 +7,44 @@ tiles and capture memory. Results can vary with floating-point rounding.
 Small logit differences can affect sampling and normalized patch effects.
 Choose weight precision separately with `--fp16` or `--fp32`.
 
-Most defaults were tuned on an M5 Pro. To measure your own machine and models,
-use [the benchmark and tuner](../tools/bench/README.md). `build/tfi_tune --plan`
-lists the subset of placement thresholds and batch sizes the tuner can search.
+Most compiled defaults were tuned on an M5 Pro. Run
+[`build/tfi_tune --calibrate`](../tools/bench/README.md#hardware-calibration)
+once to measure your machine without a checkpoint. Use `build/tfi_tune --plan`
+to see the settings you can also tune against particular models.
 
 ## Where the values come from
 
 The engine applies these sources in order. Each overrides only the keys it sets.
 
 1. Compiled defaults, also listed in [config/tfi.json](../config/tfi.json).
-2. The user file at `$XDG_CONFIG_HOME/tfi/config.json`, or `~/.config/tfi/config.json` when `XDG_CONFIG_HOME` is empty or unset.
-3. The file named by `TFI_CONFIG`, if set.
-4. A positive `TFI_THREADS` value for `cpu.threads`.
-5. Process overrides from `set_setting` (C++), `tfi.set_settings` (Python) or `indra --set KEY=VALUE,...`.
+2. A valid local hardware profile, if present.
+3. The user file at `$XDG_CONFIG_HOME/tfi/config.json`, or `~/.config/tfi/config.json` when `XDG_CONFIG_HOME` is empty or unset.
+4. The file named by `TFI_CONFIG`, if set.
+5. A positive `TFI_THREADS` value for `cpu.threads`.
+6. Process overrides from `set_setting` (C++), `tfi.set_settings` (Python) or `indra --set KEY=VALUE,...`.
    For model commands, the CLI applies `--threads` after `--set`.
 
 The engine reads files and environment variables on first use. `reload_settings()`
 rereads them while retaining process overrides. `reset_setting(key)` drops an
 override, exposing the underlying value. `set_num_threads(0)` resets the thread
 override. Device selection has [separate controls](architecture.md#backend-selection-and-verification).
+
+The profile lives at `$XDG_CACHE_HOME/tfi/hardware.json` or
+`~/.cache/tfi/hardware.json`. Use `TFI_PROFILE=FILE` to select another path
+or `TFI_PROFILE=none` to disable calibration. Missing, invalid, mismatched or
+expired profiles leave the compiled defaults in effect. Loading settings never
+runs a benchmark. `build/tfi_tune --profile` reports the path, status and
+detected hardware. Matching includes the linked GPU backend and CPU math
+implementation. A statically linked client that uses only settings may omit
+the backend object and see defaults even when a model executable loads the
+same profile successfully.
+
+The [planner](architecture.md#calibrated-placement) uses profile measurements
+when deciding where to run. The profile also supplies defaults for CPU workers
+and attention tiles, GPU submissions, and memory for captures, logits and
+circuits. `settings()` identifies the profile as the source of these values.
+The tables below list compiled defaults. Explicit settings take precedence
+even when they match a compiled default.
 
 Config files need only the sections and keys you change. Unknown keys, nonnumeric
 values, fractions for integer settings and out-of-range values produce errors

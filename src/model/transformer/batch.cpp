@@ -203,7 +203,7 @@ BatchResult batch(const TransformerModel& m, const BatchOptions& opt, std::span<
     if (want_positions) check_positions(opt.positions, lengths);
     if (!opt.prompt_hooks.empty() && std::ssize(opt.prompt_hooks) != n)
         throw std::invalid_argument(
-            std::format("run_batch: {} prompts' hooks for {} prompts", opt.prompt_hooks.size(), prompts.size()));
+            std::format("run_batch: expected {} prompt hook entries, got {}", n, opt.prompt_hooks.size()));
     if (opt.prefix) check_prefixes(*opt.prefix, opt.prefix_of, n);
     else if (!opt.prefix_of.empty()) throw std::invalid_argument("run_batch: prefix_of without a prefix batch");
     const auto starts = detail::plan_prompts(m, lengths, opt.max_rows, opt.logits == BatchRows::all);

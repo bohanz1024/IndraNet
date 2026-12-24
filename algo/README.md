@@ -28,6 +28,14 @@ The DOT file shows the retained topology. Each edge is an array of writer
 block, writer head, reader block, reader index and port (`q`, `k`, `v` or
 `mlp`). A node like `L3M12` is unit 12 of block 3.
 
+Head indices always refer to query heads, including for grouped-query
+attention. When `model.kv_source(r)` points to an earlier block, block `r`
+has only a `q` port for direct attention edges. Its shared keys and values
+have no independent intervention sites there. The search tests `k` and `v`
+on selected heads in the producer block, with writers strictly before that
+block. Each such test measures the producer head's output. The same rules
+apply to explicit candidates.
+
 ```python
 from algo.circuits import Circuit, discover
 

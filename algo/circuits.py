@@ -73,12 +73,16 @@ def _candidates(model, panel, heads, units):
 
     selected = best("attn.hook_z", heads)
     neurons = best("mlp.hook_post", units)
+    # Edge replay keeps only the named query head's output. Redirecting a
+    # shared reader's K/V to its producer would measure a different head.
+    layers = {layer for layer, _ in selected}
+    ports = {r: ("q", "k", "v") if model.kv_source(r) == r else ("q",) for r in layers}
     parallel = model.layer_parallel_residual
     edges = []
     for l, h in selected:
         for r, i in selected:
             if l < r:
-                edges.extend(Edge(l, h, r, i, port) for port in ("q", "k", "v"))
+                edges.extend(Edge(l, h, r, i, port) for port in ports[r])
         for r, i in neurons:
             if l < r or (l == r and not parallel[l]):
                 edges.append(Edge(l, h, r, i, "mlp"))

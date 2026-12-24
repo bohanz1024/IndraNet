@@ -5,7 +5,6 @@
 #include <string_view>
 
 #include "model/transformer/ops.h"
-#include "model/program/program.h"
 #include "support/settings.h"
 
 namespace tfi {
@@ -22,16 +21,45 @@ int hook_point(const std::string& port) {
     return static_cast<int>(std::ranges::find(kPorts, port) - kPorts);
 }
 
+void bind_tensors(detail::Executable& exe, const DecoderProgram& p, BlockProgram& b, int64_t entry, int64_t end) {
+    exe.composed = exe.cpu_vjp = true;
+    b.heads = b.config.n_heads;
+    b.window = b.config.sliding_window.value_or(0);
+    exe.hooks.push_back(b.hooks[kHookResidPre]);
+    b.tensors.assign(p.values.begin() + entry, p.values.begin() + end - 1);
+    b.tensors.front().inputs.clear();
+    for (int i = 0; i < std::ssize(b.tensors); ++i) {
+        auto& v = b.tensors[i];
+        v.last_use -= entry;
+        if (!i) continue;
+        for (auto& src : v.inputs) src -= entry;
+        if (v.tensor.op == "attention") {
+            // The contracted attention kernel owns these points, including
+            // post-hook keys/values and the observed attention pattern.
+            for (int point : {kHookQ, kHookK, kHookV, kHookPattern, kHookZ}) {
+                exe.hooks.push_back(b.hooks[point]);
+                if (point != kHookZ) exe.saves.insert(b.hooks[point]);
+            }
+        } else if (!v.port.empty()) exe.hooks.push_back(v.port);
+        b.steps.push_back({Step::tensor, 0, -1, i, -1, kHookPoints});
+    }
+    b.result = static_cast<int>(b.tensors.size()) - 1;
+    b.steps.push_back({Step::alias, b.result, -1, b.result, -1, kHookResidPost});
+    exe.hooks.push_back(b.hooks[kHookResidPost]);
+}
+
 void bind_block(detail::Executable& exe, const DecoderProgram& p, int64_t layer) {
     auto& b = exe.blocks[layer];
-    const auto& key = p.values[p.state[layer].first];
-    b.kv_heads = key.shape[0];
-    b.width = key.shape[2];
+    if (const auto key = p.state[layer].first; key >= 0) {
+        b.kv_heads = p.values[key].shape[0];
+        b.width = p.values[key].shape[2];
+    }
     const auto prefix = detail::layer_prefix(layer);
     for (int i = 0; i < kHookPoints; ++i) b.hooks[i] = prefix + kHookSuffix[i];
 
     const int64_t entry = p.entries[layer];
     const int64_t end = p.entries[layer + 1] + (layer + 1 == std::ssize(p.state) ? 1 : 0);
+    if (p.values[entry + 1].op == "tensor") return bind_tensors(exe, p, b, entry, end);
     std::array<int64_t, BlockProgram::slots> live;
     live.fill(-1);
     live[0] = entry;
@@ -141,6 +169,14 @@ void bind_reverse(detail::Executable& exe, const DecoderProgram& p) {
     };
     for (const auto& rule : p.reverse.steps) {
         const auto& v = p.values[rule.id];
+        if (v.op == "tensor") {
+            // The verified pullback uses the forward operand order for
+            // both reads and targets, including repeated edges. Its name
+            // is a user observation, never a native operation role.
+            const int src = static_cast<int>(rule.id - p.entries[v.layer]);
+            exe.reverse.back().steps.push_back({Pullback::tensor, src, -1, kHookPoints});
+            continue;
+        }
         if (v.layer < 0) {
             if (v.port == "final") exe.final_norm = rule.op == "normalize_vjp";
             if (rule.op == "readout_vjp") exe.unembedding = v.weights.front();
@@ -152,6 +188,15 @@ void bind_reverse(detail::Executable& exe, const DecoderProgram& p) {
             next = 0;
         }
         auto& block = exe.reverse.back();
+        if (!exe.blocks[v.layer].tensors.empty()) {
+            const auto entry = p.entries[v.layer];
+            const int src = static_cast<int>(rule.id - entry);
+            if (v.port == "residual") block.residual = src;
+            else
+                block.steps.push_back(
+                    {Pullback::identity, src, static_cast<int>(rule.targets[0] - entry), kHookResidPost});
+            continue;
+        }
         if (v.port == "residual") {
             block.residual = slot(rule.id);
             continue;
@@ -183,9 +228,11 @@ void bind_reverse(detail::Executable& exe, const DecoderProgram& p) {
     for (size_t i = 0; i < p.values.size(); ++i) {
         if (p.reverse.last_use[i] < 0) continue;
         const auto& v = p.values[i];
+        if (v.op == "tensor") continue;
         if (v.port == "embedding") exe.saves.insert("hook_embed");
         if (v.layer < 0) continue;
         const auto& b = exe.blocks[v.layer];
+        if (v.port == "residual" && !b.tensors.empty()) continue;  // retained in the tape
         if (v.port == "side_input") exe.saves.insert(b.side_input);
         else exe.saves.insert(b.hooks.at(hook_point(v.port)));
     }
@@ -239,7 +286,8 @@ void TransformerModel::bind_program(const detail::DecoderProgram* external) {
         auto& b = exe->blocks[i];
         b.config = cfg_.layer_config(i);
         b.layer = i;
-        b.source = p.values[p.state[i].first].layer;
+        const auto key = p.state[i].first;
+        b.source = key < 0 ? i : p.values[key].layer;
         b.pairs = p.layout.layers[i].pairs;
         if (p.layout.layers[i].value_norm) b.value_norm = Tensor({b.config.head_dim()}, 1.f);
         if (b.source != i) exe->shared_kv = exe->blocks[b.source].shared = true;

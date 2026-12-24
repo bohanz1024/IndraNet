@@ -9,6 +9,7 @@
 #include "mlir/IR/Verifier.h"
 
 #include "lowering.h"
+#include "mdl.h"
 
 #define GET_OP_CLASSES
 #include "TFIOps.h.inc"
@@ -42,6 +43,19 @@ void result_type(mlir::OpBuilder& b, mlir::OperationState& state, Shape dims, bo
     state.addAttribute("id", b.getI64IntegerAttr(id));
 }
 
+void attributes(mlir::OpBuilder& b, mlir::OperationState& state, const ::tfi::detail::TensorOp& t) {
+    state.addAttribute("kind", b.getStringAttr(t.op));
+    if (!t.mode.empty()) state.addAttribute("mode", b.getStringAttr(t.mode));
+    if (!t.axes.empty()) state.addAttribute("axes", b.getDenseI64ArrayAttr(t.axes));
+    if (t.axis) state.addAttribute("axis", b.getI64IntegerAttr(t.axis));
+    if (t.stop) {
+        state.addAttribute("start", b.getI64IntegerAttr(t.start));
+        state.addAttribute("stop", b.getI64IntegerAttr(t.stop));
+    }
+    if (t.number) state.addAttribute("number", b.getF64FloatAttr(t.number));
+    if (t.fraction != 1) state.addAttribute("fraction", b.getF64FloatAttr(t.fraction));
+}
+
 void import_graph(mlir::ModuleOp module, const ::tfi::detail::DecoderProgram& program, const ModelConfig& cfg) {
     mlir::OpBuilder b(module.getContext());
     b.setInsertionPointToEnd(module.getBody());
@@ -53,7 +67,8 @@ void import_graph(mlir::ModuleOp module, const ::tfi::detail::DecoderProgram& pr
         mlir::OperationState state(module.getLoc(), "tfi." + v.op);
         for (auto input : v.inputs) state.addOperands(values.at(input));
         result_type(b, state, v.shape, v.dtype == "i64", values.size());
-        state.addAttribute("port", b.getStringAttr(v.port));
+        if (v.op == "tensor") attributes(b, state, v.tensor);
+        else state.addAttribute("port", b.getStringAttr(v.port));
         state.addAttribute("layer", b.getI64IntegerAttr(v.layer));
         if (!v.weights.empty()) {
             llvm::SmallVector<mlir::Attribute> refs;
@@ -71,6 +86,7 @@ void import_graph(mlir::ModuleOp module, const ::tfi::detail::DecoderProgram& pr
     outputs.addAttribute("id", b.getI64IntegerAttr(values.size()));
     outputs.addOperands(values.back());
     for (auto [k, v] : program.state) {
+        if (k < 0) continue;
         outputs.addOperands(values.at(k));
         outputs.addOperands(values.at(v));
     }
@@ -177,6 +193,7 @@ void export_graph(mlir::ModuleOp module, auto& choices) {
             auto& v = choices.at(id(&op));
             if (llvm::isa<ActivateOp>(op))
                 v.kernel = op.getAttrOfType<mlir::StringAttr>("activation").str();
+            else if (auto primitive = llvm::dyn_cast<ComputeOp>(op)) v.kernel = primitive.getKind().str();
             else v.kernel = op.getName().stripDialect().str();
         }
     }
@@ -247,6 +264,79 @@ void reverse_ssa(mlir::ModuleOp module, ::tfi::detail::DecoderProgram& graph) {
 }
 
 }  // namespace
+
+// Import the source before attempting any contraction. Value IDs carry
+// symbols, checkpoint references and observations through local rewrites.
+::tfi::detail::DecoderProgram lower_mdl(Graph graph, int64_t max_seq_len, bool dump) {
+    mlir::MLIRContext ctx(mlir::MLIRContext::Threading::DISABLED);
+    ctx.getOrLoadDialect<TFIDialect>();
+    mlir::OwningOpRef<mlir::ModuleOp> module(mlir::ModuleOp::create(mlir::UnknownLoc::get(&ctx)));
+    mlir::IRRewriter rw(&ctx);
+    rw.setInsertionPointToEnd(module->getBody());
+    std::vector<mlir::Value> values;
+    for (const auto& v : graph.values) {
+        mlir::OperationState state(module->getLoc(), ExprOp::getOperationName());
+        for (auto i : v.inputs) state.addOperands(values.at(i));
+        result_type(rw, state, v.shape, v.integer, values.size());
+        attributes(rw, state, v);
+        values.push_back(rw.create(state)->getResult(0));
+    }
+    mlir::OperationState outputs(module->getLoc(), OutputsOp::getOperationName());
+    for (auto [_, i] : graph.outputs) outputs.addOperands(values.at(i));
+    for (auto [_, i] : graph.updates) outputs.addOperands(values.at(i));
+    rw.create(outputs);
+    if (failed(mlir::verify(*module))) throw std::runtime_error("invalid MDL dataflow");
+    if (dump) module->print(llvm::errs());
+
+    // Eliminate unnamed identities. A named observation is an execution
+    // boundary even if the two values happen to be equal at compile time.
+    for (auto& op : llvm::make_early_inc_range(module->getBody()->getOperations())) {
+        if (llvm::isa<OutputsOp>(op)) continue;
+        auto& v = graph.values[id(&op)];
+        v.inputs.clear();
+        for (auto arg : op.getOperands()) v.inputs.push_back(id(arg.getDefiningOp()));
+        if (v.op != "identity" || !v.name.empty() || op.use_empty()) continue;
+        if (llvm::any_of(op.getUsers(), [](Operation* u) { return llvm::isa<OutputsOp>(u); })) continue;
+        values[id(&op)] = op.getOperand(0);
+        rw.replaceOp(&op, op.getOperand(0));
+    }
+    if (auto native = contract_decoder(graph, max_seq_len)) return std::move(*native);
+
+    Regions regions;
+    // Contract a subgraph only if every interior SSA result is private.
+    // Appends have one extra use by the state return. Their current K/V
+    // producers become explicit operands of the fused region.
+    for (auto& op : *module->getBody()) {
+        if (!llvm::isa<ExprOp>(op)) continue;
+        auto a = match_attention(graph, id(&op));
+        if (!a) continue;
+        auto single = [&](int64_t i) {
+            int n = 0;
+            for (auto* user : values[i].getUsers()) n += !llvm::isa<OutputsOp>(user);
+            return n == 1;
+        };
+        if (!single(a->query) || !single(a->key) || !single(a->value) || !llvm::all_of(a->region, single)) continue;
+        auto* old = values[a->context].getDefiningOp();
+        rw.setInsertionPoint(old);
+        mlir::OperationState state(old->getLoc(), AttentionOp::getOperationName());
+        state.addOperands({values[a->query], values[a->key], values[a->value]});
+        state.addTypes(old->getResultTypes());
+        state.addAttribute("id", rw.getI64IntegerAttr(a->context));
+        state.addAttribute("scale", rw.getF64FloatAttr(a->scale));
+        state.addAttribute("window", rw.getI64IntegerAttr(a->window));
+        auto* region = rw.create(state);
+        values[a->context] = region->getResult(0);
+        rw.replaceOp(old, region);
+        auto& v = regions[a->context];
+        v.shape = graph.values.at(a->context).shape;
+        v.op = "attention";
+        v.axis = region->getAttrOfType<mlir::IntegerAttr>("window").getInt();
+        v.number = region->getAttrOfType<mlir::FloatAttr>("scale").getValueAsDouble();
+        for (auto arg : region->getOperands()) v.inputs.push_back(id(arg.getDefiningOp()));
+    }
+    if (failed(mlir::verify(*module))) throw std::runtime_error("invalid MDL regions");
+    return compose(graph, regions, max_seq_len);
+}
 
 void lower(::tfi::detail::DecoderProgram& program, const ModelConfig& config, bool dump) {
     mlir::MLIRContext ctx(mlir::MLIRContext::Threading::DISABLED);

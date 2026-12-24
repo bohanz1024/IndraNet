@@ -6,6 +6,52 @@
 
 namespace {
 
+// Exercise portable tensor schedules in builds without the offline compiler.
+// Both uses of h contribute to its derivative. Neither block owns a cache.
+void test_tensor_program(const std::string& path) {
+    const std::string text = R"({"vocab_size":50,"d_model":8,"n_layers":2,"n_heads":1,"positional":"none",)"
+                             R"("mlp":"none","norm":"none","tie_embeddings":true})";
+    const auto cfg = ModelConfig::from_json(text);
+    std::vector<detail::BlockBody> bodies(2);
+    for (int i = 0; i < 2; ++i) {
+        auto emit = [&](std::string op, Shape inputs) -> detail::ProgramValue& {
+            auto& v = bodies[i].values.emplace_back();
+            v.op = "tensor";
+            v.tensor.op = std::move(op);
+            v.inputs = std::move(inputs);
+            v.shape = {-1, 8};
+            return v;
+        };
+        auto& h = emit("activate", {0});
+        h.port = i ? "residual" : "output";  // custom names can coincide with native roles
+        h.tensor.mode = "tanh";
+        emit("multiply", {1, 1});
+        emit("add", {0, 2});
+    }
+    auto p = detail::build_program(cfg, false, {}, bodies);
+    p.config = text;
+    detail::specialize_program(p, cfg);
+    const auto serialized = detail::program_json(p);
+    CHECK(detail::program_json(detail::parse_program(serialized)) == serialized);
+    Tensor table({50, 8});
+    for (int i = 0; i < table.numel(); ++i) table.data[i] = 0.2f * std::sin(float(i));
+    save_safetensors(path, {{"embed.weight", "F32", table.shape, table.ptr()}}, {{"tfi_program", serialized}});
+    const auto model = TransformerModel::load(path);
+    std::remove(path.c_str());
+    test_gradients(model);
+    const Tokens prompt{2, 8, 7, 1};
+    const auto want = model.forward(prompt);
+    KVCache cache;
+    model.forward_cached({2, 8, 7}, cache);
+    check_close(model.forward_cached({1}, cache), model.forward(prompt, nullptr, true));
+    CHECK_THROWS(cache.keys(0));
+    CHECK_THROWS(cache.values(1));
+    cache.truncate(0);
+    check_close(model.forward_cached(prompt, cache), want);
+    p.values[p.entries[0] + 1].inputs.front()++;
+    CHECK_THROWS(detail::verify_program(p, cfg, false));
+}
+
 void test_shared_program(const std::string& path) {
     const std::string text = R"({"vocab_size":50,"d_model":32,"n_layers":3,"n_heads":4,"n_kv_heads":2,)"
                              R"("qk_norm":true,"bias":["qkv"],"d_mlp":48,"norm_position":"sandwich","embed_scale":true})";
@@ -145,4 +191,5 @@ void test_program() {
     check_close(edited, native.forward(prompt, &edit));
     check_close(loaded.forward(prompt), want);
     test_shared_program(path);
+    test_tensor_program(path);
 }

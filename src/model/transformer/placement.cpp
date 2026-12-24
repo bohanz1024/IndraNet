@@ -6,6 +6,7 @@
 
 #include "backend/backend.h"
 #include "backend/device.h"
+#include "model/transformer/binding.h"
 #include "model/transformer/ops.h"
 #include "support/settings.h"
 #include "tfi/device.h"
@@ -107,7 +108,8 @@ Gpu* single_pass_gpu(const TransformerModel& m, int64_t layer, int64_t T) {
 }
 
 Gpu* cached_pass_gpu(const TransformerModel& m, int64_t rows, bool fresh) {
-    if (!g_gpu_resident.load() || !may_use_gpu() || !gpu_attention_fits(m, 0)) return nullptr;
+    if (!g_gpu_resident.load() || !may_use_gpu() || Executable::get(m).composed || !gpu_attention_fits(m, 0))
+        return nullptr;
     if (fresh) return single_pass_gpu(m, 0, rows);
     if (gpu_only() || rows >= gpu_rows(m, fp16_passes(m)) || block_weights(m) >= knob(Knob::decode_weights))
         return m.gpu();
@@ -133,7 +135,7 @@ bool unembed_on_gpu(const TransformerModel& m, const RowBatch* batch, const Tens
 
 // A single pass (batch.whole) comes here only if single_pass_on_gpu chose the GPU for it.
 bool blocks_on_gpu(const TransformerModel& m, const RowBatch& batch, int64_t R, int64_t layer) {
-    if (!g_gpu_resident.load() || !batch.gpu) return false;
+    if (!g_gpu_resident.load() || !batch.gpu || Executable::get(m).composed) return false;
     // A live host cache (e.g. rectangular pattern callbacks) must stay on the CPU.
     if (needs_resume_state(m) && (!batch.state.host.empty() || !gpu_attention_fits(m, layer))) return false;
     return batch.whole || batch.fused || R >= gpu_rows(m, batch.fp16);

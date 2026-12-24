@@ -40,6 +40,10 @@ void add_kv_rounding(Hooks& h, int64_t layers) {
         },
         [](const std::string&, Tensor& a) { round_to_half_(a); });
 }
+
+// Slots keep layer indexing stable even for stateless blocks and shared readers.
+bool owns_kv(const auto& slot) { return slot.H && slot.alias < 0; }
+
 // Floats a KV slot needs for n values: n, or for fp16 values half that.
 int64_t kv_floats(bool half, int64_t n) { return half ? (n + 1) / 2 : n; }
 // Positions [from, to) of a CPU cache layer (H, c, D: float32 f, or for an fp16 cache fp16 bits h) into a GPU
@@ -113,7 +117,7 @@ void KVCache::shapes(const TransformerModel& m) {
 void KVCache::reserve_cpu(int64_t n) const {
     for (int pass = 0; pass < 2; ++pass)
         for (Store& t : pass ? v_ : k_) {
-            if (t.alias >= 0 || n <= t.cap) continue;
+            if (!owns_kv(t) || n <= t.cap) continue;
             // geometrically, with room after a prompt, so that appending one position at a time stays linear
             const int64_t grown = std::max({n + std::max<int64_t>(16, n / 2), 2 * t.cap});
             auto regrow = [&](auto& old) {
@@ -161,7 +165,7 @@ int64_t KVCache::clamped() const {
     int64_t n = 0;
     for (size_t l = 0; l < k_.size(); ++l) {
         const auto& s = k_[l];
-        if (s.alias >= 0) continue;
+        if (!owns_kv(s)) continue;
         const int64_t stride = on_gpu ? gpu_->positions() : s.cap;
         const auto* k = on_gpu ? reinterpret_cast<const uint16_t*>(gpu_->layers[l].k->data()) : s.h.data();
         const auto* v = on_gpu ? reinterpret_cast<const uint16_t*>(gpu_->layers[l].v->data()) : v_[l].h.data();
@@ -180,7 +184,7 @@ void KVCache::sync_cpu() const {
     reserve_cpu(len_);
     const int64_t Tp = gpu_->positions(), base = gpu_->base(region_);
     for (size_t l = 0; l < k_.size(); ++l) {
-        if (k_[l].alias >= 0) continue;
+        if (!owns_kv(k_[l])) continue;
         const int64_t H = k_[l].H, c = k_[l].cap, D = k_[l].D;
         for (int64_t h = 0; h < H; ++h) {
             const int64_t from = (h * Tp + base + cpu_len_) * D, n = (len_ - cpu_len_) * D, to = (h * c + cpu_len_) * D;
@@ -225,7 +229,7 @@ void KVCache::check() const {
     if (!gpu_ || both == 0) return;
     const int64_t Tp = gpu_->positions(), base = gpu_->base(region_);
     for (size_t l = 0; l < k_.size(); ++l) {
-        if (k_[l].alias >= 0) continue;
+        if (!owns_kv(k_[l])) continue;
         const int64_t H = k_[l].H, c = k_[l].cap, D = k_[l].D;
         for (int64_t h = 0; h < H; ++h) {
             const int64_t from = (h * Tp + base) * D, to = h * c * D, n = both * D;
@@ -249,6 +253,7 @@ Tensor KVCache::read(int64_t layer, bool values) const {
     if (layer < 0 || layer >= std::ssize(k_))
         throw std::out_of_range(
             std::format("KVCache: no layer {}{}", layer, (k_.empty() ? " (the cache is empty)" : "")));
+    if (!k_[layer].H) throw std::invalid_argument(std::format("KVCache: layer {} has no keys or values", layer));
     const detail::KVRef r = ref(layer, values);
     Tensor out({r.H, len_, r.D});
     for (int64_t h = 0; h < r.H; ++h) {  // positions [0, len_) of each head, as float32 (fp16 values widened exactly)
@@ -262,8 +267,10 @@ Tensor KVCache::values(int64_t layer) const { return read(layer, true); }
 
 void KVCache::prefix_refs(std::vector<detail::LayerKV>& layers) const {
     sync_cpu();
-    layers.reserve(k_.size());
-    for (int64_t l = 0; l < std::ssize(k_) && len_; ++l) layers.push_back({ref(l, false), ref(l, true)});
+    if (!len_) return;
+    layers.resize(k_.size());
+    for (int64_t l = 0; l < std::ssize(k_); ++l)
+        if (k_[l].H) layers[l] = {ref(l, false), ref(l, true)};
 }
 
 void TransformerModel::check_cache(const KVCache& cache) const {
@@ -314,8 +321,9 @@ std::shared_ptr<GpuKV> Forward::allocate(const TransformerModel& m, std::vector<
     for (int64_t reader = first; reader < m.cfg().n_layers; ++reader) {
         const int64_t l = m.kv_source(reader);
         if (device->layers[l].k) continue;
-        const ModelConfig& c = m.layer_cfg(l);
-        const int64_t n = kv_floats(half, c.kv_heads() * device->positions() * c.head_dim());
+        const auto& block = block_program(m, l);
+        if (!block.kv_heads) continue;
+        const int64_t n = kv_floats(half, block.kv_heads * device->positions() * block.width);
         device->layers[l] = {device->gpu->buffer(n), device->gpu->buffer(n)};
     }
     return device;
@@ -323,11 +331,13 @@ std::shared_ptr<GpuKV> Forward::allocate(const TransformerModel& m, std::vector<
 
 std::shared_ptr<GpuKV> Forward::observed(const TransformerModel& m, std::span<const LayerKV> prefix, int64_t first) {
     if (std::ssize(prefix) != m.cfg().n_layers) throw std::invalid_argument("run_job: invalid baseline layer count");
-    const int64_t T = prefix[m.kv_source(first)].k.T;
+    int64_t T = 0;
     for (int64_t l = first; l < m.cfg().n_layers; ++l) {
-        const auto& c = m.layer_cfg(l);
-        const auto& pair = prefix[m.kv_source(l)];
-        pair.check_fp32(c.kv_heads(), c.head_dim());
+        const auto& block = block_program(m, l);
+        if (!block.kv_heads) continue;
+        const auto& pair = prefix[block.source];
+        pair.check_fp32(block.kv_heads, block.width);
+        if (!T) T = pair.k.T;
         if (pair.k.T != T || T <= 0) throw std::invalid_argument("run_job: inconsistent baseline lengths");
     }
     // Observations are float32 even for half-weight models. They already have the
@@ -379,7 +389,7 @@ void Forward::prepare_device() {
         // A repair also needs the position itself at unchanged earlier layers, and any later
         // rows retained for replay. Whenever the GPU lacks rows, the CPU has all of them.
         for (int64_t l = 0; l < m.cfg().n_layers; ++l) {
-            if (c.k_[l].alias >= 0) continue;
+            if (!owns_kv(c.k_[l])) continue;
             auto upload = [&](Gpu::Buffer& buffer, const KVCache::Store& src) {
                 upload_rows(buffer, device->half, src.f.data(), src.h.data(), src.H, src.cap, src.D, device->positions(),
                             device->base(s.source), c.gpu_len_, c.len_);
@@ -424,7 +434,7 @@ void Forward::prepare_state(Hooks& hooks) {
         }
     }
     // Even a discarded suffix must attend to K/V at the cache's precision.
-    if (needs_resume_state(m) && !fresh) rows.gpu = single_pass_gpu(m, 0, rows.rows());
+    if ((needs_resume_state(m) || Executable::get(m).composed) && !fresh) rows.gpu = single_pass_gpu(m, 0, rows.rows());
     if (rows.fp16) add_kv_rounding(hooks, L);
     if (rows.state.update == StateUpdate::discard) return;
     k.resize(L);
@@ -453,8 +463,9 @@ void Forward::commit_state() {
     if (!rows.state.device) {
         // Validate every layer before making any part of the pass visible.
         for (int64_t l = first; l < L; ++l) {
-            if (m.kv_source(l) != l) continue;
-            const Shape want{m.layer_cfg(l).kv_heads(), rows.rows_at(l), m.layer_cfg(l).head_dim()};
+            const auto& block = block_program(m, l);
+            if (!block.kv_heads || block.source != l) continue;
+            const Shape want{block.kv_heads, rows.rows_at(l), block.width};
             if (k[l].shape != want || v[l].shape != want)
                 throw std::runtime_error(std::format("forward_cached: {}attn's keys or values are not {}",
                                                      layer_prefix(l), shape_str(want)));
@@ -471,7 +482,7 @@ void Forward::commit_state() {
         } else {
             c.reserve_cpu(end);
             for (int64_t l = s.layer; l < L; ++l) {
-                if (c.k_[l].alias >= 0) continue;
+                if (!owns_kv(c.k_[l])) continue;
                 c.put(c.k_[l], k[l], rows.offset[i], s.len, s.start);
                 c.put(c.v_[l], v[l], rows.offset[i], s.len, s.start);
             }

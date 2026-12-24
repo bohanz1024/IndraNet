@@ -80,11 +80,19 @@ std::string program_json(const DecoderProgram& p) {
     out += R"(},"entries":)" + numbers(p.entries);
     out += R"(,"state":)" + list(p.state, [](const auto& kv) { return numbers({kv.first, kv.second}); });
     out += R"(,"values":)" + list(p.values, [](const ProgramValue& v) {
+               std::string attrs;
+               if (v.op == "tensor") {
+                   const auto& t = v.tensor;
+                   attrs = std::format(R"(,"tensor":{{"op":{},"mode":{},"axes":{},"axis":{},"start":{},"stop":{},)"
+                                       R"("number":{},"fraction":{}}})",
+                                       json::quote(t.op), json::quote(t.mode), numbers(t.axes), t.axis, t.start, t.stop,
+                                       t.number, t.fraction);
+               }
                return std::format(R"({{"op":{},"port":{},"layer":{},"inputs":{},"weights":{},"shape":{},"dtype":{},)"
-                                  R"("kernel":{},"group":{},"last_use":{}}})",
+                                  R"("kernel":{},"group":{},"last_use":{}{}}})",
                                   json::quote(v.op), json::quote(v.port), v.layer, numbers(v.inputs),
                                   list(v.weights, json::quote), numbers(v.shape), json::quote(v.dtype),
-                                  json::quote(v.kernel), v.group, v.last_use);
+                                  json::quote(v.kernel), v.group, v.last_use, attrs);
            });
     out += R"(,"reverse":{"last_use":)" + numbers(p.reverse.last_use);
     out += R"(,"steps":)" + list(p.reverse.steps, [](const Adjoint& step) {
@@ -123,9 +131,16 @@ DecoderProgram parse_program(const std::string& text) {
         p.state.emplace_back(integer(pair[0]), integer(pair[1]));
     }
     for (const auto& v : array(root.at("values"))) {
-        fields(v, 10);
         ProgramValue& out = p.values.emplace_back();
         out.op = v.at("op").as_string();
+        fields(v, out.op == "tensor" ? 11 : 10);
+        if (out.op == "tensor") {
+            const auto& t = v.at("tensor");
+            fields(t, 8);
+            out.tensor = {t.at("op").as_string(),     t.at("mode").as_string(),    integers(t.at("axes")),
+                          integer(t.at("axis")),      integer(t.at("start")),      integer(t.at("stop")),
+                          t.at("number").as_number(), t.at("fraction").as_number()};
+        }
         out.port = v.at("port").as_string();
         out.layer = integer(v.at("layer"));
         out.inputs = integers(v.at("inputs"));
@@ -158,7 +173,8 @@ void schedule(const DecoderProgram& p, const ModelConfig& cfg, DecoderProgram* o
     std::iota(last.begin(), last.end(), int64_t{0});
     for (int64_t i = 0; i < end; ++i)
         for (auto src : p.values[i].inputs) last.at(src) = i;
-    for (const auto& [k, v] : p.state) last.at(k) = last.at(v) = end;
+    for (const auto& [k, v] : p.state)
+        if (k >= 0) last.at(k) = last.at(v) = end;
     last.back() = end;
 
     ModelConfig c = cfg;
@@ -166,7 +182,7 @@ void schedule(const DecoderProgram& p, const ModelConfig& cfg, DecoderProgram* o
     for (int64_t i = 0; i < end; ++i) {
         const auto& v = p.values[i];
         if (i && v.layer != p.values[i - 1].layer) c = v.layer < 0 ? cfg : cfg.layer_config(v.layer);
-        std::string kernel = v.op;
+        std::string kernel = v.op == "tensor" ? v.tensor.op : v.op;
         if (v.op == "normalize") kernel = c.layernorm() ? "layer_norm" : "rms_norm";
         else if (v.op == "activate") kernel = c.mlp_activation();
         else if (v.op == "causal") kernel = c.sliding_window ? "window_attention" : "full_attention";
@@ -238,6 +254,10 @@ Adjoint adjoint(const DecoderProgram& p, int64_t id) {
         while (values[head].op != "linear") head = values[head].inputs.front();
         return values[head].inputs.front();
     };
+    if (v.op == "tensor") {
+        if (a.empty()) return {};
+        return {v.tensor.op + "_vjp", id, a, a};
+    }
     if (v.port == "embedding" || v.port == "position") return {};  // activation boundaries
     if (v.op == "softcap") emit("softcap_vjp", a, {id});
     else if (v.op == "identity" || v.op == "add") emit(v.op + "_vjp", a);
@@ -295,6 +315,17 @@ void verify_weights(const DecoderProgram& p, const std::function<const Shape*(co
                 throw std::runtime_error("model file has undeclared bias " + bias);
         }
     }
+}
+
+ModelConfig DecoderProgram::execution_config(const ModelConfig& checkpoint) const {
+    if (std::ranges::none_of(values, [](const auto& v) { return v.op == "tensor"; })) return checkpoint;
+    // A checkpoint describes its original equations. An explicit definition
+    // may change those equations, while retaining the same model interface.
+    auto c = ModelConfig::from_json(config);
+    require(c.vocab_size == checkpoint.vocab_size && c.d_model == checkpoint.d_model &&
+                c.n_layers == checkpoint.n_layers && c.max_seq_len == checkpoint.max_seq_len,
+            "model configuration mismatch");
+    return c;
 }
 
 void DecoderProgram::check_layout(const DecoderProgram& embedded) const {

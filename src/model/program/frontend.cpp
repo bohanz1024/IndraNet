@@ -36,13 +36,16 @@ auto attributes(const ModelConfig& c) {
 // In verification mode compare each value as it is emitted. Never follow an
 // unverified edge or materialize a second graph alongside the imported one.
 DecoderProgram graph(const ModelConfig& cfg, bool separate_unembed, const DecoderLayout& layout,
-                     const DecoderProgram* imported) {
+                     const DecoderProgram* imported, const std::vector<BlockBody>& bodies = {}) {
     cfg.validate();
     DecoderProgram p;
     if ((imported || !layout.layers.empty()) && std::ssize(layout.layers) != cfg.n_layers)
         throw std::invalid_argument("TFI program: invalid layer count");
     if (layout.side < 0 || (layout.side && (cfg.embedding_positional() || !cfg.has_norm() || cfg.layernorm())))
         throw std::invalid_argument("TFI program: incompatible side inputs");
+    if (!bodies.empty() && std::ssize(bodies) != cfg.n_layers)
+        throw std::invalid_argument("TFI program: invalid block count");
+    std::set<std::string> ports;
     p.layout.side = layout.side;
     const auto& values = imported ? imported->values : p.values;
     int64_t next = 0;
@@ -70,13 +73,17 @@ DecoderProgram graph(const ModelConfig& cfg, bool separate_unembed, const Decode
         }
         return id;
     };
+    auto declare = [&](const std::string& key, const Shape& shape) {
+        const auto [it, added] = p.weights.emplace(key, shape);
+        if (!added && it->second != shape) throw std::invalid_argument("inconsistent shape for " + key);
+    };
     auto parameter = [&](const std::string& name, Shape shape, bool bias = false) {
         if (shape.size() == 2) product(shape[0], shape[1]);
-        p.weights.emplace(name + ".weight", shape);
+        declare(name + ".weight", shape);
         std::vector<std::string> refs{name + ".weight"};
         if (bias) {
             refs.push_back(name + ".bias");
-            p.weights.emplace(refs.back(), Shape{shape[0]});
+            declare(refs.back(), {shape[0]});
         }
         return refs;
     };
@@ -128,6 +135,22 @@ DecoderProgram graph(const ModelConfig& cfg, bool separate_unembed, const Decode
         };
         const auto pre = emit("identity", "residual", {x}, residual);
         p.entries.push_back(pre);
+        if (!bodies.empty() && !bodies[layer].values.empty()) {
+            for (const auto& [key, shape] : bodies[layer].weights) declare(key, shape);
+            for (auto v : bodies[layer].values) {
+                v.layer = layer;
+                for (auto& input : v.inputs) input += pre;
+                p.values.push_back(std::move(v));
+            }
+        }
+        if (next < std::ssize(values) && values[next].op == "tensor") {
+            if (layout.side || spec != LayerLayout{layer})
+                throw std::invalid_argument("TFI program: incompatible block layout");
+            while (next < std::ssize(values) && values[next].op == "tensor") ++next;
+            verify_body(p, imported ? *imported : p, c, next, ports);
+            x = emit("identity", "output", {next - 1}, residual);
+            continue;
+        }
         const auto a = norm(c, "attention_in", pre, c.post_norm() ? "" : b + "ln1");
         const auto q = linear("q_proj", a, "attn.q_proj", product(H, D), "qkv");
         const auto k = writer ? linear("k_proj", a, "attn.k_proj", product(G, D), "qkv") : -1;
@@ -147,7 +170,7 @@ DecoderProgram graph(const ModelConfig& cfg, bool separate_unembed, const Decode
             p.state.emplace_back(key, value);
         } else {
             const auto owner = p.state[spec.source];
-            if (values[owner.first].shape != Shape{G, -1, D})
+            if (owner.first < 0 || values[owner.first].op == "tensor" || values[owner.first].shape != Shape{G, -1, D})
                 throw std::invalid_argument("TFI program: incompatible shared K/V dimensions");
             p.state.push_back(owner);
         }
@@ -200,8 +223,9 @@ DecoderProgram graph(const ModelConfig& cfg, bool separate_unembed, const Decode
 
 }  // namespace
 
-DecoderProgram build_program(const ModelConfig& cfg, bool separate_unembed, const DecoderLayout& layout) {
-    return graph(cfg, separate_unembed, layout, nullptr);
+DecoderProgram build_program(const ModelConfig& cfg, bool separate_unembed, const DecoderLayout& layout,
+                             const std::vector<BlockBody>& bodies) {
+    return graph(cfg, separate_unembed, layout, nullptr, bodies);
 }
 
 void verify_graph(const DecoderProgram& p, const ModelConfig& cfg, bool separate_unembed) {

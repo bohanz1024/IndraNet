@@ -1,5 +1,7 @@
-// Logical MDL values exist only while translating a definition to a decoder.
+// The source graph and region matches live only in the offline compiler.
 #pragma once
+
+#include <optional>
 
 #include "model/program/program.h"
 
@@ -7,12 +9,10 @@ namespace tfi::compiler {
 
 using Ports = std::map<std::string, int64_t>;
 
-struct Value {
-    std::string op, name, mode;
-    Shape inputs, shape, axes;
+struct Value : detail::TensorOp {
+    std::string name;
+    Shape inputs, shape;
     bool integer = false;
-    int64_t axis = 0, start = 0, stop = 0;
-    double number = 0, fraction = 1;
 };
 
 struct Graph {
@@ -22,6 +22,23 @@ struct Graph {
 };
 
 Graph parse_mdl(const json::Value& root);
-detail::DecoderProgram recognize(const Graph& graph, int64_t max_seq_len);
+struct Attention {
+    int64_t context, query, key, value, window;
+    double scale;
+    Shape region;
+};
+// A block contraction is independent of its neighbors. The same block
+// verifier and native scheduling passes are used for mixed definitions.
+struct NativeBlock {
+    detail::LayerLayout layout;
+    Ports weights;
+    std::string fields;
+};
+using Regions = std::map<int64_t, Value>;
+std::optional<NativeBlock> match_block(const Graph& graph, int64_t layer, int64_t start, int64_t end);
+std::optional<Attention> match_attention(const Graph& graph, int64_t merged);
+std::optional<detail::DecoderProgram> contract_decoder(const Graph& graph, int64_t max_seq_len);
+detail::DecoderProgram compose(const Graph& graph, const Regions& regions, int64_t max_seq_len);
+detail::DecoderProgram lower_mdl(Graph graph, int64_t max_seq_len, bool dump);
 
 }  // namespace tfi::compiler

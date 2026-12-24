@@ -61,25 +61,89 @@ The [decoder example](../examples/mdl_decoder.py) shows a complete definition.
 `@mdl.model` executes Python once to build the source. Static loops can expand
 layers and choose different attention widths or windows per layer.
 
-- Declare integer `tokens` and `positions` inputs with a common row dimension.
-  Parameters have fixed shapes. Use the same tensor for tied weights.
-- A symbolic dimension represents a row count that varies between requests.
-  Reshapes must preserve the fixed element count and symbolic factors.
-- Each K/V producer appends the current rows to an incoming history using
-  `mdl.concat`. Return a `{"logits": logits}` mapping and a mapping from
-  state names to the updated histories. A reader uses its producer's
-  complete result, including the current rows. It needs no extra state.
-- Use `.named(...)` for a supported [hook point](api.md). The compiler checks
-  that each named result has the right meaning. Binding supplies the public
-  hook names whether or not the definition spells them out.
+- Declare an integer `tokens` input and, when using RoPE, a `positions`
+  input with the same row dimension. Use a fixed embedding table. Reuse
+  a parameter to tie its weights.
+- Mark the output of each residual block with `mdl.block(x)`. Blocks can
+  have different equations. A single block can omit the marker. A named
+  `blocks.i.hook_resid_post` result also defines a boundary.
+- Return vocabulary logits from a linear projection, optionally followed
+  by a soft cap. For a stateless model, returning the tensor alone suffices.
+- For cached attention, concatenate each current K/V tensor to its
+  `[kv_heads, past, width]` history along axis 1. Return
+  `({"logits": logits}, updates)` with the updated histories keyed by
+  `blocks.i.attn.k` and `blocks.i.attn.v`. A shared reader in a recognized
+  decoder consumes the producer's complete result.
+- Give a row-major intermediate a unique observation name with `.named(...)`.
+  The standard query, key, value, pattern and context observations use
+  `blocks.i.attn.hook_q`, `hook_k`, `hook_v`, `hook_pattern` and `hook_z`
+  under the same prefix. Fused attention supplies these names automatically.
 
-The compiler accepts the decoder equations in the example and the
-[Gemma text definition](../python/indranet_hf/gemma4.py). These include
-grouped queries, optional Q/K normalization, full and windowed attention,
-rotary embeddings, gated MLPs, tied or separate readouts, shared K/V and
-per-layer token inputs. A well-shaped tensor expression can still fall
-outside this set. Unsupported equations, observations, state updates and
-extra outputs fail compilation.
+### A different block equation
+
+This decoder has two residual blocks, shared weights and a branch used twice.
+It has no attention or K/V state. The same loader, hooks and derivatives
+work with both examples.
+
+```python
+import torch
+from tfi import mdl
+from indranet.export import save_safetensors
+
+@mdl.model
+def branched():
+    tokens = mdl.input("tokens", ("rows",), "i64")
+    table = mdl.parameter("table", (32, 8))
+    w = mdl.parameter("matrix", (8, 8))
+    x = mdl.embedding(tokens, table)
+    for i in range(2):
+        h = mdl.activate(mdl.linear(x, w), "tanh").named(f"branch{i}")
+        center = mdl.reshape(mdl.mean(h), ("rows", 1))
+        x = mdl.block(x + h * (h - center))
+    return mdl.linear(x, table)
+
+save_safetensors({"table": torch.randn(32, 8), "matrix": torch.randn(8, 8)},
+                 "branch.safetensors")
+branched().compile("branch.safetensors", "branch.tfi")
+branch = tfi.TransformerModel.load_program("branch.safetensors", "branch.tfi")
+metric, grads = tfi.metric_gradients(branch, tokens, -1, 7, 3, names=["branch0"])
+```
+
+### Operations and execution boundaries
+
+| Kind | MDL expressions |
+|---|---|
+| Elementwise | `+`, `-`, `*`, `/`, `scale`, `activate`, `softcap` |
+| Tensor layout | `identity`, `reshape`, `transpose`, `slice`, `concat` |
+| Projections | `linear`, `matmul` or `@` |
+| Normalization and reduction | `normalize`, `softmax`, `mean`, `sum` |
+| Sequence operations | `embedding`, `rope`, `causal_mask`, `state` |
+
+`mean` and `sum` remove one static axis. Use `reshape` to restore a
+singleton axis for broadcasting. Tensor arithmetic follows trailing-axis
+broadcasting. A numeric factor works with multiplication or division by
+a scalar. Linear and normalization weights must be parameters.
+
+A new block can combine these operations without a new C++ model class.
+The compiler keeps recognized regions optimized. It can also lower a
+custom score transform such as `mdl.softcap(scores, 0.3)` before the
+causal mask into separate operations. [Tests](../python/tests/test_mdl.py)
+show both examples and compare their gradients to PyTorch.
+
+The execution interface assumes token input, fixed-width residual
+boundaries and one vocabulary output. Inside a block, row counts and
+visible key counts may vary. Reshapes must preserve these boundaries.
+A reduction over rows could mix prompts packed into the same batch, so
+the compiler rejects it. The supported reduction along visible keys is
+a causal masked softmax followed by a context product. A new recurrent
+state type, a cross-block activation outside the residual and recognized
+shared K/V paths, or a new primitive needs additional implementation.
+The [Gemma definition](../python/indranet_hf/gemma4.py) uses specialized
+regions for per-layer token inputs and shared K/V.
+
+Programs with individual tensor instructions use host scheduling and
+CPU backward. Eligible matrix projections can still run on Metal. Fully
+recognized decoders retain the existing resident Metal optimizations.
 
 ## Observe and intervene
 

@@ -117,11 +117,12 @@ It rejects sources at those depths outside the registered layers.
 
 [MDL](mdl.md) is the Python frontend. Helpers and loops expand into a
 typed definition with explicit input, parameter, result and state edges.
-The [source reader](../compiler/mdl.cpp) checks the dimensions, data types,
-operand order and state updates. The [matcher](../compiler/recognition.cpp)
-follows the residual stream back from the readout and resolves weight
-roles, K/V producers and named observations. It rejects equations and
-observations the decoder cannot represent. Both steps run offline.
+The [source reader](../compiler/mdl.cpp) checks dimensions, types, operand
+order and state updates. The [compiler](../compiler/lowering.cpp) imports
+this dataflow into typed MLIR before choosing kernels. It can replace a
+recognized region with an equivalent native operation. The [matcher](../compiler/recognition.cpp)
+checks the surrounding uses and observations so a rewrite cannot hide a
+requested result. Hook callbacks and captures stay in the runtime.
 
 ```text
                     MDL
@@ -150,7 +151,16 @@ recompile a model to change a prompt, hook or batch.
 The [decoder builder](../src/model/program/frontend.cpp) assigns each
 value an index, a layer, a role, operands and a type. Query rows and visible
 keys have distinct dynamic dimensions. Each block has a residual entry
-and a pair of K/V result indices. A reader points to its producer's pair.
+and either a pair of K/V result indices or no persistent state. A shared
+reader points to its producer's pair.
+
+The compiler can select a complete decoder, an individual block, or just
+the computation from Q, K and V through attention to the context tensor.
+For example, a new normalization before attention can keep the existing
+attention kernel. Changing the score equation can instead leave explicit
+matrix products, a causal mask and a softmax. The [block builder](../compiler/compose.cpp)
+keeps those operations in dependency order. Other blocks can still use
+grouped projections and fused gates.
 
 The [MLIR lowering](../compiler/lowering.cpp) computes lifetimes, selects
 normalization and attention kernels, groups sibling projections, fuses gates
@@ -176,6 +186,18 @@ turns the two schedules into forward and backward steps over small sets
 of reusable tensor slots. It maps roles to hook names and determines
 which activations the backward pass must save.
 
+For blocks containing individual tensor operations, [verification](../src/model/program/body.cpp)
+infers the result of each instruction from its inputs with the same
+[shape rules](../src/model/program/tensor.cpp) as the frontend. It checks
+that a reshape preserves token boundaries, a cross-token product uses
+causally masked probabilities, and the state matches its declared writer.
+A block can have many live values, so binding allocates slots by local
+value index. The same forward and reverse loops dispatch the
+[tensor operations](../src/model/transformer/tensor_ops.cpp). Backward
+saves the intermediate values in the current pass, separately from user
+captures and persistent K/V. Repeated operands receive one contribution
+per use.
+
 The CPU executes these steps directly. The Metal recorder maps them to
 device buffers and can record a parallel MLP before attention. Attention
 and MLP regions retain their optimized kernels. The [backward pass](../src/model/transformer/grad.cpp)
@@ -183,8 +205,11 @@ accumulates shared K/V derivatives before reversing the producer projection.
 The per-layer branch also contributes to the embedding gradient. The
 program computes activation derivatives for analysis. Shared K/V,
 proportional rotation, unscaled V normalization and per-layer inputs
-currently select CPU backward. Other supported decoders retain resident
-Metal backward. Forward placement is independent.
+currently select CPU backward. Programs with primitive tensor instructions
+also use CPU backward and host scheduling for the forward pass. Their
+projections can use Metal through the usual placement policy. Fully
+contracted programs retain resident Metal execution where supported.
+Changing a hook or prompt never selects a different model implementation.
 
 ### Per-layer inputs and shared attention state
 

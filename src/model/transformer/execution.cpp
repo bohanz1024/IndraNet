@@ -67,7 +67,7 @@ void Forward::layout() {
     if (layer != first && kind != Kind::planned) throw std::logic_error("forward: joins need a planned batch");
     if (layer != first)
         for (const Segment& s : segments) rows.join.push_back(s.layer);
-    rows.fp16 = !record && m.weight_format() == WeightFormat::fp16;
+    rows.fp16 = !rows.tape && m.weight_format() == WeightFormat::fp16;
     if (storage && rows.state.update != StateUpdate::discard)
         for (const Segment& s : segments) caches[s.source].half_ = rows.fp16;
 }
@@ -282,13 +282,13 @@ Tensor Forward::blocks(const TransformerModel& m, int64_t layer, Tensor x, const
     return {};
 }
 
-Tensor single_pass(const TransformerModel& m, Segment s, const Hooks* hooks, bool last_only,
-                   KVCache* cache, NameFilter capture, bool record) {
+Tensor single_pass(const TransformerModel& m, Segment s, const Hooks* hooks, bool last_only, KVCache* cache,
+                   NameFilter capture, TensorTape* tape) {
     if (last_only) s.pick = {s.len - 1};
     Forward request{m, {&s, 1}, Output::logits};
     request.kind = Forward::Kind::sequence;
     request.shared = hooks;
-    request.record = record;
+    request.rows.tape = tape;
     request.capture = std::move(capture);
     if (cache) request.use(*cache, s.tokens ? StateUpdate::append : StateUpdate::overwrite);
     return request.run();

@@ -32,10 +32,11 @@ std::string compile(const std::string& path, const std::string& source, int64_t 
     if (!source.empty()) {
         std::ifstream file(source);
         if (!file) throw std::runtime_error("cannot open MDL source " + source);
-        const auto graph = compiler::parse_mdl(json::parse({std::istreambuf_iterator<char>(file), {}}));
-        auto decoder = compiler::recognize(graph, limit ? limit : cfg.max_seq_len);
+        auto graph = compiler::parse_mdl(json::parse({std::istreambuf_iterator<char>(file), {}}));
+        auto decoder = compiler::lower_mdl(std::move(graph), limit ? limit : cfg.max_seq_len, dump);
         if (!schema.program.empty()) decoder.check_layout(program);
         else if (schema.config.empty()) cfg = ModelConfig::from_json(decoder.config);
+        cfg = decoder.execution_config(cfg);
         program = std::move(decoder);
     } else if (schema.program.empty()) {
         if (schema.config.empty()) throw std::runtime_error("expected a decoder checkpoint or --graph MDL.json");

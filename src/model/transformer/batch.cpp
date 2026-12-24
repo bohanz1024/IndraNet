@@ -4,6 +4,7 @@
 #include <format>
 #include <stdexcept>
 
+#include "model/transformer/binding.h"
 #include "model/transformer/execution.h"
 #include "model/transformer/impl.h"
 #include "model/transformer/planner.h"
@@ -23,7 +24,8 @@ void check_hooks(const TransformerModel& m, const Hooks* shared, const std::vect
                                     "in a batched pass (whose sequences' positions differ)");
     auto check = [&](const Hooks* hooks) {
         for (int64_t l = 0; hooks && l < m.cfg().n_layers; ++l)
-            if (hooks->matches_unmasked(detail::layer_prefix(l) + "attn.hook_pattern"))
+            if (detail::block_program(m, l).kv_heads &&
+                hooks->matches_unmasked(detail::layer_prefix(l) + "attn.hook_pattern"))
                 throw std::invalid_argument("forward_cached: hook_pattern takes only masks (Intervention::mask) in a "
                                             "batched pass (each sequence has its own)");
     };
@@ -48,8 +50,10 @@ int64_t capture_stop(const TransformerModel& m, const BatchOptions& opt) {
     int64_t stop = 0;
     for (const auto& name : m.hook_names()) {
         if (!opt.capture(name)) continue;
-        if (name == "hook_final") return -1;
-        stop = std::max(stop, detail::hook_layer(name) + 1);
+        const auto layer = detail::hook_layer(name);
+        // A user observation need not encode its layer in its name.
+        if (layer < 0 && name != "hook_embed" && name != "hook_pos_embed") return -1;
+        stop = std::max(stop, layer + 1);
     }
     return stop;
 }

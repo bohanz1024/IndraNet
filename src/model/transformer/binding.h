@@ -5,12 +5,13 @@
 #include <array>
 #include <set>
 
+#include "model/program/program.h"
 #include "model/transformer/impl.h"
 
 namespace tfi::detail {
 
 struct Step {
-    enum Op { alias, copy, normalize, attention, mlp, add, side } op;
+    enum Op { alias, copy, normalize, attention, mlp, add, side, tensor } op;
     int src, rhs, dst, parameter, point;
 };
 
@@ -33,6 +34,9 @@ struct BlockProgram {
     // residual for a parallel block. The composite kernels own their temporaries.
     static constexpr size_t slots = 4;
     std::vector<Step> steps;
+    // Only composed blocks need variable-arity operands. Number the incoming
+    // residual zero and the remaining tensors in their block-local SSA order.
+    std::vector<ProgramValue> tensors;
     size_t attention = 0, mlp_begin = 0, mlp_end = 0;
     int result = 0;
 };
@@ -40,7 +44,7 @@ struct BlockProgram {
 // Reverse registers index cotangents, not primal scratch. Contributions
 // accumulate until the producing instruction consumes its register.
 struct Pullback {
-    enum Op { identity, add, normalize, attention, mlp, side } op;
+    enum Op { identity, add, normalize, attention, mlp, side, tensor } op;
     int src, dst, point;
     int rhs = -1, input = -1, parameter = -1;
 };
@@ -60,7 +64,7 @@ struct Executable {
     std::vector<std::string> hooks;
     std::string embedding, unembedding;
     int64_t side = 0;
-    bool shared_kv = false, cpu_vjp = false;
+    bool shared_kv = false, cpu_vjp = false, composed = false;
     bool scale = false, position = false, learned = false, final_norm = false;
     static const Executable& get(const TransformerModel& m) { return *m.program_; }
 };

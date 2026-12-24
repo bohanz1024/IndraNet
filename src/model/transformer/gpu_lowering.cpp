@@ -669,6 +669,7 @@ struct GpuBlocks {
                     dst = ls.attn_raw;
                     break;
                 case Step::mlp: dst = mlp(b, src, ls); break;
+                case Step::tensor: throw std::logic_error("tensor instructions require host scheduling");
                 case Step::add: {
                     const bool raw = op.point == kHookPoints;
                     const int point = raw ? b.steps[i + 1].point : op.point;
@@ -988,7 +989,8 @@ struct GpuBlocks {
                     linear_t(g, dzs, p + "attn.o_proj");
                     report(p + "attn.hook_z", dzs, code.heads * code.width, View::RowsHeads, code.width);
                     return slots[block.residual];
-                case Pullback::side: throw std::logic_error("side branch requires a CPU pullback");
+                case Pullback::tensor:
+                case Pullback::side: throw std::logic_error("instruction requires a CPU pullback");
             }
             auto& target = slots[step.dst];
             if (target < 0) target = g;
@@ -1045,7 +1047,7 @@ Tensor TransformerModel::run_rows(int64_t layer, Tensor x, const detail::RowBatc
     // With only each segment's last row wanted, the last layer needs the others only for attention's keys and values:
     // after attention it runs on the last rows alone, unless a hook there would see the rows.
     std::vector<int64_t> keep;
-    if (last_rows && batch.state.update == detail::StateUpdate::discard) {
+    if (last_rows && batch.state.update == detail::StateUpdate::discard && program_->blocks[L - 1].tensors.empty()) {
         const auto& last = program_->blocks[L - 1];
         bool hooked = hooks && program_->side && (hooks->matches(last.side_input) || hooks->matches(last.side_out));
         for (int point : {kHookAttnOut, kHookMlpIn, kHookMlpOut, kHookResidMid, kHookResidPost, kHookPre, kHookUp,

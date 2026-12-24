@@ -20,6 +20,7 @@
 #include "model/transformer/execution.h"
 #include "model/transformer/ops.h"
 #include "model/transformer/placement.h"
+#include "model/transformer/tensor_ops.h"
 #include "support/half.h"
 #include "support/parallel.h"
 #include "support/settings.h"
@@ -331,6 +332,7 @@ TransformerModel TransformerModel::load_weights(const std::string& path, WeightF
     if (!config)
         throw std::runtime_error(path + " has no IndraNet model config; export it with indranet.export or indranet_hf");
     auto cfg = ModelConfig::from_json(*config);
+    if (program) cfg = program->execution_config(cfg);
     if (program && !program->bindings.empty()) {
         std::map<std::string, Weight> bound;
         for (const auto& [role, name] : program->bindings) {
@@ -1096,9 +1098,19 @@ Tensor TransformerModel::block(int64_t layer, Tensor x, const Hooks* hooks, cons
                     const std::vector<int64_t>* keep) const {
     using detail::Step;
     const auto& b = program_->blocks[layer];
-    std::array<Tensor, detail::BlockProgram::slots> slots;
+    std::array<Tensor, detail::BlockProgram::slots> fixed;
+    std::vector<Tensor> scratch;
+    std::vector<const Tensor*> args;
+    Tensor* slots = fixed.data();
+    if (!b.tensors.empty()) {
+        auto& values = batch->tape ? batch->tape->at(layer) : scratch;
+        values.resize(b.tensors.size());
+        slots = values.data();
+    }
     slots[0] = std::move(x);
     hook(hooks, b.hooks[kHookResidPre], slots[0]);
+    if (!b.tensors.empty() && slots[0].shape != Shape{batch->rows(), cfg_.d_model})
+        throw std::runtime_error("residual hook changed the input shape");
     for (const auto& step : b.steps) {
         const Tensor& src = slots[step.src];
         Tensor& dst = slots[step.dst];
@@ -1124,9 +1136,38 @@ Tensor TransformerModel::block(int64_t layer, Tensor x, const Hooks* hooks, cons
                 if (!batch || !batch->decoder) throw std::invalid_argument("missing per-layer decoder inputs");
                 batch->decoder->apply(*this, *batch, layer, dst, hooks);
                 break;
+            case Step::tensor: {
+                const auto& v = b.tensors[step.dst];
+                const auto& op = v.tensor.op;
+                args.clear();
+                for (auto i : v.inputs) args.push_back(&slots[i]);
+                Shape shape = v.shape;
+                for (auto& d : shape) {
+                    if (d == -1) d = batch->rows();
+                    if (d == -2) d = batch->keys();
+                }
+                if (op == "attention") {
+                    dst = attend(layer, detail::merge_heads(*args[0]), detail::merge_heads(*args[1]),
+                                 detail::merge_heads(*args[2]), hooks, batch)
+                              .reshape(shape);
+                } else if (op == "history_k" || op == "history_v") {
+                    dst = detail::history(*args[0], *batch, layer, op == "history_v");
+                } else dst = detail::evaluate(v.tensor, args, shape, *this, v.weights, batch);
+                if (v.port == b.hooks[kHookPattern]) detail::pattern(dst, v.port, *batch, hooks);
+                else if (!v.port.empty()) hook(hooks, v.port, dst);
+                if (dst.shape != shape) throw std::runtime_error(op + ": unexpected tensor or hook shape");
+                // Fused attention saves the observed operands through the
+                // canonical Q/K/V points. The unedited inputs can die here.
+                if (!batch->tape || op == "attention")
+                    for (auto i : v.inputs)
+                        if (b.tensors[i].last_use == step.dst) slots[i] = {};
+                break;
+            }
         }
         if (step.point != kHookPoints) hook(hooks, b.hooks[step.point], dst);
     }
+    if (!b.tensors.empty() && slots[b.result].shape != Shape{batch->rows(), cfg_.d_model})
+        throw std::runtime_error("residual hook changed the output shape");
     return std::move(slots[b.result]);
 }
 

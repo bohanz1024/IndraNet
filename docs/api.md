@@ -137,8 +137,9 @@ uses the saved decoder. Tokenization only reads checkpoint metadata.
 
 ### Compile a decoder definition
 
-Use [MDL](mdl.md) to define a supported decoder with symbolic shapes and
-explicit K/V dependencies. `definition.compile(checkpoint, output)` invokes
+Use [MDL](mdl.md) to compose residual blocks from tensor operations.
+Mark block boundaries with `mdl.block(x)`, name intermediate observations
+with `x.named(name)` and return explicit K/V updates for cached attention. `definition.compile(checkpoint, output)` invokes
 the offline tool and returns the compiled JSON. Its command-line equivalent is
 
 ```bash
@@ -149,7 +150,9 @@ Use `TransformerModel.load_program` with the checkpoint and the resulting
 file. [Gemma 4 E4B text](mdl.md#gemma-4-e4b-text) embeds the compiled
 program during conversion, so `TransformerModel.load` suffices. Use
 `model.kv_source(layer)` to locate the producer of a layer's keys and
-values. Both loaders support the same generation and analysis APIs.
+values. A stateless block has no cache tensors to read. Both loaders
+support the same generation and analysis APIs. Head-specific analyses
+require the corresponding attention points.
 
 ## C++ API
 

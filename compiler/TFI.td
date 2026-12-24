@@ -14,6 +14,12 @@ class Source<string name> : ValueOp<name, (ins)>;
 class Unary<string name> : ValueOp<name, (ins AnyRankedTensor:$input)>;
 class Binary<string name> : ValueOp<name, (ins AnyRankedTensor:$lhs, AnyRankedTensor:$rhs)>;
 
+// Typed MDL dataflow before region selection, and primitive instructions
+// in a lowered block. Observation names stay in the frontend's ID table.
+def ExprOp : ValueOp<"expr", (ins Variadic<AnyRankedTensor>:$args, StrAttr:$kind)>;
+def AttentionOp : ValueOp<"attention", (ins AnyRankedTensor:$q, AnyRankedTensor:$k, AnyRankedTensor:$v)>;
+def ComputeOp : ValueOp<"tensor", (ins Variadic<AnyRankedTensor>:$args, StrAttr:$kind)>;
+
 def TokensOp : Source<"tokens">;
 def PositionsOp : Source<"positions">;
 def EmbeddingOp : Unary<"embedding">;

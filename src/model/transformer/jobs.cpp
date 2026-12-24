@@ -6,8 +6,9 @@
 #include <stdexcept>
 
 #include "backend/backend.h"
-#include "model/transformer/kv.h"
+#include "model/transformer/binding.h"
 #include "model/transformer/impl.h"
+#include "model/transformer/kv.h"
 #include "model/transformer/placement.h"
 #include "support/parallel.h"
 
@@ -88,7 +89,8 @@ void run_job(const TransformerModel& m, const Job& job, const std::function<void
     if (job.baseline) {
         prefix.resize(m.cfg().n_layers);
         for (int64_t i = 0; i < m.cfg().n_layers; ++i) {
-            if (m.kv_source(i) != i) continue;
+            const auto& block = block_program(m, i);
+            if (!block.kv_heads || block.source != i) continue;
             const std::string p = layer_prefix(i) + "attn.";
             if (needs_resume_state(m) && !job.baseline->contains(p + "hook_k")) continue;
             prefix[i] = {&job.baseline->at(p + "hook_k"), &job.baseline->at(p + "hook_v")};
@@ -143,9 +145,10 @@ void run_job(const TransformerModel& m, const Job& job, const std::function<void
             } else if (prefixed) {
                 const auto start = std::ranges::max_element(passes, {}, &Segment::start)->start;
                 for (int64_t l = b.layer; l < m.cfg().n_layers; ++l) {
-                    const auto& c = m.layer_cfg(l);
-                    const auto& pair = prefix[m.kv_source(l)];
-                    pair.check_fp32(c.kv_heads(), c.head_dim());
+                    const auto& block = block_program(m, l);
+                    if (!block.kv_heads) continue;
+                    const auto& pair = prefix[block.source];
+                    pair.check_fp32(block.kv_heads, block.width);
                     if (start > pair.k.T) throw std::invalid_argument("run_job: prefix exceeds baseline");
                 }
                 rows.state.host.push_back(prefix);

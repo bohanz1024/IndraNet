@@ -151,7 +151,13 @@ without building the optional compiler.
 The [MDL tests](../python/tests/test_mdl.py) compare compiled execution
 with PyTorch and direct loading. They check captured activations, K/V
 prefixes, patch effects and rejection of unsupported equations or invalid
-instructions. A decoder sharing K/V without side inputs checks head
+instructions. Mixed blocks check that changing a normalization or observing
+a new intermediate preserves the other block's projection groups. The
+tests compare stateless branches and a custom attention equation against
+PyTorch derivatives, check masked packed execution and reject unsafe
+row mixing. The [native program tests](../tests/unit/program.cpp) also
+exercise tensor instructions without an MLIR installation.
+A decoder sharing K/V without side inputs checks head
 patching against whole-prompt edits. The [Gemma tests](../python/tests/test_gemma4.py)
 exercise per-layer inputs with and without K/V sharing. They compare joined
 Metal passes and multiple batches against CPU patch effects, check

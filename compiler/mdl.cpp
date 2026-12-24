@@ -49,36 +49,13 @@ void check_name(const std::string& name) {
             "invalid name");
 }
 
-// A symbolic volume is a static multiplier and a multiset of dynamic axes.
-// A reshape must preserve both, even when the current sizes happen to agree.
-auto volume(const Shape& shape) {
-    Shape dims, symbols;
-    for (auto d : shape) (d < 0 ? symbols : dims).push_back(d);
-    std::ranges::sort(symbols);
-    return std::pair(shape_numel(dims), symbols);
-}
-
-Shape broadcast(const Shape& x, const Shape& y) {
-    Shape result(std::max(x.size(), y.size()), 1);
-    for (const auto* arg : {&x, &y})
-        for (size_t i = 0; i < arg->size(); ++i) {
-            auto& d = result[result.size() - arg->size() + i];
-            const auto other = (*arg)[i];
-            require(d == other || d == 1 || other == 1, "incompatible broadcast dimensions");
-            if (d == 1) d = other;
-        }
-    return result;
-}
-
 int64_t axis(int64_t n, const Shape& shape) {
     if (n < 0) n += std::ssize(shape);
     require(n >= 0 && n < std::ssize(shape), "axis out of range");
     return n;
 }
 
-// Concat is the only operation which introduces a new symbolic extent.
-// Record its equation so K and V can share the same output length symbol.
-using Symbols = std::map<int64_t, Shape>;
+using detail::Symbols;
 
 // All operand IDs have already been checked for dominance. Infer the result
 // from its operands and attributes independently of the declared result type.
@@ -104,153 +81,36 @@ Shape infer(Value& v, const json::Value& attrs, const Graph& graph, Symbols& sym
         const bool expected = (op == "embedding" && i == 0) || (op == "rope" && i == 1);
         require(arg(i).integer == expected, "invalid operand dtype for " + op);
     }
-    if (op == "identity" || op == "reshape") {
-        fields(attrs, {});
-        arity(1);
-        if (op == "identity") return shape(0);
-        require(volume(shape(0)) == volume(v.shape), "reshape changes element count");
-        return v.shape;
-    }
-    if (op == "scale" || op == "softcap") {
-        arity(1);
-        const char* key = op == "scale" ? "factor" : "cap";
+    if (op == "scale" || op == "softcap" || op == "causal_mask") {
+        const char* key = op == "scale" ? "factor" : op == "softcap" ? "cap" : "window";
         fields(attrs, {key});
-        v.number = number(attrs.at(key));
-        if (op == "softcap") require(static_cast<float>(v.number) > 0, "invalid softcap");
-        return shape(0);
-    }
-    if (op == "activate") {
-        arity(1);
+        v.number = op == "causal_mask" ? integer(attrs.at(key)) : number(attrs.at(key));
+    } else if (op == "activate") {
         fields(attrs, {"activation"});
         v.mode = attrs.at("activation").as_string();
-        static const std::set<std::string> modes{"silu", "relu", "relu2", "gelu", "gelu_tanh", "tanh", "sigmoid"};
-        require(modes.contains(v.mode), "unsupported activation");
-        return shape(0);
-    }
-    if (op == "add" || op == "multiply") {
-        arity(2);
-        fields(attrs, {});
-        return broadcast(shape(0), shape(1));
-    }
-    if (op == "linear" || op == "normalize") {
-        require((n == 2 || n == 3 || (op == "normalize" && n == 1)) && !shape(0).empty(),
-                "invalid arguments to " + op);
-        Shape result = shape(0);
-        if (op == "linear") {
-            fields(attrs, {});
-            require(shape(1).size() == 2 && shape(1)[1] == result.back(), "invalid linear weight shape");
-            result.back() = shape(1)[0];
-        } else {
-            fields(attrs, {"norm", "eps"});
-            v.mode = attrs.at("norm").as_string();
-            v.number = number(attrs.at("eps"));
-            require(((v.mode == "layernorm" && n >= 2) || (v.mode == "rmsnorm" && n <= 2)) &&
-                        static_cast<float>(v.number) > 0, "invalid normalization");
-            if (n > 1) require(shape(1) == Shape{result.back()}, "invalid normalization scale");
-        }
-        if (n == 3) require(shape(2) == Shape{result.back()}, "invalid bias shape");
-        return result;
-    }
-    if (op == "embedding") {
-        fields(attrs, {});
-        arity(2);
-        require(shape(1).size() == 2, "embedding requires matrix");
-        Shape result = shape(0);
-        result.push_back(shape(1)[1]);
-        return result;
-    }
-    if (op == "matmul") {
-        arity(2);
-        fields(attrs, {});
-        Shape x = shape(0), y = shape(1);
-        require(x.size() >= 2 && y.size() >= 2 && x.back() == y[y.size() - 2], "invalid matmul operands");
-        const auto m = x[x.size() - 2], p = y.back();
-        x.resize(x.size() - 2);
-        y.resize(y.size() - 2);
-        Shape result = broadcast(x, y);
-        result.insert(result.end(), {m, p});
-        return result;
-    }
-    if (op == "transpose") {
-        arity(1);
+    } else if (op == "normalize") {
+        fields(attrs, {"norm", "eps"});
+        v.mode = attrs.at("norm").as_string();
+        v.number = number(attrs.at("eps"));
+    } else if (op == "transpose") {
         fields(attrs, {"axes"});
-        Shape result;
-        std::set<int64_t> used;
-        for (auto a : integers(attrs.at("axes"))) {
-            a = axis(a, shape(0));
-            require(used.insert(a).second, "duplicate transpose axis");
-            v.axes.push_back(a);
-            result.push_back(shape(0)[a]);
-        }
-        require(result.size() == shape(0).size(), "incomplete transpose axes");
-        return result;
-    }
-    if (op == "softmax") {
-        arity(1);
+        for (auto a : integers(attrs.at("axes"))) v.axes.push_back(axis(a, shape(0)));
+    } else if (op == "softmax" || op == "concat" || op == "sum" || op == "mean") {
         fields(attrs, {"axis"});
         get_axis();
-        return shape(0);
-    }
-    if (op == "slice") {
+    } else if (op == "slice") {
         fields(attrs, {"axis", "start", "stop"});
-        arity(1);
         get_axis();
-        Shape result = shape(0);
         v.start = integer(attrs.at("start"));
         v.stop = integer(attrs.at("stop"));
-        require(v.start >= 0 && v.stop > v.start && (result[v.axis] < 0 || v.stop <= result[v.axis]),
-                "invalid slice bounds");
-        result[v.axis] = v.stop - v.start;
-        return result;
-    }
-    if (op == "concat") {
-        fields(attrs, {"axis"});
-        require(n >= 2 && v.shape.size() == shape(0).size(), "invalid concat operands");
-        get_axis();
-        Shape result = shape(0), terms;
-        int64_t fixed = 0;
-        for (size_t i = 0; i < n; ++i) {
-            Shape other = shape(i);
-            require(other.size() == result.size(), "concat rank mismatch");
-            if (other[v.axis] < 0) terms.push_back(other[v.axis]);
-            else fixed += other[v.axis];
-            other[v.axis] = result[v.axis];
-            require(other == result, "invalid concat operand");
-        }
-        if (terms.empty()) result[v.axis] = fixed;
-        else {
-            const auto symbol = v.shape[v.axis];
-            require(symbol < 0, "dynamic concat requires a symbolic result");
-            std::ranges::sort(terms);
-            terms.push_back(fixed);
-            const auto [it, fresh] = symbols.emplace(symbol, terms);
-            require(fresh || it->second == terms, "conflicting concat dimension");
-            result[v.axis] = symbol;
-        }
-        return result;
-    }
-    if (op == "causal_mask") {
-        fields(attrs, {"window"});
-        arity(1);
-        v.number = integer(attrs.at("window"));
-        const Shape& s = shape(0);
-        require(v.number >= 0 && s.size() >= 2 && (s.back() < 0 || s[s.size() - 2] <= s.back()),
-                "invalid causal mask");
-        return s;
-    }
-    if (op == "rope") {
-        arity(2);
+    } else if (op == "rope") {
         fields(attrs, {"theta", "fraction"});
         v.number = number(attrs.at("theta"));
         v.fraction = number(attrs.at("fraction"));
-        require(shape(0).size() == 3 && shape(0).back() > 0 && shape(1) == Shape{shape(0)[1]},
-                "invalid rotary operands");
-        require(static_cast<float>(v.number) > 0 && v.fraction > 0 && v.fraction <= 1, "invalid RoPE settings");
-        const auto rot = static_cast<int64_t>(shape(0).back() * v.fraction);
-        require(rot > 0 && rot % 2 == 0, "invalid rotary width");
-        return shape(0);
-    }
-    throw std::invalid_argument("MDL: unknown operation " + op);
+    } else fields(attrs, {});
+    std::vector<Shape> dims;
+    for (size_t i = 0; i < n; ++i) dims.push_back(shape(i));
+    return detail::tensor_shape(v, dims, v.shape, &symbols);
 }
 
 }  // namespace
@@ -279,7 +139,7 @@ Graph parse_mdl(const json::Value& root) {
         require(v.shape.size() <= 32 && std::ranges::all_of(v.shape, [](auto d) {
                     return d != 0 && d <= std::numeric_limits<int>::max();
                 }), "invalid shape");
-        (void)volume(v.shape);
+        detail::check_volume(v.shape);
         const auto& dtype = value.at("dtype").as_string();
         v.integer = dtype == "i64";
         require(dtype == "f32" || (v.integer && v.op == "input"), "unsupported result dtype");
@@ -304,6 +164,16 @@ Graph parse_mdl(const json::Value& root) {
     results(root.at("state"), p.updates);
     require(!p.outputs.empty(), "missing output");
     require(p.states.size() == p.updates.size(), "expected one update per state");
+    // Avoid silently discarding a requested observation on a dead branch.
+    std::vector<bool> live(p.values.size());
+    for (const auto& [_, i] : p.outputs) live[i] = true;
+    for (const auto& [_, i] : p.updates) live[i] = true;
+    for (auto i = std::ssize(p.values); i-- > 0;) {
+        const auto& v = p.values[i];
+        if (live[i]) {
+            for (auto j : v.inputs) live[j] = true;
+        } else require(v.name.empty() || v.op == "input", "unused declaration " + v.name);
+    }
     // State updates must remain compatible with each other on the next
     // call. For instance, keys and values sharing a history dimension
     // cannot grow by different lengths.

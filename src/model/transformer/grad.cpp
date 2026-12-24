@@ -15,6 +15,7 @@
 #include "model/transformer/execution.h"
 #include "model/transformer/ops.h"
 #include "model/transformer/placement.h"
+#include "model/transformer/tensor_ops.h"
 #include "support/parallel.h"
 #include "support/vmath.h"
 #include "tfi/transformer.h"
@@ -192,6 +193,7 @@ struct Backward {
     const ActivationCache& a;
     ActivationCache& grads;
     const NameFilter& filter;
+    const detail::TensorTape& tape;
     // Gradients of this many functions of the same forward pass at once, their rows stacked (copies * T, width):
     // the linear layers then multiply larger matrices. (pull_back; hook points inside attention are not reported.)
     int64_t copies = 1;
@@ -375,11 +377,48 @@ struct Backward {
         add_(g, linear_backward(dx, w));
     }
 
+    void tensor(const detail::BlockProgram& code, int id, Tensor* slots) const {
+        using namespace detail::names;
+        const auto& v = code.tensors[id];
+        Tensor dy = std::move(slots[id]);
+        if (!v.port.empty()) report(v.port, dy);
+        auto contribute = [&](size_t i, Tensor dx) {
+            auto& dst = slots[v.inputs[i]];
+            if (dst.empty()) dst = std::move(dx);
+            else add_(dst, dx);
+        };
+        if (v.tensor.op == "history_k" || v.tensor.op == "history_v") {
+            // Gradient passes have one sequence and no cached prefix.
+            contribute(0, std::move(dy));
+        } else if (v.tensor.op == "attention") {
+            const auto& names = code.hooks;
+            report(names[kHookZ], dy);
+            dy.shape = {dy.shape[0], code.heads * code.width};
+            auto g = detail::attention_backward(m, code.layer, dy, act(names[kHookQ]), act(names[kHookK]),
+                                                act(names[kHookV]), act(names[kHookPattern]), nullptr, nullptr);
+            report(names[kHookPattern], g.pattern);
+            report(names[kHookQ], g.q);
+            report(names[kHookK], g.k);
+            report(names[kHookV], g.v);
+            contribute(0, std::move(g.q));
+            contribute(1, std::move(g.k));
+            contribute(2, std::move(g.v));
+        } else {
+            std::vector<const Tensor*> args;
+            for (auto src : v.inputs) args.push_back(&tape[code.layer][src]);
+            auto dx = detail::differentiate(v.tensor, args, dy, m, v.weights);
+            for (size_t i = 0; i < dx.size(); ++i) contribute(i, std::move(dx[i]));
+        }
+    }
+
     Tensor block(const detail::BlockVjp& block, Tensor seed) {
         using detail::Pullback;
         const auto& code = detail::block_program(m, block.layer);
-        std::array<Tensor, detail::BlockVjp::slots> slots;
-        slots[0] = std::move(seed);
+        std::array<Tensor, detail::BlockVjp::slots> fixed;
+        std::vector<Tensor> scratch;
+        if (!code.tensors.empty()) scratch.resize(code.tensors.size() + 1);  // post-residual seed
+        Tensor* slots = scratch.empty() ? fixed.data() : scratch.data();
+        slots[block.steps.front().src] = std::move(seed);
         for (const auto& step : block.steps) {
             auto& g = slots[step.src];
             if (step.point != detail::names::kHookPoints) report(code.hooks[step.point], g);
@@ -390,6 +429,7 @@ struct Backward {
                 case Pullback::mlp: g = mlp(block.layer, g); break;
                 case Pullback::attention: g = attention(block, g); break;
                 case Pullback::side: side_branch(block, g); break;
+                case Pullback::tensor: tensor(code, step.src, slots); continue;
             }
             auto& dst = slots[step.dst];
             if (dst.empty()) dst = std::move(g);
@@ -417,15 +457,16 @@ Tensor detail::gradient_pass(const TransformerModel& m, const Tokens& tokens,
         return logits;
     ActivationCache cache;
     const auto& program = Executable::get(m);
+    TensorTape tape(program.composed ? program.blocks.size() : 0);
     NameFilter save;
     if (!acts) save = [&](const std::string& name) { return program.saves.contains(name); };
-    Tensor logits = single_pass(m, {.len = std::ssize(tokens), .tokens = &tokens, .captured = &cache}, hooks,
-                               last_only, nullptr, std::move(save), true);
+    Tensor logits = single_pass(m, {.len = std::ssize(tokens), .tokens = &tokens, .captured = &cache}, hooks, last_only,
+                                nullptr, std::move(save), &tape);
     Tensor dl = dlogits_fn(logits);
     const ModelConfig& cfg = m.cfg();
     final_softcap_grad_(cfg, logits, dl);
     grads.clear();
-    Backward bw{m, cache, grads, filter};
+    Backward bw{m, cache, grads, filter, tape};
     Tensor g = matmul(dl, m.unembed());
     if (last_only && tokens.size() > 1) {
         // Only the last predictor seeds the backward pass. Earlier residuals can still
@@ -477,17 +518,18 @@ void TransformerModel::pull_back(const Tokens& sequence, const Tensor& U, int64_
     };
     detail::Segment s{.len = T, .tokens = &tokens, .captured = &cache};
     s.pick.emplace();  // pull_back seeds the final residual directly, without logits
-    detail::single_pass(*this, std::move(s), nullptr, false, nullptr, capture, true);
+    detail::TensorTape tape(program_->composed ? L : 0);
+    detail::single_pass(*this, std::move(s), nullptr, false, nullptr, capture, &tape);
     ActivationCache grads;
     const NameFilter none = [](const std::string&) { return false; };
-    const int64_t per = std::max<int64_t>(1, detail::kPullBackRows / T);
+    const int64_t per = program_->composed ? 1 : std::max<int64_t>(1, detail::kPullBackRows / T);
     for (int64_t n0 = 0; n0 < N; n0 += per) {
         const int64_t C = std::min(per, N - n0);
         Tensor g({C * T, d});
         for (int64_t c = 0; c < C; ++c)
             for (int64_t t = first; t < last; ++t)
                 std::copy_n(U.ptr() + (n0 + c) * d, d, g.ptr() + (c * T + t) * d);
-        Backward bw{*this, cache, grads, none, C};
+        Backward bw{*this, cache, grads, none, tape, C};
         for (const auto& step : program_->reverse) {
             const auto l = step.layer;
             for (size_t i = 0; i < layers.size(); ++i) {

@@ -143,12 +143,17 @@ struct StateView {
     const LayerKV& at(size_t s, int64_t layer) const { return host.at(source(s)).at(layer); }
 };
 
+// Composed blocks retain unnamed operands for a recorded reverse pass.
+// Ordinary blocks retain their usual named activation captures.
+using TensorTape = std::vector<std::vector<Tensor>>;
+
 // Each segment occupies [offset[s], offset[s] + len[s]) of the stacked rows. Its sequence
 // positions start at start[s]. Attention reads the earlier positions from state.
 struct RowBatch {
     std::vector<int64_t> start, len, offset;
     StateView state;
     std::shared_ptr<DecoderInputs> decoder{};  // per-pass dependencies beyond the residual stream
+    TensorTape* tape = nullptr;                // owned by gradient_pass or pull_back
     Gpu* gpu = nullptr;
     // Exclusive end for a read-only capture pass. Zero stops after embedding. Negative runs to the output.
     int64_t stop = -1;
@@ -164,6 +169,11 @@ struct RowBatch {
     // Empty: every segment from the first layer.
     std::vector<int64_t> join;
     int64_t rows() const { return offset.empty() ? 0 : offset.back() + len.back(); }
+    int64_t keys() const {
+        int64_t n = rows();
+        for (auto prefix : start) n += prefix;
+        return n;
+    }
     // The segments joined by `layer` (all without join), and their rows.
     size_t segments_at(int64_t layer) const {
         size_t n = 0;

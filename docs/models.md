@@ -70,9 +70,12 @@ live KV cache.
 
 Recompile after changing the decoder, even when the tensor dimensions stay
 the same. For example, changing a layer's normalization epsilon affects the
-computation. The loader checks the resolved configuration, including layer
-overrides, and rejects incompatible files. It also checks the graph and
-the weight names and shapes.
+computation. For fully contracted decoders the loader checks the resolved
+configuration, including layer overrides. An explicit MDL program with
+individual tensor operations supplies its own block equations. When the
+checkpoint has a configuration, its vocabulary size, residual width,
+layer count and context limit must agree. The loader also checks the
+graph and the weight names and shapes.
 
 ### Reading a decoder program
 
@@ -88,7 +91,14 @@ table of values. All result indices refer to that table.
 | `reverse` | Ordered derivative instructions with input targets, saved values and their last reverse uses. |
 | `values` | Each result has an operation, a logical role (`port`), a layer, input indices, weight names, shape, type, kernel, group and last use. In a shape, `-1` means query rows and `-2` means visible keys. |
 | `entries` | One residual input index per block, followed by the input to the final readout. |
-| `state` | The key and value result indices for each block. The current request determines whether to store those tensors. |
+| `state` | The key and value result indices for each block, or `[-1, -1]` for a stateless block. The current request determines whether to store those tensors. |
+
+A value with `op` equal to `tensor` stores its operation and attributes
+in `tensor`. Its `port` is an optional public observation name. For
+example, a reduction specifies its axis and a normalization specifies its
+mode and epsilon. Inputs always reference earlier values in the same block
+or its incoming residual. The compiler and loader check these types and
+the dependency edges of both directions.
 
 This layout covers the [decoder operations supported by TFI](architecture.md#transformer-programs).
 Sparse autoencoders, transcoders and probes keep their own safetensors loaders.

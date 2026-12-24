@@ -366,8 +366,7 @@ struct Matcher {
     }
 };
 
-// A decoder must preserve every name visible to the caller. Reject
-// unrepresentable observations before handing the program to MLIR.
+// A contraction is legal only when it preserves every visible name.
 bool valid_names(const Graph& graph, const DecoderPlan& plan) {
     using namespace detail::names;
     if (graph.values[plan.ports.at("tokens")].name != "tokens" ||
@@ -418,16 +417,103 @@ std::string config_text(const DecoderPlan& plan, int64_t max_seq_len) {
 
 }  // namespace
 
-detail::DecoderProgram recognize(const Graph& graph, int64_t max_seq_len) {
+// Recognize one independent decoder block. Checking its declared boundaries
+// prevents a contraction from erasing another branch or an observation.
+std::optional<NativeBlock> match_block(const Graph& graph, Id layer, Id start, Id end) {
+    const auto& shape = graph.values[start].shape;
+    if (shape.size() != 2 || end <= start || graph.values[end].op != "add") return {};
+    Matcher m(graph);
+    m.rows = shape[0];
+    m.width = shape[1];
+    // The norm on the attention input supplies the candidate epsilon.
+    // Every norm in a native region must agree with it.
+    for (Id i = start + 1; i < end; ++i)
+        if (graph.values[i].op == "normalize") {
+            m.plan.config.norm_eps = graph.values[i].number;
+            break;
+        }
+    try {
+        ModelConfig c;
+        DecoderLayer b;
+        b.source = layer;
+        NativeBlock out;
+        m.weights = &out.weights;
+        const auto input = m.block(b, c, end);
+        check(input == start || (b.ports.contains("residual") && b.ports.at("residual") == start));
+        m.key_value(b, c);
+        const auto prefix = detail::layer_prefix(layer);
+        for (auto [role, key] : {std::pair{"keys", "attn.k"}, {"values", "attn.v"}}) {
+            const auto it = graph.updates.find(prefix + key);
+            check(it != graph.updates.end() && it->second == b.ports.at(role));
+        }
+        using namespace detail::names;
+        std::map<Id, std::string> names;
+        for (int j = 0; j < kHookPoints; ++j)
+            if (auto it = b.ports.find(std::string(kPorts[j])); it != b.ports.end())
+                names[it->second] = prefix + kHookSuffix[j];
+        std::set<Id> unique;
+        for (const auto& [_, id] : out.weights) check(unique.insert(id).second);
+        for (Id i = 0; i < std::ssize(m.seen); ++i) {
+            const auto& v = graph.values[i];
+            if (!m.seen[i] || i == start || v.op == "state" || v.op == "param") continue;
+            check(i > start && (v.name.empty() || (names.contains(i) && names.at(i) == v.name)));
+        }
+        out.layout = b;
+        out.fields = std::format(
+            R"("n_heads":{},"n_kv_heads":{},"d_head":{},"attn_scale":{},"sliding_window":{},)"
+            R"("mlp":"{}","d_mlp":{},"activation":"{}","norm":"rmsnorm","norm_position":"{}","norm_eps":{},)"
+            R"("qk_norm":{},"positional":"rope","rope_theta":{},"rope_fraction":{},"bias":false)",
+            c.n_heads, c.kv_heads(), c.head_dim(), *c.attn_scale,
+            c.sliding_window ? std::to_string(*c.sliding_window) : "null", c.mlp, *c.d_mlp, c.activation,
+            c.norm_position, m.plan.config.norm_eps, c.qk_norm, c.rope_theta, c.rope_fraction);
+        check(m.positions >= 0 && graph.values[m.positions].name == "positions");
+        return out;
+    } catch (NoMatch&) { return {}; }
+}
+
+// Match just the attention region. Its producers can be arbitrary equations.
+// Keep observed or shared intermediate results as primitive instructions.
+std::optional<Attention> match_attention(const Graph& g, int64_t merged) {
+    const auto& shape = g.values[merged].shape;
+    if (g.values[merged].op != "reshape" || shape.size() != 2 || shape[0] >= 0) return {};
+    Matcher m(g);
+    m.rows = shape[0];
+    try {
+        Ports p;
+        ModelConfig c;
+        const auto q = m.attention(p, merged, c);
+        const auto k = m.append(p.at("keys"), c.kv_heads(), c.head_dim());
+        const auto v = m.append(p.at("values"), c.kv_heads(), c.head_dim());
+        const auto& key = g.values[g.values[p.at("keys")].inputs[0]].name;
+        check(key.ends_with("attn.k"));
+        const auto prefix = key.substr(0, key.size() - 1);
+        check(g.values[g.values[p.at("values")].inputs[0]].name == prefix + "v");
+        auto visible = [&](Id id, const char* role) {
+            const auto& name = g.values[id].name;
+            check(name.empty() || name == prefix + "hook_" + role);
+        };
+        visible(q, "q");
+        visible(k, "k");
+        visible(v, "v");
+        visible(p.at("context"), "z");
+        visible(p.at("probabilities"), "pattern");
+        Attention a{p.at("context"), q, k, v, c.sliding_window.value_or(0), *c.attn_scale, {}};
+        for (Id i = 0; i < std::ssize(m.seen); ++i) {
+            if (!m.seen[i] || i == merged || i == a.context || g.values[i].op == "state") continue;
+            if (i != p.at("probabilities")) check(g.values[i].name.empty());
+            a.region.push_back(i);
+        }
+        return a;
+    } catch (NoMatch&) { return {}; }
+}
+
+std::optional<detail::DecoderProgram> contract_decoder(const Graph& graph, int64_t max_seq_len) {
     Matcher matcher(graph);
     try {
         matcher.run();
-    } catch (NoMatch&) {
-        throw std::invalid_argument("MDL equations cannot be lowered to TransformerModel");
-    }
+    } catch (NoMatch&) { return {}; }
     auto& plan = matcher.plan;
-    if (!valid_names(graph, plan))
-        throw std::invalid_argument("MDL input, state or observation name is unavailable in TransformerModel");
+    if (!valid_names(graph, plan)) return {};
     detail::DecoderLayout layout;
     layout.side = plan.side;
     for (const auto& layer : plan.layers) layout.layers.push_back(layer);

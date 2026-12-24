@@ -49,6 +49,7 @@ def _graph():
 class _Graph:
     def __init__(self):
         self.values = []
+        self.blocks = 0
         self.parameters = {}
         self.symbols = {}
 
@@ -127,6 +128,12 @@ class Tensor:
 
     __radd__ = __add__
 
+    def __sub__(self, other):
+        return _binary("subtract", self, other)
+
+    def __truediv__(self, other):
+        return scale(self, 1 / other) if isinstance(other, Real) else _binary("divide", self, other)
+
     def __mul__(self, other):
         return scale(self, other) if isinstance(other, Real) else _binary("multiply", self, other)
 
@@ -174,6 +181,17 @@ def _binary(op, a, b):
 
 def identity(x):
     return _emit("identity", x)
+
+
+def block(x):
+    """Mark a residual boundary for suffix execution, patching and caching."""
+    graph = _graph()
+    name = f"blocks.{graph.blocks}.hook_resid_post"
+    graph.blocks += 1
+    source = graph.values[graph.ref(x)]
+    if source["op"] == "embedding" or source["name"]:
+        x = identity(x)
+    return x.named(name)
 
 
 def matmul(x, y):
@@ -227,6 +245,16 @@ def _axis(x, axis):
 
 def softmax(x, axis=-1):
     return _emit("softmax", x, axis=_axis(x, axis))
+
+
+def sum(x, axis=-1):
+    axis = _axis(x, axis)
+    return _emit("sum", x, axis=axis, shape=x.shape[:axis] + x.shape[axis + 1:])
+
+
+def mean(x, axis=-1):
+    axis = _axis(x, axis)
+    return _emit("mean", x, axis=axis, shape=x.shape[:axis] + x.shape[axis + 1:])
 
 
 def slice(x, axis, start, stop):

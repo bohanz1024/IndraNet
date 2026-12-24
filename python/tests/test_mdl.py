@@ -1,0 +1,295 @@
+"""MDL programs checked against independent PyTorch computations and the fast decoder."""
+import json
+import subprocess
+
+import numpy as np
+import pytest
+import torch
+from torch.nn import functional as F
+
+from indranet import DecoderLM, ModelConfig
+from indranet.export import export_model, save_safetensors
+
+
+@pytest.fixture(scope="module")
+def mdl(tfi):
+    from tfi import mdl
+    return mdl
+
+
+def recurrent(mdl):
+    @mdl.model
+    def build():
+        x = mdl.input("x", ("steps", 4))
+        h = mdl.state("h", (4,))
+        flag = mdl.input("flag", (), "i64")
+        gate = mdl.linear(x, mdl.parameter("gate", (4, 4)))
+        up = mdl.linear(x, mdl.parameter("up", (4, 4)))
+        activated = mdl.activate(gate, "silu").named("activated")
+        u = (activated * up).named("product")
+        w = mdl.parameter("recurrent", (4, 4))
+
+        def step(item, carry, weight):
+            return mdl.activate(item + mdl.linear(carry, weight), "tanh")
+
+        ys = mdl.scan(u, h, step, w).named("trajectory")
+        out = mdl.cond(flag, lambda y: y + 0.25, lambda y: -y, ys)
+        return {"y": mdl.identity(out)}, {"h": mdl.last(ys)}
+
+    return build()
+
+
+def as_numpy(x):
+    return x.detach().cpu().numpy()
+
+
+def close(actual, expected):
+    np.testing.assert_allclose(actual, expected, rtol=3e-5, atol=3e-6)
+
+
+@pytest.mark.parametrize("flag", [0, 1])
+def test_recurrent(mdl, flag):
+    torch.manual_seed(17)
+    weights = {name: (torch.randn(4, 4) / 3).requires_grad_() for name in ("gate", "up", "recurrent")}
+    model = recurrent(mdl).bind(weights={k: as_numpy(v) for k, v in weights.items()})
+    x = torch.randn(6, 4, requires_grad=True)
+    h = torch.randn(4, requires_grad=True)
+    inputs = {"x": as_numpy(x), "flag": np.array(flag, dtype=np.int64)}
+    state = {"h": as_numpy(h).copy()}
+    seed = torch.randn_like(x)
+    activated = F.silu(F.linear(x, weights["gate"]))
+    u = activated * F.linear(x, weights["up"])
+    carry, history = h, []
+    for item in u:
+        carry = torch.tanh(item + F.linear(carry, weights["recurrent"]))
+        history.append(carry)
+    trajectory = torch.stack(history)
+    y = trajectory + .25 if flag else -trajectory
+    for v in activated, u, trajectory:
+        v.retain_grad()
+    y.backward(seed)
+
+    outputs, updated, captures = model.forward(inputs, state, names=None)
+    close(outputs["y"], as_numpy(y))
+    close(updated["h"], as_numpy(carry))
+    close(captures["activated"], as_numpy(activated))
+    close(captures["trajectory"], as_numpy(trajectory))
+    grads = model.gradients(inputs, {"y": as_numpy(seed)}, state)
+    for key, t in dict(weights, x=x, h=h, activated=activated, product=u, trajectory=trajectory).items():
+        close(grads[key], as_numpy(t.grad))
+
+    # Continue from the first call's state and reuse the same model with an edit.
+    _, prefix, _ = model.forward(dict(inputs, x=inputs["x"][:2]), state)
+    suffix, _, _ = model.forward(dict(inputs, x=inputs["x"][2:]), prefix)
+    close(suffix["y"], as_numpy(y[2:]))
+    _, _, edited = model.forward(inputs, state, hooks={"activated": lambda a, name: a * 0}, names=["product"])
+    np.testing.assert_array_equal(edited["product"], 0)
+    np.testing.assert_array_equal(state["h"], as_numpy(h))
+    close(model.forward(inputs, state)[0]["y"], as_numpy(y))
+
+
+def test_composed_decoder(tfi, tmp_path):
+    from examples.mdl_decoder import decoder
+    torch.manual_seed(41)
+    ref = DecoderLM(ModelConfig(vocab_size=19, d_model=8, n_heads=2, d_mlp=16, n_layers=2,
+                                tie_embeddings=True, max_seq_len=32)).eval()
+    path = tmp_path / "decoder.safetensors"
+    export_model(ref, path)
+    graph = decoder(19, 8, 2, 16, 2).bind(path)
+    fast = tfi.TransformerModel.load(str(path))
+    tokens = [3, 1, 7, 1, 1, 18]
+    inputs = {"tokens": np.array(tokens, dtype=np.int64), "positions": np.arange(len(tokens), dtype=np.int64)}
+    empty = {f"blocks.{i}.attn.{key}": np.empty((2, 0, 4), dtype=np.float32) for i in range(2) for key in "kv"}
+    out, state, cache = graph.forward(inputs, empty, names=None)
+    expected, activations = fast.run_with_cache(tokens)
+    close(out["logits"], expected)
+    assert set(cache) == set(graph.hook_names())
+    for name in cache.keys() - empty.keys():
+        close(cache[name], activations[name])
+    for name, kv in state.items():
+        close(kv, activations[name.replace("attn.", "attn.hook_")])
+    # Suffix scores use absolute positions and right-aligned causal masking.
+    _, previous, _ = graph.forward({k: x[:4] for k, x in inputs.items()}, empty)
+    suffix, updated, _ = graph.forward({k: x[4:] for k, x in inputs.items()}, previous)
+    close(suffix["logits"], expected[4:])
+    for name in state:
+        close(updated[name], state[name])
+        close(previous[name], state[name][:, :4])
+    site = "blocks.0.attn.hook_pattern"
+    edits = {site: tfi.Intervention.mask([(3, 6, 0, 2)], heads=[1])}
+    masked, _, cache = graph.forward(inputs, empty, hooks=edits, names=[site])
+    np.testing.assert_array_equal(cache[site][1, 3:, :2], 0)
+    close(masked["logits"], fast.forward(tokens, hooks=edits))
+    close(tfi.mdl.decoder(path).bind(path).forward(tokens), expected)
+    # Repeated token IDs and tied embeddings must accumulate both gradient paths.
+    logits = ref(torch.tensor([tokens])).logits[0]
+    seed = torch.randn_like(logits)
+    logits.backward(seed)
+    grads = graph.gradients(inputs, {"logits": as_numpy(seed)}, empty)
+    for name, p in ref.named_parameters():
+        close(grads[name], as_numpy(p.grad))
+
+
+def test_graph_errors(mdl, tfi):
+    @mdl.model
+    def invalid():
+        x = mdl.input("x", ("t", 4))
+        if x:
+            return x
+
+    with pytest.raises(TypeError, match="symbolic data"):
+        invalid()
+    with pytest.raises(TypeError, match="equality"):
+        mdl.model(lambda: mdl.input("flag", (), "i64") == 1)()
+    with pytest.raises(ValueError, match="broadcast"):
+        mdl.model(lambda: mdl.input("x", (3,)) + mdl.input("y", (4,)))()
+    with pytest.raises(TypeError, match="captures"):
+        @mdl.model
+        def implicit_capture():
+            x = mdl.input("x", (2, 4))
+            h = mdl.input("h", (4,))
+            return mdl.scan(x, h, lambda a, b: a + b + h)
+        implicit_capture()
+    with pytest.raises(ValueError, match="state"):
+        mdl.model(lambda: mdl.state("forgotten", (4,)))()
+    graph = recurrent(mdl)
+    broken = json.loads(graph.text)
+    broken["values"][-1]["inputs"] = [len(broken["values"])]
+    with pytest.raises(ValueError, match="preceding"):
+        tfi.GraphModel.from_json(json.dumps(broken))
+    with pytest.raises(ValueError, match="missing"):
+        graph.bind()
+    model = mdl.model(lambda: mdl.input("a", ("t", 2)) + mdl.input("b", ("t", 2)))().bind()
+    a = np.zeros((1, 2), dtype=np.float32)
+    with pytest.raises(ValueError, match="shape"):
+        model.forward({"a": a, "b": np.zeros((3, 2), dtype=np.float32)})
+    with pytest.raises(ValueError, match="shape|seed|gradient"):
+        model.gradients({"a": a, "b": a}, {"output": a.ravel()})
+
+
+def test_offline_program_mdl(mdl, tfi, compiler, tmp_path, capfd):
+    checkpoint, path = tmp_path / "weights.safetensors", tmp_path / "rnn.tfi"
+    weights = {key: torch.eye(4) for key in ("gate", "up", "recurrent")}
+    save_safetensors(weights, checkpoint)
+    program = recurrent(mdl)
+    compiled = program.compile(checkpoint, path, compiler=compiler, dump_mlir=True)
+    dump = capfd.readouterr().err
+    assert "tfi.project_group" in dump and "tfi.glu" in dump and "tfi.view" in dump
+    assert "trajectory" not in dump
+    scheduled = json.loads(compiled.text)
+    choices = scheduled["schedule"]
+    assert "glu" in choices["kernels"] and "view" in choices["kernels"]
+    scan = next(v for v in scheduled["values"] if v["op"] == "scan")
+    assert "schedule" in scan["attrs"]["body"]
+    inputs = {"x": np.arange(20, dtype=np.float32).reshape(5, 4) / 9, "flag": np.array(1, dtype=np.int64)}
+    state = {"h": np.ones(4, dtype=np.float32)}
+    native = program.bind(checkpoint)
+    from_disk = tfi.GraphModel.load(str(checkpoint), str(path))
+    for hooks in ({}, {"activated": lambda x, name: x - 1}):
+        for names in ([], None):
+            result = from_disk.forward(inputs, state, hooks=hooks, names=names)
+            reference = native.forward(inputs, state, hooks=hooks, names=names)
+            for actual, expected in zip(result, reference):
+                assert actual.keys() == expected.keys()
+                for name in expected:
+                    np.testing.assert_array_equal(actual[name], expected[name])
+    choices["last_use"][0] = 0
+    with pytest.raises(ValueError, match="last use"):
+        tfi.verify_graph_program(json.dumps(scheduled))
+    save_safetensors({"gate": torch.eye(2)}, checkpoint)
+    with pytest.raises(subprocess.CalledProcessError):
+        program.compile(checkpoint, path, compiler=compiler)
+    assert path.read_text() == compiled.text
+
+
+def test_offline_program_decoder_import(mdl, tfi, compiler, tmp_path):
+    checkpoint = tmp_path / "decoder.safetensors"
+    ref = DecoderLM(ModelConfig(vocab_size=32, d_model=16, n_heads=4, n_kv_heads=2, d_mlp=24,
+                                n_layers=2, max_seq_len=32, qk_norm=True))
+    export_model(ref, checkpoint)
+    program = mdl.decoder(checkpoint)
+    compiled = program.compile(checkpoint, tmp_path / "decoder.tfi", compiler=compiler)
+    assert json.loads(program.text) == json.loads(compiled.text)
+    before = tfi.TransformerModel.load(str(checkpoint))
+    after = compiled.bind(checkpoint)
+    assert isinstance(after, tfi.TransformerModel)
+    clean, corrupt = [3, 1, 7, 1, 3], [3, 1, 5, 1, 3]
+    np.testing.assert_array_equal(before.forward(clean), after.forward(clean))
+
+    def effects(model):
+        return tfi.patch(model, clean, corrupt, "heads", pos=-1, target=7, other=5, method="exact")["effect"]
+
+    np.testing.assert_array_equal(effects(before), effects(after))
+
+
+def test_lazy_branch_and_shared_weights(mdl):
+    @mdl.model
+    def branch():
+        flag = mdl.input("enabled", (), "i64")
+        row = mdl.input("row", (1,), "i64")
+        table = mdl.parameter("w", (2, 3))
+        bias = mdl.input("bias", (1, 3))
+        assert table is mdl.parameter("w", (2, 3))
+        return mdl.cond(flag, lambda ids, w, b: mdl.embedding(ids, w) + b,
+                        lambda ids, w, b: b * 2, row, table, bias)
+
+    model = branch().bind(weights={"w": np.ones((2, 3), dtype=np.float32)})
+    inputs = {"enabled": np.int64(0), "row": np.array([99], dtype=np.int64), "bias": np.ones((1, 3), dtype=np.float32)}
+    # An out-of-range token in the unchosen branch must never be read.
+    out = model.forward(inputs)[0]["output"]
+    np.testing.assert_array_equal(out, 2)
+    grad = model.gradients(inputs, {"output": np.ones_like(out)})
+    np.testing.assert_array_equal(grad["w"], 0)
+    np.testing.assert_array_equal(grad["bias"], 2)
+    with pytest.raises(IndexError, match="token"):
+        model.forward(dict(inputs, enabled=np.int64(1)))
+
+
+def test_broadcast_adjoint(mdl):
+    @mdl.model
+    def build():
+        x = mdl.input("x", ("batch", 2, 3))
+        w = mdl.input("weight", (3, 4))
+        b = mdl.input("bias", (4,))
+        g = mdl.input("gain", (4,))
+        h = mdl.normalize(x @ w, g, b, norm="layernorm")
+        h = mdl.slice(h, -1, 0, 3)
+        y = mdl.softcap((h - mdl.mean(h, 1, keepdims=True)) / (mdl.activate(h, "sigmoid") + 1), 1.5)
+        return {"y": mdl.sum(y, axis=0), "z": mdl.sum(y, axis=1)}
+
+    torch.manual_seed(73)
+    params = {k: torch.randn(shape, requires_grad=True)
+              for k, shape in dict(x=(3, 2, 3), weight=(3, 4), bias=(4,), gain=(4,)).items()}
+    h = F.layer_norm(params["x"] @ params["weight"], (4,), params["gain"], params["bias"])[..., :3]
+    ref = 1.5 * torch.tanh(((h - h.mean(1, keepdim=True)) / (h.sigmoid() + 1)) / 1.5)
+    ref = {"y": ref.sum(0), "z": ref.sum(1)}
+    seeds = {key: torch.randn_like(y) for key, y in ref.items()}
+    torch.autograd.backward(list(ref.values()), list(seeds.values()))
+    inputs = {key: as_numpy(value) for key, value in params.items()}
+    model = build().bind()
+    actual = model.forward(inputs)[0]
+    for key, value in ref.items():
+        close(actual[key], as_numpy(value))
+    grads = model.gradients(inputs, {key: as_numpy(value) for key, value in seeds.items()})
+    for key, value in params.items():
+        close(grads[key], as_numpy(value.grad))
+
+
+def test_offline_program_preserves_broadcast_and_fanout(mdl, compiler, tmp_path):
+    @mdl.model
+    def model():
+        x = mdl.input("x", ("rows", 4))
+        bias = mdl.input("b", (4,))
+        y = mdl.activate(x, "relu") * bias
+        z = mdl.activate(x, "tanh")
+        return {"y": y, "z": z, "product": z * x}
+
+    path = tmp_path / "empty.safetensors"
+    save_safetensors({}, path)
+    compiled = model().compile(path, tmp_path / "broadcast.tfi", compiler=compiler)
+    assert "glu" not in json.loads(compiled.text)["schedule"]["kernels"]
+    x = np.arange(-4, 4, dtype=np.float32).reshape(2, 4)
+    b = np.arange(4, dtype=np.float32)
+    result = compiled.bind(path).forward({"x": x, "b": b})[0]
+    close(result["y"], np.maximum(x, 0) * b)
+    close(result["product"], np.tanh(x) * x)

@@ -41,6 +41,8 @@ except ImportError as e:  # pragma: no cover - depends on the build
     raise ImportError(f"the tfi bindings are not built ({e}); run `pip install .` in the repository root, "
                       "or `make python` to build them in place (needs CMake and `pip install nanobind`)") from e
 
+from . import mdl
+
 __all__ = [
     "GraphModel", "Intervention", "JacobianLens", "KVCache", "ProbeModel", "PromptCache", "SparseModel", "Tokenizer",
     "TransformerModel", "composition_random_baseline", "composition_scores", "decoder_program", "device",
@@ -50,5 +52,5 @@ __all__ = [
     "jacobian_token_vectors", "lens_grid", "logit_lens", "logit_lens_batch", "logit_metric", "metric_gradients",
     "next_token_loss", "num_threads", "ov_copying_scores", "patch", "patch_edges", "read_metadata", "reload_settings",
     "reset_setting", "set_device", "set_num_threads", "set_settings", "setting", "settings", "settings_json",
-    "verify_graph_program",
+    "verify_graph_program", "mdl",
 ]

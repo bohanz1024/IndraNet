@@ -163,7 +163,7 @@ if(NOT SKBUILD)
 endif()
 
 # Python bindings: the module _tfi. pip install (scikit-build-core, pyproject.toml) installs it with
-# python/tfi/__init__.py as the package tfi; make python writes it next to python/tfi/__init__.py instead, so that
+# the Python sources as package tfi. make python writes it next to python/tfi/__init__.py so that
 # `import tfi` finds it from the repository (pytest puts python/ on the path).
 if(TFI_PYTHON OR SKBUILD)
   find_package(Python 3.9 REQUIRED COMPONENTS Interpreter Development.Module)
@@ -177,7 +177,7 @@ if(TFI_PYTHON OR SKBUILD)
   target_link_libraries(_tfi PRIVATE tfi)
   if(SKBUILD)
     install(TARGETS _tfi LIBRARY DESTINATION tfi)
-    install(FILES python/tfi/__init__.py DESTINATION tfi)
+    install(FILES python/tfi/__init__.py python/tfi/mdl.py DESTINATION tfi)
   else()
     set_target_properties(_tfi PROPERTIES LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/python/tfi")
   endif()

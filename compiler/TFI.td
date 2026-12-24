@@ -23,7 +23,10 @@ def SinusoidalOp : Unary<"sinusoidal">;
 def AddOp : Binary<"add">;
 def IdentityOp : Unary<"identity">;
 def NormalizeOp : Unary<"normalize">;
-def LinearOp : Unary<"linear">;
+// A decoder references parameters by name. In MDL they are SSA operands.
+def LinearOp : ValueOp<"linear", (ins AnyRankedTensor:$input, Variadic<AnyRankedTensor>:$parameters)>;
+def ParamOp : Source<"param">;
+def ApplyOp : ValueOp<"apply", (ins Variadic<AnyRankedTensor>:$args, StrAttr:$kind)>;
 def HeadsOp : Unary<"heads">;
 def RopeOp : Binary<"rope">;
 def CausalOp : Binary<"causal">;
@@ -40,7 +43,7 @@ def RmsNormOp : Unary<"rms_norm">;
 def FullAttentionOp : Binary<"full_attention">;
 def WindowAttentionOp : Binary<"window_attention">;
 def ProjectGroupOp : Op<TFI, "project_group"> {
-  let arguments = (ins AnyRankedTensor:$input);
+  let arguments = (ins AnyRankedTensor:$input, Variadic<AnyRankedTensor>:$parameters);
   let results = (outs Variadic<AnyRankedTensor>:$projections);
 }
 // Keep the activation as a logical result even if execution can omit its storage.

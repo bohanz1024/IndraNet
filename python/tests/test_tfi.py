@@ -1,11 +1,7 @@
 """The Python bindings (python/tfi): built with `make python`, checked against PyTorch and the engine's own
 invariants. Skipped when CMake or nanobind is missing."""
-import importlib.util
 import json
-import os
-import shutil
 import subprocess
-import sys
 import threading
 import weakref
 from pathlib import Path
@@ -19,18 +15,6 @@ from indranet.export import export_model
 
 ROOT = Path(__file__).resolve().parents[2]
 V = 61
-
-pytestmark = pytest.mark.skipif(not all(map(shutil.which, ("make", "cmake", "c++"))) or
-                                importlib.util.find_spec("nanobind") is None,
-                                reason="needs make, CMake, a C++ compiler and nanobind (pip install nanobind)")
-
-
-@pytest.fixture(scope="module")
-def tfi():
-    subprocess.run(["make", "-s", "-C", str(ROOT), "python", f"PYTHON={sys.executable}"], check=True,
-                   stdout=subprocess.DEVNULL)
-    import tfi
-    return tfi
 
 
 def tiny(**kw) -> ModelConfig:
@@ -92,14 +76,6 @@ def test_forward_and_cache_match_pytorch(tfi, tmp_path, kw):
     assert sorted(part) == sorted(some)
     with pytest.raises(ValueError, match="no hook point named"):
         m.run_with_cache(TOKENS, names=["blocks.9.hook_resid_pre"])
-
-
-@pytest.fixture(scope="module")
-def compiler():
-    compiler = Path(os.environ.get("TFI_COMPILER", ROOT / "build" / "compiler" / "tfi_compile"))
-    if "TFI_COMPILER" not in os.environ and not compiler.is_file():
-        pytest.skip("build with TFI_BUILD_COMPILER=ON or set TFI_COMPILER")
-    return compiler
 
 
 @pytest.mark.parametrize("fp16", [False, True])

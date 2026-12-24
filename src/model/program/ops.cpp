@@ -1,4 +1,4 @@
-#include "model/graph/execution.h"
+#include "model/program/execution.h"
 
 #include <algorithm>
 #include <limits>
@@ -7,7 +7,7 @@
 #include "core/gemm.h"
 #include "model/transformer/ops.h"
 
-namespace tfi::detail::graph {
+namespace tfi::detail::program {
 namespace {
 
 // Strides of a source aligned with its result. Stride zero broadcasts a
@@ -85,7 +85,7 @@ Tensor permute(const Tensor& src, const Shape& axes) {
     return out;
 }
 
-Tensor elementwise(const GraphValue& v, const Tensor& a, const Tensor& b, const Shape& shape) {
+Tensor elementwise(const Instruction& v, const Tensor& a, const Tensor& b, const Shape& shape) {
     if (a.shape == b.shape) {
         if (v.op == "add") return add(a, b);
         if (v.op == "subtract") return sub(a, b);
@@ -103,16 +103,17 @@ Tensor elementwise(const GraphValue& v, const Tensor& a, const Tensor& b, const 
     return out;
 }
 
-void elementwise_backward(const GraphValue& v, const Tensor& a, const Tensor& b, const Tensor& dy, Tensor& da,
+void elementwise_backward(const Instruction& v, const Tensor* a, const Tensor* b, const Tensor& dy, Tensor& da,
                           Tensor& db) {
-    const Index ai(dy.shape, a.shape), bi(dy.shape, b.shape);
+    const Index ai(dy.shape, da.shape), bi(dy.shape, db.shape);
     for (int64_t i = 0; i < dy.numel(); ++i) {
         const auto x = ai(i), y = bi(i);
-        const float d = dy.data[i], l = a.data[x], r = b.data[y];
+        const float d = dy.data[i];
         if (v.op == "multiply") {
-            da.data[x] += d * r;
-            db.data[y] += d * l;
+            da.data[x] += d * b->data[y];
+            db.data[y] += d * a->data[x];
         } else if (v.op == "divide") {
+            const float l = a->data[x], r = b->data[y];
             da.data[x] += d / r;
             db.data[y] -= d * l / (r * r);
         } else {
@@ -122,7 +123,7 @@ void elementwise_backward(const GraphValue& v, const Tensor& a, const Tensor& b,
     }
 }
 
-Tensor reduce(const GraphValue& v, const Tensor& x, const Shape& shape) {
+Tensor reduce(const Instruction& v, const Tensor& x, const Shape& shape) {
     const int64_t n = x.shape[v.axis], inner = inner_size(x.shape, v.axis);
     Tensor result(shape);
     std::vector<float> row(v.op == "softmax" ? n : 0);
@@ -141,13 +142,13 @@ Tensor reduce(const GraphValue& v, const Tensor& x, const Shape& shape) {
     return result;
 }
 
-Tensor reduce_backward(const GraphValue& v, const Tensor& x, const Tensor& dy) {
-    const int64_t n = x.shape[v.axis], inner = inner_size(x.shape, v.axis);
-    Tensor dx(x.shape);
+Tensor reduce_backward(const Instruction& v, const Shape& shape, const Tensor* x, const Tensor& dy) {
+    const int64_t n = shape[v.axis], inner = inner_size(shape, v.axis);
+    Tensor dx(shape);
     // The derivative precedes any edit to the result.
     Tensor probabilities;
-    if (v.op == "softmax") probabilities = reduce(v, x, x.shape);
-    for (int64_t i = 0; i < x.numel() / n; ++i) {
+    if (v.op == "softmax") probabilities = reduce(v, *x, shape);
+    for (int64_t i = 0; i < dx.numel() / n; ++i) {
         const auto begin = i / inner * n * inner + i % inner;
         if (v.op == "softmax") {
             double dot = 0;
@@ -189,7 +190,7 @@ void mask(Tensor& x, int64_t window, float fill) {
     }
 }
 
-void rotate(Tensor& x, const GraphValue& v, const IntTensor& positions, bool backward) {
+void rotate(Tensor& x, const Instruction& v, const IntTensor& positions, bool backward) {
     ModelConfig c;
     c.d_head = x.size(-1);
     c.rope_theta = v.number;
@@ -199,4 +200,4 @@ void rotate(Tensor& x, const GraphValue& v, const IntTensor& positions, bool bac
     apply_rope_(x, c, backward, &positions.data);
 }
 
-}  // namespace tfi::detail::graph
+}  // namespace tfi::detail::program

@@ -11,7 +11,7 @@
 
 namespace tfi::detail {
 
-struct GraphProgram;
+struct ProgramIR;
 using Ports = std::map<std::string, int64_t>;
 
 struct DecoderLayer {
@@ -20,17 +20,23 @@ struct DecoderLayer {
     bool value_norm = false;
 };
 
+// Fused VJP of a block, including edges leaving its residual chain.
+struct BlockVjp {
+    int64_t layer, kv, side_offset;
+};
+
 struct DecoderPlan {
     ModelConfig config;
     Ports ports;
     std::vector<DecoderLayer> layers;
+    std::vector<BlockVjp> reverse;
     std::map<std::string, std::string> weights;  // native parameter -> SSA parameter
     int64_t side = 0;
 };
 
 // Both the offline region pass and the native loader check exactly the
 // same operand, shape and attribute constraints. No MLIR dependency here.
-std::shared_ptr<const DecoderPlan> recognize_decoder(const GraphProgram& graph);
-bool can_bind_decoder(const GraphProgram& graph, const DecoderPlan& plan);
+std::shared_ptr<const DecoderPlan> recognize_decoder(const ProgramIR& graph);
+bool can_bind_decoder(const ProgramIR& graph, const DecoderPlan& plan);
 
 }  // namespace tfi::detail

@@ -16,8 +16,6 @@
 
 namespace tfi::detail {
 
-void require_decoder_gradients(const TransformerModel& m);
-
 Tensor project(const TransformerModel& m, const Tensor& x, const std::string& weight_name, const std::string& bias_name,
                const RowBatch* batch);
 

@@ -8,8 +8,8 @@
 #include <stdexcept>
 #include <tuple>
 
-#include "model/graph/program.h"
 #include "model/loading.h"
+#include "model/program/program.h"
 #include "tfi/json.h"
 #include "tfi/transformer.h"
 
@@ -67,7 +67,7 @@ auto attributes(const ModelConfig& c) {
 
 }  // namespace
 
-std::string program_json(const Program& p) {
+std::string program_json(const DecoderProgram& p) {
     std::string out = R"({"format":"tfi.program","version":1,"config":)" + json::quote(p.config) + R"(,"weights":{)";
     for (const auto& [name, shape] : p.weights) {
         if (out.back() != '{') out += ',';
@@ -85,13 +85,13 @@ std::string program_json(const Program& p) {
     return out + '}';
 }
 
-Program parse_program(const std::string& text) { return parse_program(json::parse(text)); }
+DecoderProgram parse_program(const std::string& text) { return parse_program(json::parse(text)); }
 
-Program parse_program(const json::Value& root) {
+DecoderProgram parse_program(const json::Value& root) {
     fields(root, 7);
     require(root.at("format").as_string() == "tfi.program" && integer(root.at("version")) == 1,
             "unsupported format or version");
-    Program p;
+    DecoderProgram p;
     p.config = root.at("config").as_string();
     const auto& weights = root.at("weights");
     require(weights.is_object(), "expected weight table");
@@ -124,7 +124,7 @@ namespace {
 
 // Compute canonical scheduling choices on the native path. For exports, check
 // the same legality rules while retaining the compiler's choice of schedule.
-void schedule(const Program& p, const ModelConfig& cfg, Program* output) {
+void schedule(const DecoderProgram& p, const ModelConfig& cfg, DecoderProgram* output) {
     const int64_t end = std::ssize(p.values);
     require(end > 0, "missing readout");
     std::vector<int64_t> last(end);
@@ -170,10 +170,10 @@ void schedule(const Program& p, const ModelConfig& cfg, Program* output) {
 
 }  // namespace
 
-void specialize_program(Program& p, const ModelConfig& cfg) { schedule(p, cfg, &p); }
+void specialize_program(DecoderProgram& p, const ModelConfig& cfg) { schedule(p, cfg, &p); }
 
 // The compiler inspects the header. The loader checks the actual bound tensors.
-void verify_weights(const Program& p, const std::function<const Shape*(const std::string&)>& lookup) {
+void verify_weights(const DecoderProgram& p, const std::function<const Shape*(const std::string&)>& lookup) {
     for (const auto& [name, shape] : p.weights) {
         const auto* actual = lookup(name);
         if (!actual) throw std::runtime_error(std::format("model file is missing tensor '{}'", name));
@@ -188,7 +188,7 @@ void verify_weights(const Program& p, const std::function<const Shape*(const std
     }
 }
 
-void verify_program(const Program& p, const ModelConfig& cfg, bool separate_unembed) {
+void verify_program(const DecoderProgram& p, const ModelConfig& cfg, bool separate_unembed) {
     if (cfg.d_mlp == 0) {
         auto normalized = cfg;
         normalized.d_mlp.reset();
@@ -207,9 +207,9 @@ void verify_program(const Program& p, const ModelConfig& cfg, bool separate_unem
     schedule(p, cfg, nullptr);
 }
 
-Program decoder_graph(const CheckpointSchema& schema, const ModelConfig& cfg, const std::string& source) {
+DecoderProgram decoder_graph(const CheckpointSchema& schema, const ModelConfig& cfg, const std::string& source) {
     const bool unembed = schema.weights.contains("unembed.weight");
-    Program program;
+    DecoderProgram program;
     if (source.empty()) {
         program = build_program(cfg, unembed);
         program.config = schema.config;
@@ -229,7 +229,7 @@ Program decoder_graph(const CheckpointSchema& schema, const ModelConfig& cfg, co
 std::string tfi::decoder_program(const std::string& checkpoint) {
     const auto schema = detail::inspect_checkpoint(checkpoint);
     if (!schema.graph.empty()) {
-        detail::bind_graph(json::parse(schema.graph), &schema);
+        detail::bind_ir(json::parse(schema.graph), &schema);
         return schema.graph;
     }
     if (schema.config.empty()) throw std::runtime_error(checkpoint + " has no IndraNet model config");

@@ -1371,7 +1371,7 @@ std::vector<ActivationCache> TransformerModel::gradients_rows(const Tensor& x0, 
 std::vector<ActivationCache> TransformerModel::gradients_rows(const Tensor& x0, const detail::RowBatch& batch,
                                                    const std::function<Tensor(int64_t, const Tensor&)>& dmetric,
                                                    const NameFilter& filter, const detail::GradientOptions& opt) const {
-    detail::require_decoder_gradients(*this);
+    if (program_->cpu_vjp) throw std::invalid_argument("gradients_rows: this program requires token inputs");
     const int64_t L = cfg_.n_layers, d = cfg_.d_model, R = batch.rows(), S = std::ssize(batch.start);
     const int64_t V = cfg_.vocab_size;
     if (!batch.gpu) throw std::logic_error("gradients_rows needs a GPU");
@@ -1585,7 +1585,8 @@ std::vector<ActivationCache> TransformerModel::gradients_rows(const Tensor& x0, 
     gb.dzs = dz_slot(L - 1);
     base[L - 1] = gb.backward_before(L - 1, layer_slots(L - 1), gslots(L - 1), g_post(L - 1), rep[L - 1]);
     if (!gpu_attention) gb.run();
-    for (int64_t l = L - 1; l >= 0; --l) {
+    for (const auto& vjp : program_->reverse) {
+        const auto l = vjp.layer;
         const auto& code = program_->blocks[l];
         const std::string p = layer_prefix(l) + "attn.";
         const int64_t H = code.heads, Hkv = code.kv_heads, D = code.width;
@@ -1672,7 +1673,7 @@ bool detail::gradients_on_gpu(const TransformerModel& m, const Tokens& tokens,
                               const NameFilter& filter, ActivationCache* acts, const Hooks* hooks, Tensor& logits,
                               bool last_only) {
     const int64_t T = std::ssize(tokens);
-    detail::Gpu* g = T ? detail::single_pass_gpu(m, 0, T) : nullptr;
+    detail::Gpu* g = T && !cpu_vjp(m) ? detail::single_pass_gpu(m, 0, T) : nullptr;
     if (!g) return false;
     Hooks all;  // the caller's hooks, then (acts) a capture of every activation they leave
     if (hooks) all.extend(*hooks);
@@ -1749,7 +1750,8 @@ bool detail::pull_back_on_gpu(const TransformerModel& m, const Tokens& tokens, c
         std::fill_n(top, R * d, 0.f);
         for (int64_t c = 0; c < n; ++c)
             for (int64_t t = first; t < last; ++t) std::copy_n(U.ptr() + (n0 + c) * d, d, top + (c * T + t) * d);
-        for (int64_t l = L - 1; l >= bottom; --l) {
+        for (const auto& vjp : Executable::get(m).reverse) {
+            const auto l = vjp.layer;
             const int g = l == L - 1 ? static_cast<int>(kTop) : ps.scratch_grads(l + 1).resid_pre;
             for (size_t i = 0; i < layers.size(); ++i)
                 if (layers[i] == l) s.segment_sum(g, sums + static_cast<int>(i), C, T, first, last, d);

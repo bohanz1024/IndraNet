@@ -158,13 +158,13 @@ bool gradient_attention_on_gpu(const TransformerModel& m, Gpu& gpu) {
 bool gradients_go_to_gpu(const TransformerModel& m, int64_t T) { return T > 0 && single_pass_gpu(m, 0, T) != nullptr; }
 
 bool gradient_runs_use_gpu(const TransformerModel& m, int64_t rows) {
-    if (!may_use_gpu()) return false;
+    if (!may_use_gpu() || cpu_vjp(m)) return false;
     if (m.has_gpu()) return rows >= gpu_rows(m, false);
     return 3.0 * static_cast<double>(rows * m.cfg().n_layers) * block_weights_per_layer(m) >= gpu_min_work();
 }
 
 Gpu* pull_back_gpu(const TransformerModel& m, int64_t rows) {
-    if (rows < gpu_rows(m, false) || (!gpu_only() && !gpu_attention_fits(m, 0))) return nullptr;
+    if (cpu_vjp(m) || rows < gpu_rows(m, false) || (!gpu_only() && !gpu_attention_fits(m, 0))) return nullptr;
     return gpu_for_work(m, static_cast<double>(rows) * block_weights(m));
 }
 

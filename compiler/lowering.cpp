@@ -43,7 +43,7 @@ void result_type(mlir::OpBuilder& b, mlir::OperationState& state, Shape dims, bo
     state.addAttribute("id", b.getI64IntegerAttr(id));
 }
 
-void import_graph(mlir::ModuleOp module, const ::tfi::detail::Program& program, const ModelConfig& cfg) {
+void import_graph(mlir::ModuleOp module, const ::tfi::detail::DecoderProgram& program, const ModelConfig& cfg) {
     mlir::OpBuilder b(module.getContext());
     b.setInsertionPointToEnd(module.getBody());
     std::vector<mlir::Value> values;
@@ -78,7 +78,7 @@ void import_graph(mlir::ModuleOp module, const ::tfi::detail::Program& program, 
 
 // MDL keeps the logical operations and their attributes in the verified
 // program. Only operations with a scheduling rule need a specialized MLIR op.
-void import_graph(mlir::ModuleOp module, const ::tfi::detail::GraphProgram& graph) {
+void import_graph(mlir::ModuleOp module, const ::tfi::detail::ProgramIR& graph) {
     mlir::OpBuilder b(module.getContext());
     b.setInsertionPointToEnd(module.getBody());
     std::vector<mlir::Value> values;
@@ -112,9 +112,7 @@ int64_t id(Operation* op) { return op->getAttrOfType<mlir::IntegerAttr>("id").ge
 // results. Def-use edges, including the terminal outputs, come from MLIR.
 // The ID-indexed side table retains checked mathematical attributes and the
 // state signature, which are not repeated on physical operations.
-void recognize(mlir::ModuleOp module, const ::tfi::detail::GraphProgram& graph, Lowering& lowering) {
-    if (graph.inputs.size() != 2 || graph.outputs.size() != 1 || graph.states.empty()) return;
-    auto ssa = graph;
+void analyze(mlir::ModuleOp module, ::tfi::detail::ProgramIR& ssa) {
     for (auto& op : module.getBody()->getOperations()) {
         auto args = op.getOperands();
         if (llvm::isa<OutputsOp>(op)) {
@@ -128,7 +126,9 @@ void recognize(mlir::ModuleOp module, const ::tfi::detail::GraphProgram& graph, 
         v.inputs.clear();
         for (auto input : args) v.inputs.push_back(id(input.getDefiningOp()));
     }
-    auto decoder = ::tfi::detail::recognize_decoder(ssa);
+    ssa.reverse = ::tfi::detail::differentiate(ssa);
+    ssa.transformer = ::tfi::detail::recognize_decoder(ssa);
+    const auto& decoder = ssa.transformer;
     if (!decoder) return;
     mlir::Builder builder(module.getContext());
     llvm::SmallVector<mlir::Attribute> regions;
@@ -138,7 +138,6 @@ void recognize(mlir::ModuleOp module, const ::tfi::detail::GraphProgram& graph, 
         regions.push_back(ports.getDictionary(module.getContext()));
     }
     module->setAttr("tfi.transformer", builder.getArrayAttr(regions));
-    lowering.transformer = std::move(decoder);
 }
 
 // Measure lifetimes on the logical graph before grouping. A later execution
@@ -255,7 +254,67 @@ void export_graph(mlir::ModuleOp module, auto& choices) {
     }
 }
 
-void schedule(auto& choices, bool dump, const auto& import_graph_into) {
+// Keep the forward scheduling passes independent of the extra reverse
+// uses. Each grouped result retains its logical ID after the rewrites.
+void reverse_ssa(mlir::ModuleOp module, ::tfi::detail::ProgramIR& graph) {
+    mlir::OpBuilder b(module.getContext());
+    b.setInsertionPointToEnd(module.getBody());
+    std::vector<mlir::Value> values(graph.values.size()), gradients(values.size());
+    llvm::DenseMap<mlir::Value, int64_t> index;
+    for (auto& op : *module.getBody()) {
+        auto ports = op.getAttrOfType<mlir::ArrayAttr>("ports");
+        for (auto result : op.getResults()) {
+            const auto i = ports ? llvm::cast<mlir::DictionaryAttr>(ports[result.getResultNumber()])
+                                       .getAs<mlir::IntegerAttr>("id").getInt()
+                                 : id(&op);
+            values[i] = result;
+            index[result] = i;
+        }
+    }
+    for (const auto& [_, i] : graph.outputs) {
+        if (gradients[i]) continue;
+        mlir::OperationState seed(module.getLoc(), SeedOp::getOperationName());
+        seed.addTypes(values[i].getType());
+        seed.addAttribute("id", b.getI64IntegerAttr(i));
+        gradients[i] = b.create(seed)->getResult(0);
+    }
+    for (const auto& step : graph.reverse.steps) {
+        mlir::OperationState state(module.getLoc(), VjpOp::getOperationName());
+        state.addOperands(gradients[step.id]);
+        for (auto i : step.reads) state.addOperands(values[i]);
+        state.addAttribute("id", b.getI64IntegerAttr(step.id));
+        state.addAttribute("kernel", b.getStringAttr(step.op));
+        state.addAttribute("targets", b.getDenseI64ArrayAttr(step.targets));
+        for (auto i : step.targets) state.addTypes(values[i].getType());
+        auto* rule = b.create(state);
+        for (auto [i, result] : llvm::zip(step.targets, rule->getResults())) {
+            if (!gradients[i]) gradients[i] = result;
+            else {
+                mlir::OperationState sum(module.getLoc(), AccumulateOp::getOperationName());
+                sum.addOperands({gradients[i], result});
+                sum.addTypes(values[i].getType());
+                gradients[i] = b.create(sum)->getResult(0);
+            }
+        }
+    }
+    // Lower the typed sums to in-place accumulation into each target
+    // slot. The final use of a saved forward result releases its storage.
+    auto& tape = graph.reverse;
+    tape.steps.clear();
+    tape.last_use.assign(values.size(), -1);
+    for (auto vjp : module.getOps<VjpOp>()) {
+        ::tfi::detail::Adjoint step{vjp.getKernel().str(), id(vjp), {}, {}};
+        for (auto i : vjp.getTargets()) step.targets.push_back(i);
+        for (auto operand : vjp.getPrimals()) {
+            const auto i = index.at(operand);
+            step.reads.push_back(i);
+            tape.last_use[i] = std::ssize(tape.steps);
+        }
+        tape.steps.push_back(std::move(step));
+    }
+}
+
+void schedule(auto& choices, bool dump, const auto& import_graph_into, ::tfi::detail::ProgramIR* graph = nullptr) {
     mlir::MLIRContext ctx(mlir::MLIRContext::Threading::DISABLED);
     ctx.getOrLoadDialect<TFIDialect>();
     mlir::OwningOpRef<mlir::ModuleOp> module(mlir::ModuleOp::create(mlir::UnknownLoc::get(&ctx)));
@@ -265,24 +324,37 @@ void schedule(auto& choices, bool dump, const auto& import_graph_into) {
     specialize(*module);
     combine(*module);
     if (failed(mlir::verify(*module))) throw std::runtime_error("invalid lowered graph");
-    if (dump) module->print(llvm::errs());
     export_graph(*module, choices);
+    if (graph) {
+        reverse_ssa(*module, *graph);
+        if (failed(mlir::verify(*module))) throw std::runtime_error("invalid reverse graph");
+    }
+    if (dump) module->print(llvm::errs());
 }
 
 }  // namespace
 
-void lower(::tfi::detail::Program& program, const ModelConfig& cfg, bool dump) {
+void lower(::tfi::detail::DecoderProgram& program, const ModelConfig& cfg, bool dump) {
     schedule(program.values, dump, [&](auto module) { import_graph(module, program, cfg); });
 }
 
-Lowering lower(const ::tfi::detail::GraphProgram& graph, bool dump) {
-    Lowering result;
-    result.choices.resize(graph.values.size());
-    schedule(result.choices, dump, [&](auto module) {
+void lower(::tfi::detail::ProgramIR& graph, bool dump) {
+    struct Choice {
+        std::string kernel;
+        int64_t group = -1, last_use = -1;
+    };
+    std::vector<Choice> choices(graph.values.size());
+    schedule(choices, dump, [&](auto module) {
         import_graph(module, graph);
-        recognize(module, graph, result);
-    });
-    return result;
+        analyze(module, graph);
+    }, &graph);
+    for (size_t i = 0; i < choices.size(); ++i) {
+        auto& v = graph.values[i];
+        v.last_use = choices[i].last_use;
+        v.group = choices[i].group;
+        v.glu = choices[i].kernel == "glu";
+        v.view = choices[i].kernel == "view";
+    }
 }
 
 }  // namespace tfi::compiler

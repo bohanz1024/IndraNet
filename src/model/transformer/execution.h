@@ -70,6 +70,7 @@ struct Forward {
     const Hooks* shared = nullptr;
     NameFilter capture{};
     bool patterns = false;
+    bool record = false;  // retain FP32 products when recording a gradient pass
     // Independent of which outputs are requested. A planned job brings its own device.
     enum class Kind { sequence, prompts, planned };
     Kind kind = Kind::planned;
@@ -101,6 +102,9 @@ struct Forward {
     static Tensor blocks(const TransformerModel& m, int64_t layer, Tensor x, const RowBatch& rows, const Hooks* hooks,
                          Output output, std::span<const Segment> segments = {});
 };
+
+Tensor single_pass(const TransformerModel& m, Segment s, const Hooks* hooks, bool last_only,
+                   KVCache* cache = nullptr, NameFilter capture = {}, bool record = false);
 
 // Single-sequence placement with no logits. A negative position retains all rows.
 ActivationCache capture_sequence(const TransformerModel& m, const Tokens& tokens,

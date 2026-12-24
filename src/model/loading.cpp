@@ -9,17 +9,21 @@
 
 namespace tfi::detail {
 
+static void check_metadata(const SafeTensors& header) {
+    if (header.metadata.contains("config") && header.metadata.contains("tfi_program"))
+        throw std::invalid_argument("checkpoint has both a decoder config and an MDL program");
+}
+
 CheckpointSchema inspect_checkpoint(const std::string& path) {
     CheckpointSchema schema;
     const auto header = load_safetensors(path, {}, [&](const std::string& key, const RawTensor& raw) {
         if (!schema.weights.emplace(key, raw.shape).second) throw std::runtime_error("duplicate weight " + key);
         return true;
     });
+    check_metadata(header);
     schema.integer_weights = !header.int_tensors.empty();
     if (header.metadata.contains("config")) schema.config = header.metadata.at("config");
     if (header.metadata.contains("tfi_program")) schema.graph = header.metadata.at("tfi_program");
-    if (!schema.graph.empty() && !schema.config.empty())
-        throw std::invalid_argument("checkpoint has both a decoder config and an MDL program");
     return schema;
 }
 
@@ -100,9 +104,11 @@ SafeTensors load_weights(const std::string& path, WeightFormat format, std::map<
                         }));
         return true;
     };
-    return load_safetensors(
+    auto header = load_safetensors(
         path, [&](const std::string& name, Tensor&& t) { weights.emplace(name, make_weight(std::move(t), format)); },
         straight);
+    check_metadata(header);
+    return header;
 }
 
 }  // namespace tfi::detail

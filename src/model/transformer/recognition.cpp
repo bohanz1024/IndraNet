@@ -5,7 +5,7 @@
 #include <format>
 #include <string_view>
 
-#include "model/graph/program.h"
+#include "model/program/program.h"
 
 namespace tfi::detail {
 namespace {
@@ -21,19 +21,19 @@ using Id = int64_t;
 // independent projections were emitted in a particular topological order.
 // The graph verifier has already established arities, dominance and types.
 struct Matcher {
-    const GraphProgram& g;
+    const ProgramIR& g;
     DecoderPlan plan;
     std::vector<bool> seen;
     Ports* weights = nullptr;
     int64_t rows = 0, width = 0, past = 0, positions = -1, side_input = -1;
 
-    explicit Matcher(const GraphProgram& graph) : g(graph), seen(g.values.size()) {}
+    explicit Matcher(const ProgramIR& graph) : g(graph), seen(g.values.size()) {}
 
-    const GraphValue& at(Id id) const {
+    const Instruction& at(Id id) const {
         check(id >= 0 && id < std::ssize(g.values));
         return g.values[id];
     }
-    const GraphValue& op(Id id, std::string_view kind) {
+    const Instruction& op(Id id, std::string_view kind) {
         check(at(id).op == kind);
         seen[id] = true;
         return at(id);
@@ -302,10 +302,42 @@ struct Matcher {
             bind_weights(bindings[i], std::format("blocks.{}.", i));
         }
         check(owners.size() * 2 == g.states.size());
-        // The ordinary decoder backward pass assumes standard rotation
-        // and unnormalized V. Retain GraphModel for unsupported variants.
-        if (!plan.side && owners.size() == plan.layers.size())
-            for (const auto& b : plan.layers) check(!b.value_norm && !b.pairs);
+    }
+
+    // Contract the verified VJPs at the same boundaries as the forward
+    // kernels. Follow concat's current-row adjoints to the producing block
+    // and the slice adjoint to its offset in the embedding projection.
+    void reverse() {
+        std::vector<const Adjoint*> rules(g.values.size());
+        std::map<Id, int64_t> blocks;
+        std::map<std::pair<Id, Id>, int64_t> producers;
+        for (int64_t i = 0; i < plan.config.n_layers; ++i) {
+            const auto& p = plan.layers[i].ports;
+            blocks.emplace(p.at("output"), i);
+            if (p.contains("key")) producers.emplace(std::pair{p.at("key"), p.at("value")}, i);
+        }
+        for (const auto& step : g.reverse.steps) rules[step.id] = &step;
+        for (const auto& step : g.reverse.steps) {
+            const auto it = blocks.find(step.id);
+            if (it == blocks.end()) continue;
+            const auto i = it->second;
+            const auto& p = plan.layers[i].ports;
+            auto current = [&](Id id) {
+                const auto* rule = rules[id];
+                check(rule && rule->op == "concat_vjp" && rule->targets.size() == 2);
+                return rule->targets.back();
+            };
+            const auto owner = producers.find({current(p.at("keys")), current(p.at("values"))});
+            check(owner != producers.end() && owner->second == plan.layers[i].source);
+            int64_t offset = -1;
+            if (step.op == "multiply_vjp") {
+                const auto* slice = rules[p.at("side_input")];
+                check(slice && slice->op == "slice_vjp" && slice->targets.front() == side_input);
+                offset = at(slice->id).start;
+            }
+            plan.reverse.push_back({i, owner->second, offset});
+        }
+        check(plan.reverse.size() == plan.layers.size());
     }
 
     void run() {
@@ -350,6 +382,7 @@ struct Matcher {
         check(tokens != positions && op(tokens, "input").shape == Shape{rows} &&
               op(positions, "input").shape == Shape{rows});
         if (plan.side) side_inputs(x, tokens);
+        reverse();
         bind_weights(global, "");
         check(g.parameters.size() == plan.weights.size() && std::ranges::all_of(seen, [](bool s) { return s; }));
         try {
@@ -362,7 +395,7 @@ struct Matcher {
 
 }  // namespace
 
-std::shared_ptr<const DecoderPlan> recognize_decoder(const GraphProgram& graph) {
+std::shared_ptr<const DecoderPlan> recognize_decoder(const ProgramIR& graph) {
     try {
         Matcher matcher(graph);
         matcher.run();

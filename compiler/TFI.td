@@ -54,3 +54,13 @@ def GluOp : Op<TFI, "glu"> {
 def OutputsOp : Op<TFI, "outputs"> {
   let arguments = (ins Variadic<AnyRankedTensor>:$outputs);
 }
+
+// Reverse SSA. A cotangent seed belongs to a result value, not to any
+// particular objective. Every use contributes an edge to its accumulator.
+def SeedOp : Source<"seed">;
+def AccumulateOp : Binary<"accumulate">;
+def VjpOp : Op<TFI, "vjp"> {
+  let arguments = (ins AnyRankedTensor:$cotangent, Variadic<AnyRankedTensor>:$primals,
+                       StrAttr:$kernel, DenseI64ArrayAttr:$targets);
+  let results = (outs Variadic<AnyRankedTensor>:$contributions);
+}

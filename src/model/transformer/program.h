@@ -24,7 +24,7 @@ struct ProgramValue {
     int64_t group = -1, last_use = -1;
 };
 
-struct Program {
+struct DecoderProgram {
     std::string config;
     std::map<std::string, Shape> weights;
     std::vector<ProgramValue> values;
@@ -33,19 +33,19 @@ struct Program {
 };
 
 struct CheckpointSchema;
-Program decoder_graph(const CheckpointSchema& schema, const ModelConfig& cfg, const std::string& source = {});
+DecoderProgram decoder_graph(const CheckpointSchema& schema, const ModelConfig& cfg, const std::string& source = {});
 
 // The logical graph has no kernel, group or lifetime decisions. An exporter
 // supplies the original configuration JSON along with the lowered values.
-Program build_program(const ModelConfig& cfg, bool separate_unembed);
+DecoderProgram build_program(const ModelConfig& cfg, bool separate_unembed);
 // Native loading supplies the same executable representation for models
 // without an exported program. This also defines the canonical verifier rules.
-void specialize_program(Program& program, const ModelConfig& cfg);
-std::string program_json(const Program& program);
-Program parse_program(const std::string& text);
-Program parse_program(const json::Value& root);
-void verify_weights(const Program& program, const std::function<const Shape*(const std::string&)>& lookup);
-void verify_graph(const Program& program, const ModelConfig& cfg, bool separate_unembed);
-void verify_program(const Program& program, const ModelConfig& cfg, bool separate_unembed);
+void specialize_program(DecoderProgram& program, const ModelConfig& cfg);
+std::string program_json(const DecoderProgram& program);
+DecoderProgram parse_program(const std::string& text);
+DecoderProgram parse_program(const json::Value& root);
+void verify_weights(const DecoderProgram& program, const std::function<const Shape*(const std::string&)>& lookup);
+void verify_graph(const DecoderProgram& program, const ModelConfig& cfg, bool separate_unembed);
+void verify_program(const DecoderProgram& program, const ModelConfig& cfg, bool separate_unembed);
 
 }  // namespace tfi::detail

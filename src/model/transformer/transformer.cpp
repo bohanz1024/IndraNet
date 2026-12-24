@@ -5,7 +5,6 @@
 #include <concepts>
 #include <cstdlib>
 #include <format>
-#include <fstream>
 #include <limits>
 #include <mutex>
 #include <numbers>
@@ -14,8 +13,8 @@
 #include <string_view>
 
 #include "backend/backend.h"
-#include "model/graph/program.h"
 #include "model/loading.h"
+#include "model/program/program.h"
 #include "model/transformer/binding.h"
 #include "model/transformer/execution.h"
 #include "model/transformer/ops.h"
@@ -300,7 +299,7 @@ TransformerModel::TransformerModel(ModelConfig cfg, std::map<std::string, Tensor
 }
 
 TransformerModel::TransformerModel(ModelConfig cfg, std::map<std::string, Weight> weights, WeightFormat format,
-                                   const detail::Program* program, const detail::DecoderPlan* decoder)
+                                   const detail::DecoderProgram* program, const detail::DecoderPlan* decoder)
     : cfg_(std::move(cfg)), format_(format), w_(std::move(weights)) {
     bind_program(program, decoder);
 }
@@ -309,27 +308,18 @@ TransformerModel TransformerModel::load(const std::string& path, WeightFormat fo
     return load_weights(path, format, nullptr);
 }
 
-TransformerModel TransformerModel::load_program(const std::string& path, const std::string& program,
-                                                WeightFormat format) {
-    std::ifstream f(program, std::ios::binary);
-    if (!f) throw std::runtime_error("cannot open " + program);
-    const std::string text(std::istreambuf_iterator<char>(f), {});
-    const auto root = json::parse(text);
-    if (root.at("version").as_int() == 2) {
-        const auto graph = detail::bind_graph(root);
-        if (!graph.transformer)
-            throw std::invalid_argument("program has no compiled transformer regions; load it with GraphModel");
-        return load_weights(path, format, nullptr, &graph);
-    }
-    const auto p = detail::parse_program(root);
-    return load_weights(path, format, &p);
-}
-
 TransformerModel TransformerModel::load_weights(const std::string& path, WeightFormat format,
-                                                const detail::Program* program, const detail::GraphProgram* graph) {
+                                                const detail::DecoderProgram* program, const detail::ProgramIR* graph) {
     std::map<std::string, Weight> weights;
     SafeTensors st = detail::load_weights(path, format, weights);
     auto it = st.metadata.find("config");
+    detail::ProgramIR embedded;
+    if (!graph && !program && st.metadata.contains("tfi_program")) {
+        embedded = detail::bind_ir(json::parse(st.metadata.at("tfi_program")), nullptr, true);
+        if (!embedded.transformer)
+            throw std::invalid_argument(path + " has no compatible transformer regions; use Program.load");
+        graph = &embedded;
+    }
     ModelConfig cfg;
     if (graph) {
         const auto& decoder = *graph->transformer;
@@ -354,7 +344,7 @@ TransformerModel TransformerModel::load_weights(const std::string& path, WeightF
         weights = std::move(bound);
     } else {
         if (st.metadata.contains("tfi_program"))
-            throw std::runtime_error(path + " contains an MDL graph. Load it with GraphModel.load");
+            throw std::runtime_error(path + " contains an MDL graph. Load it with Program.load");
         if (it == st.metadata.end())
             throw std::runtime_error(path + " has no IndraNet model config; export it with indranet.export.export_model");
         cfg = ModelConfig::from_json(it->second);

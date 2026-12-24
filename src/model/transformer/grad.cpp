@@ -7,6 +7,8 @@
 #include <algorithm>
 #include <cmath>
 #include <format>
+#include <map>
+#include <numbers>
 #include <stdexcept>
 
 #include "model/transformer/binding.h"
@@ -96,7 +98,7 @@ static void add_from(Tensor& dst, int64_t g, const Tensor& src) {
 
 AttentionGrads attention_backward(const TransformerModel& m, int64_t layer, const Tensor& dz, const Tensor& q,
                                   const Tensor& k, const Tensor& v, const Tensor& P, const Tensor* q0,
-                                  const Tensor* k0) {
+                                  const Tensor* k0, const Tensor* v0, KVGrads* shared) {
     const auto& code = detail::block_program(m, layer);
     const auto& c = code.config;
     const std::string p = layer_prefix(layer) + "attn.";
@@ -144,20 +146,36 @@ AttentionGrads attention_backward(const TransformerModel& m, int64_t layer, cons
     AttentionGrads r;
     r.pattern = std::move(dP);
     r.q = dq;
-    r.k = dk;
-    r.v = dv;
+    const bool writer = code.source == layer;
+    // The producer's edits, rotation and normalization precede *all*
+    // readers. Accumulate their contributions before passing that boundary.
+    if (!writer && !shared) throw std::logic_error("attention_backward: missing shared K/V gradients");
+    if (shared && !shared->k.empty()) {
+        add_(dk, shared->k);
+        add_(dv, shared->v);
+        *shared = {};
+    }
+    if (writer) {
+        r.k = dk;
+        r.v = dv;
+    } else *shared = {std::move(dk), std::move(dv)};
     if (code.rotary) {
-        apply_rope_(dq, c, /*inverse=*/true);
-        apply_rope_(dk, c, /*inverse=*/true);
+        apply_rope_(dq, c, true, nullptr, code.pairs);
+        if (writer) apply_rope_(dk, c, true, nullptr, code.pairs);
     }
     if (code.qk_norm) {
-        if (!q0 || !k0) throw std::logic_error("attention_backward: qk_norm needs the projections before the norm");
+        if (!q0 || (writer && !k0)) throw std::logic_error("attention_backward: missing Q/K projections");
         ModelConfig qc = c;
         if (!qc.has_norm()) qc.norm = "rmsnorm";
         dq = norm_backward(m, p + "q_norm", qc, *q0, dq);
-        dk = norm_backward(m, p + "k_norm", qc, *k0, dk);
+        if (writer) dk = norm_backward(m, p + "k_norm", qc, *k0, dk);
     }
     r.q_proj = merge_heads(dq);
+    if (!writer) return r;
+    if (!code.value_norm.empty()) {
+        if (!v0) throw std::logic_error("attention_backward: missing V projection");
+        dv = norm_backward(*v0, dv, code.value_norm, false, c.norm_eps);
+    }
     r.k_proj = merge_heads(dk);
     r.v_proj = merge_heads(dv);
     return r;
@@ -177,6 +195,8 @@ struct Backward {
     // Gradients of this many functions of the same forward pass at once, their rows stacked (copies * T, width):
     // the linear layers then multiply larger matrices. (pull_back; hook points inside attention are not reported.)
     int64_t copies = 1;
+    std::map<int64_t, std::vector<detail::KVGrads>> pending{};
+    Tensor side{};  // the slices' cotangents, only when propagating to hook_embed
 
     const Tensor& act(const std::string& name) const { return a.at(name); }
     void report(const std::string& name, const Tensor& g) const {
@@ -195,7 +215,9 @@ struct Backward {
     }
 
     // dL/d(attention input) from dL/d(attention output before any sandwich norm), (T, d_model).
-    Tensor attention(int64_t layer, const Tensor& dout) const {
+    Tensor attention(const detail::BlockVjp& step, const Tensor& dout) {
+        const auto layer = step.layer;
+        const bool writer = step.kv == layer;
         const auto& code = detail::block_program(m, layer);
         const std::string p = layer_prefix(layer) + "attn.";
         const Tensor& q = act(p + "hook_q");  // (H, T, D)
@@ -203,36 +225,52 @@ struct Backward {
 
         Tensor dz = linear_backward(dout, m.weight(p + "o_proj.weight"));  // (T, H*D)
         if (copies == 1) report(p + "hook_z", dz.reshape({T, H, D}));
-        Tensor q0, k0;  // the projections before qk_norm
+        Tensor q0, k0, v0;  // the projections before the head norms
         const Tensor& x = act(layer_prefix(layer) + "hook_attn_in");
         if (code.qk_norm) {
             q0 = detail::split_heads(linear(x, m.weight(p + "q_proj.weight"), m.weight_or_null(p + "q_proj.bias")), H,
                                      D);
-            k0 = detail::split_heads(linear(x, m.weight(p + "k_proj.weight"), m.weight_or_null(p + "k_proj.bias")), Hkv,
-                                     D);
+            if (writer)
+                k0 = detail::split_heads(linear(x, m.weight(p + "k_proj.weight"), m.weight_or_null(p + "k_proj.bias")),
+                                         Hkv, D);
         }
-        const Tensor &k = act(p + "hook_k"), &v = act(p + "hook_v"), &P = act(p + "hook_pattern");
+        if (!code.value_norm.empty()) v0 = detail::split_heads(linear(x, m.weight(p + "v_proj.weight")), Hkv, D);
+        const auto& owner = detail::block_program(m, step.kv);
+        const Tensor& k = act(owner.hooks[detail::names::kHookK]);
+        const Tensor& v = act(owner.hooks[detail::names::kHookV]);
+        const Tensor& P = act(p + "hook_pattern");
+        detail::KVGrads* sums = nullptr;
+        if (owner.shared) sums = pending.try_emplace(step.kv, copies).first->second.data();
+        auto apply = [&](const Tensor& d, int64_t i) {
+            return detail::attention_backward(m, layer, d, q, k, v, P, &q0, &k0, &v0, sums ? sums + i : nullptr);
+        };
         detail::AttentionGrads g;
         if (copies == 1) {
-            g = detail::attention_backward(m, layer, dz, q, k, v, P, &q0, &k0);
+            g = apply(dz, 0);
             report(p + "hook_pattern", g.pattern);
             report(p + "hook_q", g.q);
-            report(p + "hook_k", g.k);
-            report(p + "hook_v", g.v);
+            if (writer) {
+                report(p + "hook_k", g.k);
+                report(p + "hook_v", g.v);
+            }
         } else {
             g.q_proj = Tensor({copies * T, H * D});
-            g.k_proj = Tensor({copies * T, Hkv * D});
-            g.v_proj = Tensor({copies * T, Hkv * D});
+            if (writer) {
+                g.k_proj = Tensor({copies * T, Hkv * D});
+                g.v_proj = Tensor({copies * T, Hkv * D});
+            }
             detail::parallel_for(copies, [&](int64_t i) {
                 const float* src = dz.ptr() + i * T * H * D;
                 const Tensor dzi({T, H * D}, std::vector<float>(src, src + T * H * D));
-                const detail::AttentionGrads gi = detail::attention_backward(m, layer, dzi, q, k, v, P, &q0, &k0);
+                const detail::AttentionGrads gi = apply(dzi, i);
                 std::ranges::copy(gi.q_proj.data, g.q_proj.ptr() + i * T * H * D);
+                if (!writer) return;
                 std::ranges::copy(gi.k_proj.data, g.k_proj.ptr() + i * T * Hkv * D);
                 std::ranges::copy(gi.v_proj.data, g.v_proj.ptr() + i * T * Hkv * D);
             });
         }
         Tensor dx = linear_backward(g.q_proj, m.weight(p + "q_proj.weight"));
+        if (!writer) return dx;
         add_(dx, linear_backward(g.k_proj, m.weight(p + "k_proj.weight")));
         add_(dx, linear_backward(g.v_proj, m.weight(p + "v_proj.weight")));
         return dx;
@@ -289,14 +327,62 @@ struct Backward {
         return norm_bwd(layer_prefix(layer) + "ln2_post", c, raw, g);
     }
 
-    // dL/d(hook_resid_pre) from dL/d(hook_resid_post), mirroring TransformerModel::block.
-    Tensor block(int64_t layer, const Tensor& g_post) const {
+    // VJP of (x + norm(project(activation(gate(x)) * input))) * scale.
+    // Reconstruct x from the two saved summands, including their edits.
+    // Inverting the output scale would lose information at zero.
+    void side_branch(const detail::BlockVjp& step, Tensor& g) {
+        const auto& code = detail::block_program(m, step.layer);
+        const auto p = layer_prefix(step.layer);
+        const Tensor& input = act(code.side_input);
+        const Weight& gate = m.weight(p + "per_layer_input_gate.weight");
+        const Weight& projection = m.weight(p + "per_layer_projection.weight");
+        Tensor pre = linear(add(act(p + "hook_resid_mid"), act(p + "hook_mlp_out")), gate);
+        Tensor activated = pre;
+        detail::activate_(activated, "gelu_tanh");
+        Tensor raw = linear(mul(activated, input), projection);
+        for (auto& x : g.data) x *= code.output_scale;
+        report(code.side_out, g);
+        Tensor dproduct = linear_backward(norm_bwd(p + "post_per_layer_input_norm", code.config, raw, g), projection);
+        if (copies == 1) {
+            Tensor dinput = mul(dproduct, activated);
+            report(code.side_input, dinput);
+            if (!side.empty()) {
+                const auto width = input.shape[1];
+                for (int64_t r = 0; r < input.shape[0]; ++r)
+                    std::copy_n(dinput.ptr() + r * width, width, side.ptr() + r * side.shape[1] + step.side_offset);
+            }
+        }
+        detail::activation_grad_(pre, "gelu_tanh");
+        add_(g, linear_backward(mul(dproduct, stacked(mul(pre, input))), gate));
+    }
+
+    // Only the normalized projection of the side input depends on the
+    // embedding. The table lookup depends directly on integer tokens.
+    void embedding(Tensor& g) const {
+        if (side.empty()) return;
+        const auto& cfg = m.cfg();
+        const auto& w = m.weight("per_layer_model_projection.weight");
+        const auto factor = static_cast<float>(1 / std::sqrt(double(cfg.d_model)));
+        Tensor x = linear(act("hook_embed"), w);
+        for (auto& v : x.data) v *= factor;
+        x.shape = {side.shape[0], cfg.n_layers, side.shape[1] / cfg.n_layers};
+        Tensor dy = scale(side, std::numbers::sqrt2_v<float> / 2);
+        dy.shape = x.shape;
+        Tensor dx = norm_backward(m, "per_layer_projection_norm", cfg, x, dy);
+        dx.shape = side.shape;
+        for (auto& v : dx.data) v *= factor;
+        add_(g, linear_backward(dx, w));
+    }
+
+    Tensor block(const detail::BlockVjp& step, Tensor g_post) {
+        const auto layer = step.layer;
         const auto& code = detail::block_program(m, layer);
         const auto& c = code.config;
         const std::string p = layer_prefix(layer);
         const bool post = code.post;
         const Tensor& x = act(p + "hook_resid_pre");
         report(p + "hook_resid_post", g_post);
+        if (step.side_offset >= 0) side_branch(step, g_post);
 
         auto mlp_branch = [&](const Tensor& g_out) {  // dL/d(hook_mlp_in) from dL/d(hook_mlp_out)
             report(p + "hook_mlp_out", g_out);
@@ -306,7 +392,7 @@ struct Backward {
         };
         auto attn_branch = [&](const Tensor& g_out) {  // dL/d(hook_attn_in) from dL/d(hook_attn_out)
             report(p + "hook_attn_out", g_out);
-            Tensor d_in = attention(layer, sandwich_attn(layer, g_out));
+            Tensor d_in = attention(step, sandwich_attn(layer, g_out));
             report(p + "hook_attn_in", d_in);
             return d_in;
         };
@@ -352,16 +438,16 @@ Tensor TransformerModel::run_with_gradients(const Tokens& tokens,
 Tensor detail::gradient_pass(const TransformerModel& m, const Tokens& tokens,
                              const std::function<Tensor(const Tensor&)>& dlogits_fn, ActivationCache& grads,
                              const NameFilter& filter, ActivationCache* acts, const Hooks* hooks, bool last_only) {
-    require_decoder_gradients(m);
     if (Tensor logits; gradients_on_gpu(m, tokens, dlogits_fn, grads, filter, acts, hooks, logits, last_only))
         return logits;
     ActivationCache cache;
-    Tensor logits = m.run_with_cache(tokens, cache, nullptr, hooks, last_only);
+    Tensor logits = single_pass(m, {.len = std::ssize(tokens), .tokens = &tokens, .captured = &cache}, hooks,
+                               last_only, nullptr, {}, true);
     Tensor dl = dlogits_fn(logits);
     const ModelConfig& cfg = m.cfg();
     final_softcap_grad_(cfg, logits, dl);
     grads.clear();
-    const Backward bw{m, cache, grads, filter};
+    Backward bw{m, cache, grads, filter};
     Tensor g = matmul(dl, m.unembed());
     if (last_only && tokens.size() > 1) {
         // Only the last predictor seeds the backward pass. Earlier residuals can still
@@ -372,11 +458,14 @@ Tensor detail::gradient_pass(const TransformerModel& m, const Tokens& tokens,
     }
     bw.report("hook_final", g);
     const int64_t L = cfg.n_layers;
-    if (Executable::get(m).final_norm)
+    const auto& program = Executable::get(m);
+    if (program.final_norm)
         g = norm_backward(m, "ln_final", cfg, cache.at(layer_prefix(L - 1) + "hook_resid_post"), g);
-    for (int64_t i = L - 1; i >= 0; --i) g = bw.block(i, g);
+    if (program.side) bw.side = Tensor({std::ssize(tokens), L * program.side});
+    for (const auto& step : program.reverse) g = bw.block(step, std::move(g));
+    bw.embedding(g);
     bw.report("hook_embed", g);
-    if (Executable::get(m).position) bw.report("hook_pos_embed", g);
+    if (program.position) bw.report("hook_pos_embed", g);
     if (acts) *acts = std::move(cache);
     return logits;
 }
@@ -384,7 +473,6 @@ Tensor detail::gradient_pass(const TransformerModel& m, const Tokens& tokens,
 void TransformerModel::pull_back(const Tokens& sequence, const Tensor& U, int64_t first, int64_t last,
                       const std::vector<int64_t>& layers, std::vector<Tensor>& into,
                       const detail::PullBackOptions& opt) const {
-    detail::require_decoder_gradients(*this);
     const int64_t d = cfg_.d_model, N = U.dim() == 2 ? U.shape[0] : 0, L = cfg_.n_layers;
     if (U.dim() != 2 || U.shape[1] != d)
         throw std::invalid_argument("pull_back: directions must be (N, d_model), got " + shape_str(U.shape));
@@ -403,9 +491,15 @@ void TransformerModel::pull_back(const Tokens& sequence, const Tensor& U, int64_
     if (detail::pull_back_on_gpu(*this, tokens, U, first, last, layers, scale, into, opt)) return;
 
     ActivationCache cache;
-    run_with_cache(tokens, cache, [&](const std::string& name) {
-        return name.starts_with("blocks.") && std::stoll(name.substr(7)) > bottom;
-    });
+    auto capture = [&](const std::string& name) {
+        const auto l = detail::hook_layer(name);
+        if (l > bottom) return true;
+        // A later attention block may read a producer below the cutoff.
+        return l >= 0 && program_->blocks[l].shared && (name.ends_with("attn.hook_k") || name.ends_with("attn.hook_v"));
+    };
+    detail::Segment s{.len = T, .tokens = &tokens, .captured = &cache};
+    s.pick.emplace();  // pull_back seeds the final residual directly, without logits
+    detail::single_pass(*this, std::move(s), nullptr, false, nullptr, capture, true);
     ActivationCache grads;
     const NameFilter none = [](const std::string&) { return false; };
     const int64_t per = std::max<int64_t>(1, detail::kPullBackRows / T);
@@ -415,8 +509,9 @@ void TransformerModel::pull_back(const Tokens& sequence, const Tensor& U, int64_
         for (int64_t c = 0; c < C; ++c)
             for (int64_t t = first; t < last; ++t)
                 std::copy_n(U.ptr() + (n0 + c) * d, d, g.ptr() + (c * T + t) * d);
-        const Backward bw{*this, cache, grads, none, C};
-        for (int64_t l = L - 1; l >= bottom; --l) {  // g: the gradient at block l's output
+        Backward bw{*this, cache, grads, none, C};
+        for (const auto& step : program_->reverse) {
+            const auto l = step.layer;
             for (size_t i = 0; i < layers.size(); ++i) {
                 if (layers[i] != l) continue;
                 for (int64_t c = 0; c < C; ++c) {
@@ -427,7 +522,8 @@ void TransformerModel::pull_back(const Tokens& sequence, const Tensor& U, int64_
                     }
                 }
             }
-            if (l > bottom) g = bw.block(l, g);
+            if (l == bottom) break;
+            g = bw.block(step, std::move(g));
         }
     }
 }

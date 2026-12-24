@@ -91,7 +91,8 @@ Sparse autoencoders, transcoders and probes keep their own safetensors loaders.
 
 ## MDL program files
 
-A [custom model](mdl.md) uses `format: "tfi.program"` and `version: 2`.
+An [MDL definition](mdl.md) uses `format: "tfi.program"` and `version: 2`.
+Native lowering and the offline compiler produce version 3.
 The `values` array is ordered by dependency. Each element has `op`, `inputs`
 (earlier indices), `shape`, `dtype`, `name` and `attrs`. Negative shape
 dimensions identify symbols. A repeated symbol binds to one size per call.
@@ -102,27 +103,35 @@ shapes must match the supplied weights exactly.
 `outputs` and `state` map result names to indices. The latter names match
 the incoming state slots. A `scan` has a `body`. A `cond` has `then` and
 `else` subgraphs. Each region uses ordered inputs and returns one tensor.
-The optional `schedule` records per-value `last_use`, `groups` and `kernels`.
+The forward `schedule` records per-value `last_use`, `groups` and `kernels`.
 A last use equal to the value count retains the result for return. A group
 is either `-1` or the first index of adjacent projections of the same input.
-The compiler and model both verify these fields. The native loader selects
-a legal schedule when the graph omits one.
+The compiler and loader verify these fields. A v2 source may omit the
+schedule or supply existing choices.
+
+Each v3 region contains a forward `schedule` and a `reverse` section.
+`reverse.steps` is the ordered list of vector–Jacobian products. An instruction
+takes the accumulated gradient of value `id`, reads the saved forward values
+in `reads`, and adds results to `targets` in operand order. Repeated targets
+preserve all contributions. `reverse.last_use` gives each saved value's final
+reader, with `-1` for values that need no storage across the two passes.
+The verifier checks these fields even in unselected branches. The state
+update map does not seed gradients. Return a state value as an output to
+differentiate it.
 
 When the compiler recognizes a complete decoder it also writes a
 `transformer` object. Its `ports` and ordered `layers` map roles to indices
 in `values`. Shared attention layers reference their producer's key and
 value results. The native loader derives the decoder from the graph again
-and checks every index. The same file can run with explicit state through
-`GraphModel.load` or with managed KV through `TransformerModel.load_program`.
-Older scheduled v2 files still load in `GraphModel`. Recompile the original
-graph to obtain decoder bindings.
+and checks every index. The same file works with explicit state through
+`tfi.mdl.BoundProgram.load` or with managed KV through
+`TransformerModel.load_program`. Previously scheduled v2 files remain
+readable. The loader derives their reverse instructions locally.
 
-A checkpoint may contain a version 2 graph in its `tfi_program` metadata
-field in place of a version 1 `config`. Both `tfi_compile` and
-`GraphModel.load` use the embedded program by default, with an explicit
-program file taking precedence. `mdl.decoder` also reads and checks the
-embedded parameter schema. The checkpoint must specify only one model
-definition.
+A checkpoint can store an MDL definition in `tfi_program` in place of
+a decoder `config`. `tfi_compile` and `mdl.load` use that description by
+default. A supplied program file takes precedence. `mdl.decoder` also checks
+the embedded parameter schema. Specify only one model definition per checkpoint.
 
 ## Converting Hugging Face checkpoints
 
@@ -130,8 +139,8 @@ Check the converter's [supported model types](../python/indranet_hf/README.md#su
 against `model_type` in the checkpoint's `config.json`. Local conversion
 needs NumPy with `python/` on the import path. Hub downloads also need
 `huggingface_hub`. [Gemma 4 E4B text](mdl.md#gemma-4-e4b-text) requires the
-compiled `tfi` bindings for conversion. Load it directly with `GraphModel`
-or compile its embedded graph for `TransformerModel`. For
+compiled `tfi` bindings for conversion. Its embedded MDL definition works
+directly with `TransformerModel.load` and `indra`. For
 specialized decoders, run the following commands from the repository root.
 
 ```bash

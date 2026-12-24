@@ -17,6 +17,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from . import _tfi
+from ._tfi import BoundProgram, verify_program
 
 
 @dataclass(frozen=True)
@@ -40,26 +41,32 @@ class Program:
             subprocess.run(cmd, check=True)
         return Program(Path(output).read_text(encoding="utf-8"))
 
-    def bind(self, checkpoint=None, *, weights=None, fp16=False):
-        """Bind one immutable model. A v2 graph can also take in-memory weights."""
+    def lower(self):
+        """Schedule MDL forward and reverse operations locally, without the offline compiler."""
+        return Program(_tfi.lower_program(self.text))
+
+    def bind(self, checkpoint=None, *, weights=None, fp16=False, explicit=False):
+        """Bind a checkpoint to its decoder or named tensor interface.
+
+        explicit=True keeps named inputs, explicit state and parameter gradients
+        even for a recognized decoder. In-memory weights always use this interface.
+        """
         if checkpoint is None:
-            if json.loads(self.text)["version"] == 1:
-                raise ValueError("a decoder needs a checkpoint")
-            return _tfi.GraphModel.from_json(self.text, {} if weights is None else weights, fp16=fp16)
+            return BoundProgram.from_json(self.text, weights, fp16=fp16)
         if weights is not None:
             raise ValueError("supply either checkpoint or weights")
-        graph = json.loads(self.text)
-        decoder = graph["version"] == 1 or "transformer" in graph
-        loader = _tfi.TransformerModel.load_program if decoder else _tfi.GraphModel.load
-        with TemporaryDirectory() as directory:
-            path = Path(directory) / "model.tfi"
-            self.save(path)
-            return loader(str(checkpoint), str(path), fp16=fp16)
+        return _tfi.bind_program(str(checkpoint), self.text, fp16=fp16, explicit=explicit)
 
 
 def decoder(checkpoint):
     """Import an embedded MDL graph or the checkpoint's specialized decoder."""
     return Program(_tfi.decoder_program(str(checkpoint)))
+
+
+def load(checkpoint, program=None, *, fp16=False):
+    """Bind the supplied program or the checkpoint's own model description."""
+    text = None if program is None else Path(program).read_text(encoding="utf-8")
+    return _tfi.bind_program(str(checkpoint), text, fp16=fp16)
 
 
 _current = ContextVar("tfi.mdl", default=None)
@@ -124,7 +131,7 @@ def model(fn):
         finally:
             _current.reset(token)
         text = json.dumps(root, allow_nan=False, separators=(",", ":"))
-        _tfi.verify_graph_program(text)
+        verify_program(text)
         return Program(text)
 
     return build

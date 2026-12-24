@@ -95,7 +95,7 @@ def test_composed_decoder(tfi, tmp_path):
                                 tie_embeddings=True, max_seq_len=32)).eval()
     path = tmp_path / "decoder.safetensors"
     export_model(ref, path)
-    graph = decoder(19, 8, 2, 16, 2).bind(path)
+    graph = decoder(19, 8, 2, 16, 2).bind(path, explicit=True)
     fast = tfi.TransformerModel.load(str(path))
     tokens = [3, 1, 7, 1, 1, 18]
     inputs = {"tokens": np.array(tokens, dtype=np.int64), "positions": np.arange(len(tokens), dtype=np.int64)}
@@ -173,7 +173,7 @@ def test_graph_errors(mdl, tfi):
     broken = json.loads(graph.text)
     broken["values"][-1]["inputs"] = [len(broken["values"])]
     with pytest.raises(ValueError, match="preceding"):
-        tfi.GraphModel.from_json(json.dumps(broken))
+        mdl.BoundProgram.from_json(json.dumps(broken))
     with pytest.raises(ValueError, match="missing"):
         graph.bind()
     model = mdl.model(lambda: mdl.input("a", ("t", 2)) + mdl.input("b", ("t", 2)))().bind()
@@ -190,13 +190,15 @@ def test_embedded_schema(mdl, tfi, tmp_path):
     graph = recurrent(mdl)
     tensors.write(path, {}, {"tfi_program": graph.text, "config": "{}"})
     with pytest.raises(ValueError, match="both"):
-        tfi.GraphModel.load(str(path))
+        mdl.BoundProgram.load(str(path))
+    with pytest.raises(ValueError, match="both"):
+        tfi.TransformerModel.load(str(path))
     tensors.write(path, {}, {"tfi_program": graph.text})
     with pytest.raises(ValueError, match="missing"):
         mdl.decoder(path)
     tensors.write(path, {}, {})
     with pytest.raises(ValueError, match="no embedded"):
-        tfi.GraphModel.load(str(path))
+        mdl.BoundProgram.load(str(path))
 
 
 def test_offline_program_mdl(mdl, tfi, compiler, tmp_path, capfd):
@@ -207,16 +209,20 @@ def test_offline_program_mdl(mdl, tfi, compiler, tmp_path, capfd):
     compiled = program.compile(checkpoint, path, compiler=compiler, dump_mlir=True)
     dump = capfd.readouterr().err
     assert "tfi.project_group" in dump and "tfi.glu" in dump and "tfi.view" in dump
+    assert all("tfi." + op in dump for op in ("seed", "vjp", "accumulate"))
     assert "trajectory" not in dump
     scheduled = json.loads(compiled.text)
+    assert scheduled["version"] == 3 and scheduled == json.loads(program.lower().text)
     choices = scheduled["schedule"]
     assert "glu" in choices["kernels"] and "view" in choices["kernels"]
     scan = next(v for v in scheduled["values"] if v["op"] == "scan")
-    assert "schedule" in scan["attrs"]["body"]
+    assert scan["attrs"]["body"]["reverse"]["steps"]
+    assert "last_vjp" not in {step["op"] for step in scheduled["reverse"]["steps"]}  # state update only
     inputs = {"x": np.arange(20, dtype=np.float32).reshape(5, 4) / 9, "flag": np.array(1, dtype=np.int64)}
     state = {"h": np.ones(4, dtype=np.float32)}
     native = program.bind(checkpoint)
-    from_disk = tfi.GraphModel.load(str(checkpoint), str(path))
+    from_disk = mdl.load(checkpoint, path)
+    assert isinstance(from_disk, mdl.BoundProgram)
     for hooks in ({}, {"activated": lambda x, name: x - 1}):
         for names in ([], None):
             result = from_disk.forward(inputs, state, hooks=hooks, names=names)
@@ -225,13 +231,58 @@ def test_offline_program_mdl(mdl, tfi, compiler, tmp_path, capfd):
                 assert actual.keys() == expected.keys()
                 for name in expected:
                     np.testing.assert_array_equal(actual[name], expected[name])
+        seeds = {"y": np.ones_like(inputs["x"])}
+        expected = native.gradients(inputs, seeds, state, hooks=hooks)
+        actual = from_disk.gradients(inputs, seeds, state, hooks=hooks)
+        assert actual.keys() == expected.keys()
+        for name in expected:
+            np.testing.assert_array_equal(actual[name], expected[name])
     choices["last_use"][0] = 0
     with pytest.raises(ValueError, match="last use"):
-        tfi.verify_graph_program(json.dumps(scheduled))
+        mdl.verify_program(json.dumps(scheduled))
     save_safetensors({"gate": torch.eye(2)}, checkpoint)
     with pytest.raises(subprocess.CalledProcessError):
         program.compile(checkpoint, path, compiler=compiler)
     assert path.read_text() == compiled.text
+
+
+def test_verify_reverse(mdl):
+    program = recurrent(mdl).lower()
+    for key, change in (("id", -1), ("op", "add_vjp"), ("targets", []), ("reads", [])):
+        data = json.loads(program.text)
+        linear = next(s for s in data["reverse"]["steps"] if s["op"] == "linear_vjp")
+        linear[key] = change
+        with pytest.raises(ValueError, match="reverse"):
+            mdl.verify_program(json.dumps(data))
+    data = json.loads(program.text)
+    data["reverse"]["last_use"][0] += 1
+    with pytest.raises(ValueError, match="reverse"):
+        mdl.verify_program(json.dumps(data))
+    data = json.loads(program.text)
+    cond = next(v for v in data["values"] if v["op"] == "cond")
+    cond["attrs"]["else"]["reverse"]["steps"].clear()
+    with pytest.raises(ValueError, match="reverse"):
+        mdl.verify_program(json.dumps(data))
+
+
+def test_repeated_edges_and_seeds(mdl, compiler, tmp_path):
+    @mdl.model
+    def square():
+        x = mdl.input("x", ("n",))
+        y = (x * x).named("square")
+        return {"y": y, "alias": y, "z": y + y}
+
+    path = tmp_path / "empty.safetensors"
+    save_safetensors({}, path)
+    program = square().compile(path, tmp_path / "square.tfi", compiler=compiler)
+    model = program.bind(path)
+    x = np.arange(1, 5, dtype=np.float32)
+    calls = []
+    seeds = {"y": x, "alias": x * 2, "z": x * 3}
+    actual = model.gradients({"x": x}, seeds, hooks={"square": lambda a, key: calls.append(key)})
+    assert calls == ["square"]
+    np.testing.assert_array_equal(actual["square"], 9 * x)
+    np.testing.assert_array_equal(actual["x"], 18 * x * x)
 
 
 def test_compiled_decoder_regions(mdl, tfi, compiler, tmp_path, capfd):
@@ -248,11 +299,19 @@ def test_compiled_decoder_regions(mdl, tfi, compiler, tmp_path, capfd):
     direct = tfi.TransformerModel.load(str(checkpoint))
     model = compiled.bind(checkpoint)
     assert isinstance(model, tfi.TransformerModel)
+    assert json.loads(compiled.text) == json.loads(source.lower().text)
     assert not model.has_per_layer_inputs() and model.kv_source(1) == 1
     tokens, corrupt = [1, 7, 7, 2, 1], [1, 5, 7, 2, 1]
     expected, cache = direct.run_with_cache(tokens)
     actual, acts = model.run_with_cache(tokens)
     np.testing.assert_array_equal(actual, expected)
+    np.testing.assert_array_equal(source.bind(checkpoint).forward(tokens), expected)
+    # Existing scheduled v2 files still select the same decoder.
+    legacy = json.loads(compiled.text)
+    legacy["version"] = 2
+    del legacy["reverse"]
+    path.write_text(json.dumps(legacy))
+    np.testing.assert_array_equal(tfi.TransformerModel.load_program(str(checkpoint), str(path)).forward(tokens), expected)
     assert acts.keys() == cache.keys()
     for key in cache:
         np.testing.assert_array_equal(acts[key], cache[key])
@@ -285,13 +344,13 @@ def test_compiled_decoder_regions(mdl, tfi, compiler, tmp_path, capfd):
         result = changed.compile(checkpoint, path, compiler=compiler)
         assert "transformer" not in json.loads(result.text)
         generic = result.bind(checkpoint)
-        assert isinstance(generic, tfi.GraphModel)
+        assert isinstance(generic, mdl.BoundProgram)
         args = {"tokens": np.array(tokens), "positions": np.arange(len(tokens))}
         out, _, captures = generic.forward(args, generic.initial_state(), names=None)
         close(out["logits"], changed.bind(checkpoint).forward(args, generic.initial_state())[0]["logits"])
         if field == "name":
             assert "custom_intermediate" in captures
-        with pytest.raises(ValueError, match="GraphModel"):
+        with pytest.raises(ValueError, match="transformer regions"):
             tfi.TransformerModel.load_program(str(checkpoint), str(path))
 
 
@@ -330,7 +389,7 @@ def test_shared_kv_without_side_inputs(tfi, compiler, tmp_path, metal_device_ava
               for v in json.loads(source.text)["values"] if v["op"] == "param"}
     checkpoint = tmp_path / "shared.safetensors"
     save_safetensors(params, checkpoint)
-    graph = source.bind(checkpoint)
+    graph = source.bind(checkpoint, explicit=True)
     model = source.compile(checkpoint, tmp_path / "shared.tfi", compiler=compiler).bind(checkpoint)
     assert isinstance(model, tfi.TransformerModel) and not model.has_per_layer_inputs()
     assert [model.kv_source(i) for i in range(5)] == [0, 1, 0, 3, 1]
@@ -375,8 +434,14 @@ def test_shared_kv_without_side_inputs(tfi, compiler, tmp_path, metal_device_ava
         ablated, _ = full(clean, {"blocks.4.attn.hook_z": zero})
         loss = tfi.next_token_loss(ablated, clean) - tfi.next_token_loss(logits, clean)
         assert tfi.head_ablation(model, clean, mode="zero")[4, 2] == pytest.approx(loss, abs=1e-5)
-        with pytest.raises(ValueError, match="GraphModel"):
-            tfi.metric_gradients(model, clean, -1, 7, 3, names=["hook_final"])
+        args = {"tokens": np.array(clean), "positions": np.arange(len(clean))}
+        seed = np.zeros_like(logits)
+        seed[-1, [7, 3]] = (1, -1)
+        reference = graph.gradients(args, {"logits": seed}, graph.initial_state())
+        sites = sorted(set(graph.hook_names()) - graph.initial_state().keys())
+        _, gradients = tfi.metric_gradients(model, clean, -1, 7, 3, names=sites)
+        for name in sites:
+            np.testing.assert_allclose(gradients[name], reference[name], atol=2e-5, err_msg=name)
     finally:
         tfi.set_device(previous)
 
@@ -392,8 +457,11 @@ def test_offline_program_decoder_import(mdl, tfi, compiler, tmp_path):
     before = tfi.TransformerModel.load(str(checkpoint))
     after = compiled.bind(checkpoint)
     assert isinstance(after, tfi.TransformerModel)
+    with pytest.raises(ValueError, match="decoder interface"):
+        compiled.bind(checkpoint, explicit=True)
     clean, corrupt = [3, 1, 7, 1, 3], [3, 1, 5, 1, 3]
     np.testing.assert_array_equal(before.forward(clean), after.forward(clean))
+    np.testing.assert_array_equal(mdl.load(checkpoint).forward(clean), after.forward(clean))
 
     def effects(model):
         return tfi.patch(model, clean, corrupt, "heads", pos=-1, target=7, other=5, method="exact")["effect"]

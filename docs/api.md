@@ -137,31 +137,30 @@ uses the saved decoder. Tokenization only reads checkpoint metadata.
 
 ### Custom tensor graphs
 
-Use [MDL](mdl.md) to describe a graph with symbolic shapes, explicit state,
-branches and scans. Save the program in Python, then load it in either
-language with `GraphModel`. The optional compiler also accepts a version 1
-decoder graph from `mdl.decoder(checkpoint)`. If the checkpoint embeds a
-version 2 graph, `mdl.decoder` returns that graph. Use
-`tfi.GraphModel.load(path, fp16=True)` to bind it directly and
-`model.initial_state()` to start with empty history. See the
-[Gemma 4 E4B example](mdl.md#gemma-4-e4b-text).
+Use [MDL](mdl.md) for symbolic shapes, explicit state, branches and
+scans. `mdl.decoder(checkpoint)` imports an embedded definition or a v1
+decoder config. `program.lower()` schedules an MDL definition locally.
+The optional offline compiler checks parameter names and shapes against
+the checkpoint and saves a reusable file.
 
 ```bash
 build/compiler/tfi_compile weights.safetensors --graph model.json -o model.tfi
 ```
 
-The compiler checks both the input graph and the resulting schedule. Parameter
-names and shapes must match the checkpoint. For a general graph, the caller
-passes tensors and state to `forward`, and supplies output seeds to `gradients`.
+`tfi.mdl.load(checkpoint, program_path)` and `program.bind(checkpoint)`
+select the decoder interface for recognized transformers, including
+[Gemma 4 E4B text](mdl.md#gemma-4-e4b-text). Use `model.kv_source(layer)`
+to locate the producer of that layer's keys and values. The decoder supports
+activation gradients, attribution patching and Jacobian lenses.
 
-For a recognized version 2 decoder, `compiled.bind(checkpoint)` returns a
-`TransformerModel` with implicit positions and KV storage. Inspect
-`model.kv_source(layer)` to locate the layer producing that layer's K/V.
-`model.has_per_layer_inputs()` identifies decoders that require token-dependent
-side inputs. Use exact patching for those models. Their gradient API is
-`GraphModel.gradients`, available by explicitly loading the same version 2
-file with `GraphModel.load(checkpoint, program_path)`.
-See the [recurrent example](mdl.md#a-recurrent-model).
+For [other tensor programs](mdl.md#a-recurrent-model) the result is a
+`tfi.mdl.BoundProgram`. To request this interface for a recognized MDL
+decoder, use `program.bind(checkpoint, explicit=True)` or
+`tfi.mdl.BoundProgram.load(checkpoint, program_path)`. Call `initial_state()`
+to create an empty history, `forward(inputs, state)` to obtain outputs,
+new state and captures, and `gradients(inputs, seeds, state)` for gradients
+of named floating values, including inputs, parameters and incoming state.
+Large parameter gradients can require substantial memory.
 
 ## C++ API
 
@@ -247,7 +246,7 @@ With `make install` and `pkg-config` installed, compile directly with
 | Header | API |
 |---|---|
 | [transformer.h](../include/tfi/transformer.h) | `TransformerModel::load`, [`load_program`](#optional-offline-compiler), `forward`, `forward_from`, `run_with_cache`, `run_with_gradients`, hooks and KV caches |
-| [graph.h](../include/tfi/graph.h) | `GraphModel::load`, `from_json`, `initial_state`, `forward`, `gradients`, `hook_names`, `verify_graph_program` |
+| [program.h](../include/tfi/program.h) | `Program::load`, `bind`, `from_json`, `initial_state`, `forward`, `gradients`, `hook_names`, `verify_program`, `lower_program` |
 | [batch.h](../include/tfi/batch.h) | `BatchOptions`, `BatchRows`, `run_batch` and `prefill` |
 | [analysis.h](../include/tfi/analysis.h) | Lenses, attribution, patching, head scores, ablation and weight analysis |
 | [jlens.h](../include/tfi/jlens.h) | `JacobianLens`, fit and merge operations and token vectors |

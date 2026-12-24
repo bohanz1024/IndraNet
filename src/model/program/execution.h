@@ -5,10 +5,10 @@
 #include <mutex>
 
 #include "backend/backend.h"
-#include "model/graph/program.h"
-#include "tfi/graph.h"
+#include "model/program/program.h"
+#include "tfi/program.h"
 
-namespace tfi::detail::graph {
+namespace tfi::detail::program {
 
 struct DeviceContext {
     mutable std::mutex mutex;
@@ -30,7 +30,7 @@ struct Slot {
 };
 
 struct Frame {
-    const GraphProgram& graph;
+    const ProgramIR& graph;
     const DeviceContext& device;
     const bool record;
     std::vector<Slot> slots;
@@ -38,7 +38,7 @@ struct Frame {
     std::vector<std::vector<std::unique_ptr<Frame>>> regions;
     std::vector<Tensor> gradients;
 
-    Frame(const GraphProgram& program, const DeviceContext& device, bool record);
+    Frame(const ProgramIR& program, const DeviceContext& device, bool record);
     void run(const Hooks* hooks = nullptr, const ActivationCache* seeds = nullptr);
     void reverse();
     void accumulate(int64_t id, Tensor gradient);
@@ -48,21 +48,21 @@ struct Frame {
     void layout();
     void project(int64_t id);
     Tensor evaluate(int64_t id);
-    Tensor region(int64_t id, const GraphProgram& body, const std::vector<const Slot*>& args);
-    void backward(int64_t id);
+    Tensor region(int64_t id, const ProgramIR& body, const std::vector<const Slot*>& args);
+    void backward(const Adjoint& step);
 };
 
 // Helpers for the forward and adjoint of the same operation.
 Tensor product(const Tensor& a, const Tensor& b, const Shape& shape);
 void product_backward(const Tensor& a, const Tensor& b, const Tensor& dy, Tensor& da, Tensor& db);
 Tensor permute(const Tensor& src, const Shape& axes);
-Tensor elementwise(const GraphValue& v, const Tensor& a, const Tensor& b, const Shape& shape);
-void elementwise_backward(const GraphValue& v, const Tensor& a, const Tensor& b, const Tensor& dy, Tensor& da,
+Tensor elementwise(const Instruction& v, const Tensor& a, const Tensor& b, const Shape& shape);
+void elementwise_backward(const Instruction& v, const Tensor* a, const Tensor* b, const Tensor& dy, Tensor& da,
                           Tensor& db);
-Tensor reduce(const GraphValue& v, const Tensor& x, const Shape& shape);
-Tensor reduce_backward(const GraphValue& v, const Tensor& x, const Tensor& dy);
+Tensor reduce(const Instruction& v, const Tensor& x, const Shape& shape);
+Tensor reduce_backward(const Instruction& v, const Shape& shape, const Tensor* x, const Tensor& dy);
 void slice_copy(Tensor& dst, const Tensor& src, int64_t axis, int64_t start, bool insert);
 void mask(Tensor& x, int64_t window, float fill);
-void rotate(Tensor& x, const GraphValue& v, const IntTensor& positions, bool backward);
+void rotate(Tensor& x, const Instruction& v, const IntTensor& positions, bool backward);
 
-}  // namespace tfi::detail::graph
+}  // namespace tfi::detail::program

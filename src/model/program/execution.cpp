@@ -1,4 +1,4 @@
-#include "model/graph/execution.h"
+#include "model/program/execution.h"
 
 #include <algorithm>
 #include <cmath>
@@ -10,10 +10,11 @@
 
 #include "model/loading.h"
 #include "model/transformer/ops.h"
+#include "model/transformer/program.h"
 #include "support/settings.h"
 #include "tfi/device.h"
 
-namespace tfi::detail::graph {
+namespace tfi::detail::program {
 
 Gpu* DeviceContext::place(int64_t rows, double work, bool fp16) const {
     const auto mode = device();
@@ -41,7 +42,7 @@ const Shape& Slot::shape() const {
     return ids ? ids->shape : weight ? weight->shape : data.shape;
 }
 
-Frame::Frame(const GraphProgram& program, const DeviceContext& context, bool record)
+Frame::Frame(const ProgramIR& program, const DeviceContext& context, bool record)
     : graph(program), device(context), record(record), slots(graph.values.size()), shapes(slots.size()),
       regions(record ? slots.size() : 0), gradients(record ? slots.size() : 0) {}
 
@@ -145,7 +146,7 @@ void Frame::project(int64_t id) {
     for (size_t j = 0; j < results.size(); ++j) slots[id + j].data = std::move(results[j]);
 }
 
-Tensor Frame::region(int64_t id, const GraphProgram& body, const std::vector<const Slot*>& args) {
+Tensor Frame::region(int64_t id, const ProgramIR& body, const std::vector<const Slot*>& args) {
     auto frame = std::make_unique<Frame>(body, device, record);
     for (size_t i = 0; i < args.size(); ++i) frame->slots[body.inputs[i]] = *args[i];
     frame->run();
@@ -163,7 +164,8 @@ Tensor Frame::evaluate(int64_t id) {
     if (op == "identity" || op == "reshape") {
         const auto source = v.inputs[0];
         auto& slot = slots[source];
-        if (v.view && !record && !slot.weight && graph.values[source].last_use == id)
+        if (v.view && (!record || graph.reverse.last_use[source] < 0) && !slot.weight &&
+            graph.values[source].last_use == id)
             return std::move(slot.data).reshape(shape);
         return arg(0).reshape(shape);
     }
@@ -278,20 +280,27 @@ void Frame::run(const Hooks* hooks, const ActivationCache* seeds) {
             if (slot.data.shape != shapes[i] || slot.data.numel() != shape_numel(shapes[i]))
                 throw std::invalid_argument("TFI graph: hook changed shape at " + v.name);
         }
-        if (!record) {
-            for (auto src : v.inputs)
-                if (graph.values[src].last_use == i) slots[src].data = {};
-            if (v.last_use == i) slot.data = {};
-        }
+        auto release = [&](int64_t id) {
+            if (graph.values[id].last_use == i && (!record || graph.reverse.last_use[id] < 0))
+                slots[id].data = {};
+        };
+        for (auto src : v.inputs) release(src);
+        release(i);
     }
 }
 
-}  // namespace tfi::detail::graph
+}  // namespace tfi::detail::program
 
 namespace tfi {
 namespace {
 
-using detail::graph::Frame;
+using detail::program::Frame;
+
+std::string read_program(const std::string& path) {
+    std::ifstream file(path, std::ios::binary);
+    if (!file) throw std::runtime_error("cannot open " + path);
+    return {std::istreambuf_iterator<char>(file), {}};
+}
 
 template <typename Map>
 const auto& lookup(const Map& values, const std::string& name) {
@@ -302,13 +311,13 @@ const auto& lookup(const Map& values, const std::string& name) {
 
 }  // namespace
 
-struct GraphModel::Impl {
-    detail::GraphProgram program;
+struct Program::Impl {
+    detail::ProgramIR program;
     std::set<std::string> observables;
     std::map<std::string, Weight> weights;
-    detail::graph::DeviceContext device;  // destroyed before the weights it references
+    detail::program::DeviceContext device;  // destroyed before the weights it references
 
-    explicit Impl(const std::string& text) : program(detail::bind_graph(json::parse(text))) {
+    explicit Impl(detail::ProgramIR ir) : program(std::move(ir)) {
         for (const auto& value : program.values)
             if (!value.name.empty() && !value.integer && value.op != "param") observables.insert(value.name);
     }
@@ -320,7 +329,7 @@ struct GraphModel::Impl {
         if (weights.size() != program.parameters.size()) throw std::invalid_argument("TFI graph: unexpected parameter");
     }
 
-    Frame prepare(const GraphInputs& inputs, const ActivationCache& state, const Hooks* hooks, bool record) const {
+    Frame prepare(const ProgramInputs& inputs, const ActivationCache& state, const Hooks* hooks, bool record) const {
         if (hooks) {
             if (hooks->has_positions() || hooks->has_pattern_rows())
                 throw std::invalid_argument("TFI graph: sequence positions require a decoder");
@@ -345,8 +354,8 @@ struct GraphModel::Impl {
     }
 };
 
-GraphModel GraphModel::from_json(const std::string& text, std::map<std::string, Tensor> weights, WeightFormat format) {
-    auto impl = std::make_shared<Impl>(text);
+Program Program::from_json(const std::string& text, std::map<std::string, Tensor> weights, WeightFormat format) {
+    auto impl = std::make_shared<Impl>(detail::bind_ir(json::parse(text)));
     for (auto& [name, t] : weights) {
         const auto id = lookup(impl->program.parameters, name);
         if (t.shape != impl->program.values[id].shape || shape_numel(t.shape) != t.numel())
@@ -354,27 +363,50 @@ GraphModel GraphModel::from_json(const std::string& text, std::map<std::string, 
         impl->weights.emplace(name, detail::make_weight(std::move(t), format));
     }
     impl->check_parameters();
-    return GraphModel(std::move(impl));
+    return Program(std::move(impl));
 }
 
-GraphModel GraphModel::load(const std::string& checkpoint, const std::string& program, WeightFormat format) {
-    std::string text;
-    if (program.empty()) {
+TransformerModel TransformerModel::load_program(const std::string& path, const std::string& program,
+                                                WeightFormat format) {
+    return std::get<TransformerModel>(Program::bind(path, read_program(program), format, Program::Interface::decoder));
+}
+
+Program Program::load(const std::string& checkpoint, const std::string& program, WeightFormat format) {
+    std::optional<std::string> text;
+    if (!program.empty()) text = read_program(program);
+    return std::get<Program>(bind(checkpoint, std::move(text), format, Interface::tensors));
+}
+
+std::variant<TransformerModel, Program> Program::bind(const std::string& checkpoint, std::optional<std::string> text,
+                                                     WeightFormat format, Interface requested) {
+    if (!text) {
         text = detail::inspect_checkpoint(checkpoint).graph;
-        if (text.empty()) throw std::invalid_argument(checkpoint + " has no embedded MDL graph");
-    } else {
-        std::ifstream file(program, std::ios::binary);
-        if (!file) throw std::runtime_error("cannot open " + program);
-        text.assign(std::istreambuf_iterator<char>(file), {});
+        if (text->empty()) {
+            if (requested == Interface::tensors)
+                throw std::invalid_argument(checkpoint + " has no embedded MDL graph");
+            return TransformerModel::load(checkpoint, format);
+        }
     }
-    auto impl = std::make_shared<Impl>(text);
+    const auto root = json::parse(*text);
+    if (root.at("version").as_int() == 1) {
+        if (requested == Interface::tensors)
+            throw std::invalid_argument("version 1 requires the decoder interface");
+        const auto decoder = detail::parse_program(root);
+        return TransformerModel::load_weights(checkpoint, format, &decoder);
+    }
+    auto ir = detail::bind_ir(root, nullptr, requested != Interface::tensors);
+    if (ir.transformer && requested != Interface::tensors)
+        return TransformerModel::load_weights(checkpoint, format, nullptr, &ir);
+    if (requested == Interface::decoder)
+        throw std::invalid_argument("no compatible transformer regions; use Program");
+    auto impl = std::make_shared<Impl>(std::move(ir));
     auto header = detail::load_weights(checkpoint, format, impl->weights);
     if (!header.int_tensors.empty()) throw std::invalid_argument("TFI graph: unexpected integer parameter");
     impl->check_parameters();
-    return GraphModel(std::move(impl));
+    return Program(std::move(impl));
 }
 
-ActivationCache GraphModel::initial_state() const {
+ActivationCache Program::initial_state() const {
     ActivationCache result;
     for (const auto& [name, id] : impl_->program.states) {
         Shape shape = impl_->program.values[id].shape;
@@ -385,29 +417,29 @@ ActivationCache GraphModel::initial_state() const {
     return result;
 }
 
-std::vector<std::string> GraphModel::hook_names() const {
+std::vector<std::string> Program::hook_names() const {
     std::vector<std::string> names;
     for (const auto& value : impl_->program.values)
         if (impl_->observables.contains(value.name)) names.push_back(value.name);
     return names;
 }
 
-HalfCounts GraphModel::half_counts() const {
+HalfCounts Program::half_counts() const {
     const auto& context = impl_->device;
     std::scoped_lock lock(context.mutex);
     return context.gpu ? context.gpu->half_counts() : HalfCounts{};
 }
 
-GraphResult GraphModel::forward(const GraphInputs& inputs, const ActivationCache& state, const Hooks* hooks) const {
+ProgramResult Program::forward(const ProgramInputs& inputs, const ActivationCache& state, const Hooks* hooks) const {
     auto frame = impl_->prepare(inputs, state, hooks, false);
     frame.run(hooks);
-    GraphResult result;
+    ProgramResult result;
     for (const auto& [name, id] : impl_->program.outputs) result.outputs.emplace(name, frame.slots[id].tensor());
     for (const auto& [name, id] : impl_->program.updates) result.state.emplace(name, frame.slots[id].tensor());
     return result;
 }
 
-ActivationCache GraphModel::gradients(const GraphInputs& inputs, const ActivationCache& seeds,
+ActivationCache Program::gradients(const ProgramInputs& inputs, const ActivationCache& seeds,
                                      const ActivationCache& state, const Hooks* hooks) const {
     auto frame = impl_->prepare(inputs, state, hooks, true);
     frame.run(hooks, &seeds);

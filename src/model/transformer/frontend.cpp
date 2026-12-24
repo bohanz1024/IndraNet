@@ -22,9 +22,9 @@ int64_t mlp_width(const ModelConfig& c) {
 
 // In verification mode compare each value as it is emitted. Never follow an
 // unverified edge or materialize a second graph alongside the imported one.
-Program graph(const ModelConfig& cfg, bool separate_unembed, const Program* imported) {
+DecoderProgram graph(const ModelConfig& cfg, bool separate_unembed, const DecoderProgram* imported) {
     cfg.validate();
-    Program p;
+    DecoderProgram p;
     const auto& values = imported ? imported->values : p.values;
     int64_t next = 0;
     const int64_t d = cfg.d_model, V = cfg.vocab_size;
@@ -143,9 +143,9 @@ Program graph(const ModelConfig& cfg, bool separate_unembed, const Program* impo
 
 }  // namespace
 
-Program build_program(const ModelConfig& cfg, bool separate_unembed) { return graph(cfg, separate_unembed, nullptr); }
+DecoderProgram build_program(const ModelConfig& cfg, bool separate_unembed) { return graph(cfg, separate_unembed, nullptr); }
 
-void verify_graph(const Program& p, const ModelConfig& cfg, bool separate_unembed) {
+void verify_graph(const DecoderProgram& p, const ModelConfig& cfg, bool separate_unembed) {
     const auto signature = graph(cfg, separate_unembed, &p);
     if (p.entries != signature.entries || p.state != signature.state)
         throw std::invalid_argument("TFI program: invalid entry or state");

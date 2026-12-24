@@ -5,6 +5,7 @@
 #include <array>
 
 #include "model/transformer/impl.h"
+#include "model/transformer/recognition.h"
 
 namespace tfi::detail {
 
@@ -38,10 +39,11 @@ struct BlockProgram {
 
 struct Executable {
     std::vector<BlockProgram> blocks;
+    std::vector<BlockVjp> reverse;
     std::vector<std::string> hooks;
     std::string embedding, unembedding;
     int64_t side = 0;
-    bool shared_kv = false;
+    bool shared_kv = false, cpu_vjp = false;
     bool scale = false, position = false, learned = false, final_norm = false;
     static const Executable& get(const TransformerModel& m) { return *m.program_; }
 };

@@ -5,7 +5,7 @@
 The `tfi` library has seven layers. The [CLI](../tools/indra.cpp) and
 [Python bindings](../python/tfi/_tfi.cpp) call the public API in `include/tfi/`.
 The optional [offline compiler](../compiler/) is a separate executable. It
-writes [decoder programs](#transformer-programs) and [MDL graphs](#model-description-language).
+writes [decoder programs](#transformer-programs) and [MDL programs](#model-description-language).
 The library can load and run that program without linking LLVM or MLIR.
 
 ## Layers
@@ -16,7 +16,7 @@ The library can load and run that program without linking LLVM or MLIR.
 | text | `src/text/` | UTF-8, Unicode tables, the split-pattern regex, tokenizers | support |
 | core | `src/core/` | tensors, the float32 matrix multiply and symmetric eigen-decomposition (`gemm.h`), the memory kept for captures (`buffers.h`), weights (fp32 and fp16, memory mapping), configs, safetensors files | support |
 | backend | `src/backend/` | GPU interface (`backend.h`), shared operations (`backend.cpp`), Metal implementation (`metal/`), chunked GPU work, device selection (`device.cpp`) | core, support |
-| model | `src/model/` | Transformer graphs, program binding, inference and gradients (`transformer/`), general tensor programs (`graph/`), sparse autoencoders and transcoders (`sparse/`), linear probes (`probe/`) | backend, core, text, support |
+| model | `src/model/` | Transformer graphs, program binding, inference and gradients (`transformer/`), MDL lowering and execution (`program/`), sparse autoencoders and transcoders (`sparse/`), linear probes (`probe/`) | backend, core, text, support |
 | analysis | `src/analysis/` | logit lens, Jacobian lens (`jlens.cpp`), DLA, patching, attribution and mixed patching, ablation, circuits | model and below |
 | generation | `src/generation/` | sampling, `generate`, speculative decoding, the prompt-cache runtime | analysis and below |
 
@@ -31,9 +31,6 @@ paths are never part of the public API.
 - [TransformerModel](../include/tfi/transformer.h) consumes tokens or residual rows.
   [transformer/](../src/model/transformer/) owns the blocks and hooks, row execution,
   KV storage, batch planning, placement, gradients and GPU lowering.
-- [GraphModel](../include/tfi/graph.h) accepts named tensors and explicit state.
-  [graph/](../src/model/graph/) checks the program, binds parameters and
-  executes its forward and reverse passes.
 - [SparseModel](../include/tfi/sparse.h) consumes activation rows.
   [sparse/](../src/model/sparse/) loads a trained SAE or transcoder. Its
   [execution code](../src/model/sparse/execution.cpp) uses the core CPU products
@@ -50,8 +47,13 @@ paths are never part of the public API.
 
 Each model directory owns its loader and execution code. Sparse and Probe
 each choose a device and batch size, then call the core CPU operations or
-the GPU backend directly. All four models use the core safetensors API.
-The decoder and general graph use [the same weight loader](../src/model/loading.cpp)
+the GPU backend directly. All three models use the core safetensors API.
+
+[program/](../src/model/program/) defines the portable MDL representation,
+verification, scheduling and tensor operations. A recognized decoder binds
+its instructions to `TransformerModel`. [Program](../include/tfi/program.h)
+exposes the same description with explicit tensor inputs, state and output
+seeds. Both interfaces use [the same weight loader](../src/model/loading.cpp)
 for mapped matrices, FP16 conversion and FP32 overflow handling.
 
 On the training side, [activation capture](../python/indranet/_activations.py)
@@ -123,51 +125,55 @@ outputs and state updates. A branch or scan has nested graphs with explicit
 arguments. There are no Python callbacks in the saved program.
 
 ```text
-config → v1 decoder → native or offline schedule → TransformerModel
-embedded program or @mdl.model → v2 graph
-  ├─ explicit inputs, state and output seeds → GraphModel
-  └─ offline MLIR compiler → scheduled v2 graph
-       ├─ verified transformer regions + checkpoint → TransformerModel
-       └─ general graph or explicit graph loader   → GraphModel
+checkpoint config → v1 decoder → native or offline schedule → TransformerModel
 
-GraphModel.forward(inputs, state, hooks)
-  → bind dimensions → run operations and selected regions → outputs, next state
-GraphModel.gradients(inputs, seeds, state, hooks)
-  → record the forward pass → reverse executed regions → named gradients
+@mdl.model or embedded MDL → v2 source
+    → verify types, shapes, state and parameters
+    → derive reverse instructions and recognize decoder regions
+    → schedule forward kernels and saved values
+    → native binding or portable v3 file
+        ├─ matched decoder → TransformerModel → row planner, KV cache, CPU or Metal
+        └─ explicit tensors → Program → forward and reverse instructions per call
 ```
 
-The [Gemma 4 E4B text importer](../python/indranet_hf/gemma4.py) builds a
-version 2 graph at conversion time. It uses parameter declarations to select
-text weights, then stores the graph alongside them as `tfi_program`.
-`GraphModel.load` can bind the file directly. Local and global attention,
-per-layer embeddings and cross-layer reuse of K/V are graph operations and
-dependencies. Compiling that graph gives the decoder runtime the same
-dependencies. Selection depends on the equations and state layout. It
-does not consult the model family or Hugging Face class name.
+The [Gemma 4 E4B text importer](../python/indranet_hf/gemma4.py) declares
+local and global attention, per-layer inputs and shared K/V in MDL. It uses
+the parameter declarations to select text weights and stores the description
+in `tfi_program`. The loader recognizes equations and state dependencies
+independently of the checkpoint's family name.
 
-The [verifier](../src/model/graph/program.cpp) checks types, dominance,
-symbolic shape equations, regions and state before binding. The same code
-validates saved schedules for the runtime and the offline tool. Both program
-versions use the [MLIR passes](../compiler/lowering.cpp) for lifetimes,
-projection groups and gated products. Version 2 makes weight operands explicit
-and schedules each region separately. Mathematics stays in the portable graph.
-MLIR sees tensor dependencies and scheduling attributes. It never chooses
-the sites to capture, interventions or a device.
+### Forward and reverse programs
 
-The [execution frame](../src/model/graph/execution.cpp) belongs to one call.
-It resolves concrete sizes, retains designated outputs and frees intermediates
-at last use. A named activation remains observable even if a fused kernel can
-skip storing it. An edit or capture there requests separate evaluation. A
-[reverse pass](../src/model/graph/grad.cpp) retains the activations and region
-frames it needs, so it never reruns an edit. The graph can send bound linear
-projections to Metal. Remaining graph operations use CPU tensor math. It
-shares the decoder's normalization, activations, rotation and their derivatives.
+The [verifier](../src/model/program/program.cpp) checks types, dominance,
+symbolic shape equations, region arguments and state updates. A v2 source
+or older scheduled file acquires its reverse instructions during lowering.
+For v3 the verifier checks the serialized instructions, saved operands and
+lifetimes against the [derivative rules](../src/model/program/reverse.cpp).
+This includes both branches of a conditional and the body of a scan.
 
-The `TransformerModel` path below retains decoder-specific scheduling,
-resident GPU execution, generation and optimized analysis. Use it for
-supported checkpoints. A general graph can implement different attention,
-recurrence or readout equations using the [available operations](mdl.md#operations).
-A graph outside the supported decoder subset keeps its general schedule.
+The [offline compiler](../compiler/lowering.cpp) reads dependencies from
+typed MLIR values before grouping projections or combining a gate with its
+product. It retains the logical result IDs through these rewrites. In the
+reverse pass, `tfi.seed` assigns an output gradient, `tfi.vjp` applies an
+operation's vector–Jacobian product and `tfi.accumulate` adds contributions
+from multiple consumers. The [emitter](../src/model/program/export.cpp)
+encodes the contributions as ordered writes to gradient slots. Native
+lowering uses the same rules and file format without linking MLIR.
+
+The [execution frame](../src/model/program/execution.cpp) resolves dynamic
+sizes and binds inputs for one call. Forward-only calls release intermediate
+values at last use. A gradient call retains the operands required by the
+[reverse instructions](../src/model/program/grad.cpp) until their last
+reader. It records only the branch and scan iterations that ran. An edit
+takes effect once, before captures. An observer at a fused boundary can
+request the underlying logical result. Hook selection, batching and device
+placement stay in the runtime.
+
+The explicit tensor interface handles custom equations, recurrence, seeded
+outputs, incoming state and parameter gradients. It can send bound linear
+projections to Metal. Other operations and its reverse pass use CPU tensor
+math. Normalization, activation and rotary primitives are shared with the
+decoder kernels.
 
 ### Recognizing decoder regions
 
@@ -182,11 +188,21 @@ pairs are split across the full head.
 
 The model's [binding rules](../src/model/transformer/binding.cpp) check
 whether the decoder can represent every named observation and state slot.
-Only a complete match adds a `transformer` section to the scheduled v2 file.
-At load time, the graph verifier reconstructs the match and compares every
-role and index before binding the weights. Explicit `GraphModel.load` still
-uses the graph, including its reverse pass. A v2 file with a stale decoder
-mapping is rejected. No recognition or MLIR pass runs per token.
+Only a complete match adds a `transformer` section to a v3 file. At load
+time the verifier checks every role and index against the equations. The
+matcher also follows the reverse instructions from each residual output to
+its K/V producer and per-layer input slice. It binds these dependencies to
+block operations once. Token execution never runs MLIR or pattern matching.
+
+The [decoder backward pass](../src/model/transformer/grad.cpp) accumulates
+each reader's K/V gradients at the producer before undoing its rotation
+and normalization. The projected per-layer inputs contribute to the
+embedding gradient. These block operations compute activation gradients
+without allocating a gradient for every parameter. Ordinary decoder
+gradients retain the existing CPU and resident Metal kernels. Shared K/V,
+per-layer inputs, proportional rotation and value normalization currently
+use CPU derivatives. Their forward and exact patching paths retain Metal
+placement.
 
 ## Transformer programs
 
@@ -202,7 +218,7 @@ Offline, optional
 At load time
   load(checkpoint)                    → build graph → specialize ┐
   load_program(checkpoint, v1 file)   → verify graph and choices ┤
-  load_program(checkpoint, v2 file)   → verify decoder regions   ┴→ bind weights and steps
+  load_program(checkpoint, v2 or v3)  → verify decoder regions   ┴→ bind weights and steps
 
 Per forward pass
   tokens or residuals + hooks + history + outputs
@@ -229,7 +245,7 @@ checkpoint. Only the compiler target links MLIR.
 
 ### From program to execution
 
-`TransformerModel` accepts the version 1 decoder topology. The [verifier](../src/model/transformer/program.cpp)
+For version 1 decoders the [verifier](../src/model/transformer/program.cpp)
 checks the resolved configuration, typed graph, weight shapes, entry points,
 K/V outputs, lifetimes and legal kernel choices before binding. A checkpoint
 with different weight values can use the same program if its schema matches.
@@ -274,8 +290,9 @@ first. Per-layer inputs follow the active segments and final-row pruning.
 Earlier positions cannot affect the predictor after the last K/V write.
 
 A residual restart needs a baseline if it skips a required producer or
-needs token-dependent inputs. For either dependency, use the graph reverse
-pass for gradients. On a speculative hook mismatch, generation replays
+needs token-dependent inputs. The decoder gradient pass keeps the required
+producer activations even when a Jacobian stops above that layer.
+On a speculative hook mismatch, generation replays
 the token with its confirmed edits. Ordinary decoders retain their partial
 restart and backward paths.
 

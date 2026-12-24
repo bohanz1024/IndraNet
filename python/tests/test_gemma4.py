@@ -92,7 +92,7 @@ def checkpoint(tmp_path, tfi, request):
 
 
 def test_text_only(checkpoint, tfi):
-    model = tfi.GraphModel.load(str(checkpoint), fp16=True)
+    model = tfi.mdl.BoundProgram.load(str(checkpoint), fp16=True)
     empty, args = model.initial_state(), inputs()
     assert len(empty) == 8 and empty["blocks.3.attn.k"].shape == (2, 0, 16)
     assert "blocks.4.attn.k" not in empty
@@ -126,7 +126,7 @@ def compiled_decoder(checkpoint, tfi, compiler, tmp_path, metal_device_available
     previous = tfi.device()
     try:
         tfi.set_device(request.param)
-        yield native, tfi.GraphModel.load(str(checkpoint), str(file))
+        yield native, tfi.mdl.BoundProgram.load(str(checkpoint), str(file))
     finally:
         tfi.set_device(previous)
 
@@ -136,7 +136,7 @@ def test_embedded_compile(checkpoint, compiled_decoder, tfi):
     assert model.has_per_layer_inputs()
     assert [model.kv_source(i) for i in range(6)] == [0, 1, 2, 3, 2, 3]
     assert "blocks.4.attn.hook_v" not in model.hook_names()
-    original = tfi.mdl.decoder(checkpoint).bind(checkpoint)
+    original = tfi.mdl.decoder(checkpoint).bind(checkpoint, explicit=True)
     args = inputs()
     tokens = args["tokens"].tolist()
     empty = graph.initial_state()
@@ -157,8 +157,9 @@ def test_embedded_compile(checkpoint, compiled_decoder, tfi):
                 np.testing.assert_allclose(read(i), state[f"blocks.{i}.attn.{k}"][:, :stop], atol=2e-5)
     np.testing.assert_array_equal(kv.keys(4), kv.keys(2))
     np.testing.assert_array_equal(kv.values(5), kv.values(3))
-    with pytest.raises(ValueError, match="GraphModel"):
-        tfi.metric_gradients(model, tokens, -1, 7, 3, names=["hook_final"])
+    for embedded in (tfi.TransformerModel.load(str(checkpoint)), tfi.mdl.load(checkpoint)):
+        assert isinstance(embedded, tfi.TransformerModel)
+        np.testing.assert_array_equal(embedded.forward(tokens), model.forward(tokens))
     # The edit must reach every reader, even across the window boundary.
     for name in ("blocks.2.attn.hook_v", "blocks.1.hook_per_layer_input", "blocks.3.hook_per_layer_out"):
         edits = {name: lambda x, name: x * 0}
@@ -167,6 +168,57 @@ def test_embedded_compile(checkpoint, compiled_decoder, tfi):
         np.testing.assert_allclose(edited, out["logits"], atol=1e-5)
         for key in post:
             np.testing.assert_allclose(captured[key], post[key], atol=3e-5)
+
+
+def test_decoder_gradients(compiled_decoder, tfi):
+    model, program = compiled_decoder
+    args = inputs()
+    tokens, state = args["tokens"].tolist(), program.initial_state()
+    logits = program.forward(args, state)[0]["logits"]
+    seed = np.zeros_like(logits)
+    seed[-1, [7, 3]] = (1, -1)
+    reference = program.gradients(args, {"logits": seed}, state)
+    sites = sorted(set(program.hook_names()) - state.keys())
+    metric, grads = tfi.metric_gradients(model, tokens, -1, 7, 3, names=sites)
+    assert metric == pytest.approx(logits[-1, 7] - logits[-1, 3], abs=1e-5)
+    assert set(grads) == set(sites)
+    for name in sites:
+        np.testing.assert_allclose(grads[name], reference[name], atol=3e-5, rtol=2e-4, err_msg=name)
+
+    # The integrated run edits hook_embed before the per-layer projection.
+    # The other embedding table must keep the corrupted token IDs.
+    clean = dict(args, tokens=args["tokens"].copy())
+    clean["tokens"][[1, 4]] = (9, 7)
+    names = [f"blocks.{i}.attn.hook_z" for i in range(6)]
+    captures = names + ["hook_embed"]
+    donor, base = [program.forward(a, state, names=captures)[2] for a in (clean, args)]
+    middle = (donor["hook_embed"] + base["hook_embed"]) * .5
+    mid = program.gradients(args, {"logits": seed}, state, hooks={"hook_embed": lambda a, key: middle})
+    expected = [((donor[k] - base[k]) * (reference[k] + mid[k]) * .5).sum((0, 2)) for k in names]
+    actual = tfi.patch(model, clean["tokens"].tolist(), tokens, "heads", -1, 7, 3, method="attribution", steps=2)
+    np.testing.assert_allclose(actual["effect"], expected, atol=5e-5, rtol=2e-4)
+
+
+def test_decoder_jacobian(checkpoint, compiled_decoder, tfi):
+    model, _ = compiled_decoder
+    # Seed the final residual directly. The lens averages over positions
+    # after skipping the first two and excluding the final token.
+    source = json.loads(tfi.mdl.decoder(checkpoint).text)
+    last = next(i for i, v in enumerate(source["values"]) if v["name"] == "blocks.5.hook_resid_post")
+    source["outputs"] = {"residual": last}
+    program = tfi.mdl.Program(json.dumps(source)).bind(checkpoint, explicit=True)
+    args = inputs()
+    lens = tfi.fit_jacobian_lens(model, [args["tokens"].tolist()], layers=[0, 4], skip_first=2)
+    # Stopping above the K/V producer still requires its forward activations.
+    short = tfi.fit_jacobian_lens(model, [args["tokens"].tolist()], layers=[4], skip_first=2)
+    np.testing.assert_allclose(short.jacobian(4), lens.jacobian(4), atol=1e-6)
+    for j in (1, 9):
+        seed = np.zeros((len(args["tokens"]), model.d_model), np.float32)
+        seed[2:-1, j] = 1
+        grads = program.gradients(args, {"residual": seed}, program.initial_state())
+        for i in (0, 4):
+            expected = grads[f"blocks.{i}.hook_resid_post"][2:-1].mean(0)
+            np.testing.assert_allclose(lens.jacobian(i)[j], expected, atol=5e-5, rtol=2e-4)
 
 
 def test_decoder_batch(compiled_decoder, tfi):
@@ -303,6 +355,17 @@ def test_resident_patch(checkpoint, tfi, compiler, tmp_path, metal_device_availa
         # Two baselines and a joined pass use fewer runs than per-projection offload.
         runs, retries = half.half_counts
         assert 0 < runs < 12 and retries == 0
+        # A gradient pass with half-stored weights must still record FP32
+        # products. The converted fixture already stores the matrices as FP16.
+        sites = ["hook_embed", "blocks.2.attn.hook_k", "blocks.4.hook_per_layer_input"]
+        metric, grads = tfi.metric_gradients(half, clean, -1, 7, 3, names=sites)
+        assert half.half_counts == (runs, retries)
+        ref_metric, reference = tfi.metric_gradients(model, clean, -1, 7, 3, names=sites)
+        assert metric == pytest.approx(ref_metric, abs=1e-5)
+        for name in sites:
+            np.testing.assert_allclose(grads[name], reference[name], atol=3e-5, err_msg=name)
+        mixed = tfi.patch(half, clean, corrupt, "resid_pre", -1, 7, 3, method="mixed", verify=60)
+        np.testing.assert_allclose(mixed["effect"], effects(half), atol=1e-5)
         # Multiple waves share a read-only prefix. Some batches start after
         # both K/V producers, with no live producer rows of their own.
         tfi.set_settings({key: 8})
@@ -342,11 +405,11 @@ def test_gemma4_transformers(tfi, tmp_path):
     path = tmp_path / "text.safetensors"
     convert(tmp_path, path)
     program = tfi.mdl.decoder(path)
-    model = program.bind(path)
+    model = program.bind(path, explicit=True)
     args, state = inputs(), model.initial_state()
     residuals = []
     for layer in ref.model.layers:
-        layer.register_forward_hook(lambda mod, args, out: residuals.append(out[0].detach().clone().numpy()))
+        layer.register_forward_hook(lambda mod, args, out: residuals.append(out))
     expected = ref(torch.tensor(args["tokens"][None]), use_cache=False, output_attentions=True)
     out, _, cache = model.forward(args, state, names=None)
 
@@ -355,8 +418,14 @@ def test_gemma4_transformers(tfi, tmp_path):
 
     close(out["logits"], expected.logits[0].detach().numpy())
     for i, residual in enumerate(residuals):
-        close(cache[f"blocks.{i}.hook_resid_post"], residual)
+        close(cache[f"blocks.{i}.hook_resid_post"], residual[0].detach().numpy())
         close(cache[f"blocks.{i}.attn.hook_pattern"], expected.attentions[i][0].detach().numpy())
+    sites = [f"blocks.{i}.hook_resid_post" for i in range(len(residuals))]
+    metric = expected.logits[0, -1, 7] - expected.logits[0, -1, 3]
+    reference = torch.autograd.grad(metric, residuals, retain_graph=True)
+    _, native = tfi.metric_gradients(program.bind(path), args["tokens"].tolist(), -1, 7, 3, names=sites)
+    for site, gradient in zip(sites, reference):
+        close(native[site], gradient[0].numpy())
     seed = torch.randn_like(expected.logits)
     expected.logits.backward(seed)
     grads = model.gradients(args, {"logits": seed[0].numpy()}, state)

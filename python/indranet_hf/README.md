@@ -70,11 +70,11 @@ export PYTHONPATH="$PWD/python"
 python -m indranet_hf google/gemma-4-E4B-it gemma-4-e4b-it-text-fp16.safetensors --dtype float16
 ```
 
-Run the [text and cache example](../../docs/mdl.md#gemma-4-e4b-text) with
-`tfi.GraphModel.load`. It supports named captures, interventions and gradients.
-For `indra`, `tfi.generate` and exact `tfi.patch`, compile the embedded graph
-with [tfi_compile](../../docs/api.md#optional-offline-compiler). Pass the
-result to `TransformerModel.load_program` or use `indra --program`.
+Use `tfi.TransformerModel.load(path, fp16=True)` or `indra` for generation,
+patching and activation gradients. The [text and cache example](../../docs/mdl.md#gemma-4-e4b-text)
+also shows explicit positions and state with `tfi.mdl.BoundProgram.load`.
+To save forward and reverse instructions, run
+[tfi_compile](../../docs/api.md#optional-offline-compiler) once.
 
 ```bash
 build/compiler/tfi_compile gemma-4-e4b-it-text-fp16.safetensors -o gemma.tfi

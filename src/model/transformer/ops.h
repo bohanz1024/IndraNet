@@ -25,6 +25,9 @@ struct CaptureRows;
 struct DecoderInputs;
 // A restart may need token-dependent side inputs or a skipped K/V producer.
 bool needs_resume_state(const TransformerModel& m);
+// Composite adjoints without a resident Metal implementation use the
+// native VJP kernels. Their forward passes still follow ordinary placement.
+bool cpu_vjp(const TransformerModel& m);
 class Gpu;     // backend/backend.h
 struct GpuKV;  // model/transformer/kv.h: a KVCache's copy on the GPU
 
@@ -69,9 +72,12 @@ struct AttentionGrads {
     Tensor pattern, q, k, v;        // at the hook points
     Tensor q_proj, k_proj, v_proj;  // at the projections' outputs
 };
+struct KVGrads {
+    Tensor k, v;  // cotangents accumulated at the shared, post-rotation boundary
+};
 AttentionGrads attention_backward(const TransformerModel& m, int64_t layer, const Tensor& dz, const Tensor& q,
                                   const Tensor& k, const Tensor& v, const Tensor& P, const Tensor* q0,
-                                  const Tensor* k0);
+                                  const Tensor* k0, const Tensor* v0 = nullptr, KVGrads* shared = nullptr);
 
 // For tests: check every KV cache after each forward_cached step (KVCache::check: the up-to-date prefixes
 // of its CPU and GPU copies, and their values where both hold them), as TFI_CHECK_KV=1 does.

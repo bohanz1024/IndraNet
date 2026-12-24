@@ -8,18 +8,20 @@ next state. You can change input sizes, inspect activations and intervene on
 different calls without recompiling. The runtime needs neither Python model
 code nor LLVM.
 
-| Goal | Definition | Bound model |
+| Goal | How to load | Result |
 |---|---|---|
-| Run a specialized decoder with generation, KV caches, lens or patching | `mdl.decoder(checkpoint)` with a v1 config | `tfi.TransformerModel` |
-| Use generation and exact patching on a recognized v2 decoder, including Gemma 4 E4B text | `program.compile(...).bind(checkpoint)` | `tfi.TransformerModel` |
-| Use explicit state and gradients on the same graph | `tfi.GraphModel.load(checkpoint, program_path)` | `tfi.GraphModel` |
-| Compose tensor operations, pass explicit state and inspect results or gradients | `@mdl.model` | `tfi.GraphModel` |
+| Use generation, managed KV, lens or patching on a recognized decoder | `mdl.load(checkpoint)` or `program.bind(checkpoint)` | `tfi.TransformerModel` |
+| Load an offline program | `mdl.load(checkpoint, "model.tfi")` | Decoder or explicit tensors, selected at load time |
+| Supply positions, state and output seeds for an MDL decoder | `program.bind(checkpoint, explicit=True)` | `mdl.BoundProgram` |
+| Run a custom tensor program or use in-memory parameters | `program.bind(weights=weights)` | `mdl.BoundProgram` |
 
-Each definition produces a `Program`. Its `text` is portable JSON. Use `save`
-to write it, `bind` to attach weights, or `compile` to produce an offline
-schedule. Binding an uncompiled v2 graph uses the general runtime. For a
-compiled v2 graph with a verified `transformer` section, binding a checkpoint
-selects the decoder API. Binding in-memory weights always uses the graph API.
+Each definition produces a `Program`. Its `text` is portable JSON.
+`program.save(path)` writes the definition. `program.lower()` produces a
+scheduled v3 program with forward and reverse instructions using the native
+library. `program.compile(checkpoint, path)` uses the offline MLIR compiler
+and checks the parameter schema. Binding source directly derives the
+instructions locally. A v1 decoder config already has its own specialized
+schedule and uses the decoder interface.
 
 ## A recurrent model
 
@@ -137,16 +139,16 @@ cfg = ModelConfig(vocab_size=19, d_model=8, n_heads=2, d_mlp=16,
 export_model(DecoderLM(cfg), "example.safetensors")
 program = decoder(19, 8, 2, 16, 2)
 program.save("example.json")
-model = program.bind("example.safetensors")
+model = program.bind("example.safetensors", explicit=True)
 empty = model.initial_state()
 tokens = {"tokens": np.array([3, 1, 7], np.int64), "positions": np.arange(3, dtype=np.int64)}
 out, prefix, cache = model.forward(tokens, empty, names=["blocks.0.attn.hook_pattern"])
 print(out["logits"].shape, prefix["blocks.0.attn.k"].shape)
 ```
 
-Compile this definition once to use the same execution path as the checkpoint's
-native decoder. The original graph remains available for explicit positions,
-state updates and gradients.
+Binding the same definition without `explicit=True` selects the native decoder.
+To store its schedule for reuse, compile it once. The saved file also supports
+explicit positions, state updates and gradients.
 
 ```python
 import tfi
@@ -172,7 +174,7 @@ The compiler recognizes complete causal decoders with tied or separate readouts,
 RMSNorm, RoPE, explicit K/V concatenation, causal attention and a gated MLP.
 It checks the actual operations, axes, shapes, outputs and state dependencies.
 Different equations, unsupported layouts, extra outputs or a named activation
-that the decoder cannot expose keep the graph on `GraphModel`. A malformed
+that the decoder cannot expose select `mdl.BoundProgram`. A malformed
 saved mapping fails validation at load time.
 
 The example also accepts `kv_sources={2: 0, 4: 1}` for a five-layer
@@ -185,14 +187,16 @@ Use `model.kv_source(i)` to locate the producer for a K/V edit.
 Exact patching can keep both kinds of dependency on Metal. A patch that
 starts after a required producer reads its saved K/V. When supplying
 a residual alone, start early enough to recompute every required producer.
-For gradients through shared K/V, use the original `GraphModel`.
+Activation gradients from every reader accumulate at the producer. A read-only
+layer has no independent K/V projection or K/V hook.
 
 ## Gemma 4 E4B text
 
 [Convert the checkpoint](../python/indranet_hf/README.md#gemma-4-e4b-text)
 first. This example uses the E4B-IT single-turn template with thinking disabled.
-With the [offline compiler](api.md#optional-offline-compiler) installed, run
-the following once for a checkpoint.
+Load the checkpoint directly with `tfi.TransformerModel.load(path, fp16=True)`
+or `indra`. To inspect and reuse an offline file, run the
+[optional compiler](api.md#optional-offline-compiler) once.
 
 ```bash
 build/compiler/tfi_compile gemma-4-e4b-it-text-fp16.safetensors -o gemma.tfi
@@ -214,8 +218,8 @@ print(tokenizer.decode(tfi.generate(model, ids, max_new_tokens=16)))
 assert model.kv_source(40) == 22
 ```
 
-For explicit state, custom positions or seeded gradients, the graph API
-can also load the original checkpoint directly. This loop captures a residual
+For explicit state, custom positions or seeded gradients, bind the same MDL
+description using the tensor interface. This loop captures a residual
 and continues the sequence by passing only new tokens.
 
 ```python
@@ -223,7 +227,7 @@ import numpy as np
 import tfi
 
 path = "gemma-4-e4b-it-text-fp16.safetensors"
-model = tfi.GraphModel.load(path, fp16=True)
+model = tfi.mdl.BoundProgram.load(path, fp16=True)
 tokenizer = tfi.Tokenizer.from_json(tfi.read_metadata(path)["tokenizer"])
 prompt = "<bos><|turn>user\nWhat is the capital of France? Answer in one word.<turn|>\n<|turn>model\n"
 ids = tokenizer.encode(prompt, add_special_tokens=False)
@@ -251,11 +255,13 @@ to 512 positions. The explicit state still retains the full history and the
 graph materializes attention scores, so large prompts can require substantial
 memory.
 
-The compiled decoder supports token input, cached and batched generation,
-prefix reuse, logit lens, direct logit attribution, exact patching and head
-ablation. Its per-layer branch needs the original tokens or a baseline with
-the saved side inputs. Residual-only restarts and decoder gradient methods
-are unavailable for this branch. Use `GraphModel.gradients` with output seeds.
+Use `tfi.metric_gradients`, attribution or mixed patching, and the Jacobian
+lens directly on the decoder. The per-layer branch requires the original
+tokens or a baseline with the saved side inputs. A residual alone cannot
+reconstruct those inputs. Its reverse pass uses CPU derivatives. Generation
+and exact patching retain the optimized Metal paths. The explicit
+`BoundProgram.gradients` API also computes parameter gradients, which can
+consume tens of gigabytes on the full checkpoint.
 For small causal effects, use FP32 with the same device and precision for
 both baselines and edits. FP16 decoder caches round K/V at each layer.
 
@@ -271,20 +277,21 @@ build/compiler/tfi_compile example.safetensors --graph example.json -o example.t
 import tfi
 
 compiled = program.compile("example.safetensors", "example.tfi", compiler="build/compiler/tfi_compile")
-model = tfi.GraphModel.load("example.safetensors", "example.tfi", fp16=True)
+model = tfi.mdl.BoundProgram.load("example.safetensors", "example.tfi", fp16=True)
 ```
 
 The default compiler comes from `TFI_COMPILER` or `tfi_compile` on the search
-path. The compiler verifies the parameter names and shapes, then records a
-schedule. Reuse one file with different weights of the same schema. Both
-scheduled and unscheduled programs load directly in C++.
+path. Inspect `model.tfi` for the [instruction format](models.md#mdl-program-files).
+Use `mdl.verify_program(text)` to check an MDL definition or its saved
+instructions without binding weights. Reuse one file with different weights
+of the same schema. Both scheduled and unscheduled programs load in C++.
 
 ```cpp
-#include <tfi/graph.h>
+#include <tfi/program.h>
 
 int main() {
-    auto model = tfi::GraphModel::load("example.safetensors", "example.tfi");
-    tfi::GraphInputs inputs{{"tokens", tfi::IntTensor{{3}, {3, 1, 7}}},
+    auto model = tfi::Program::load("example.safetensors", "example.tfi");
+    tfi::ProgramInputs inputs{{"tokens", tfi::IntTensor{{3}, {3, 1, 7}}},
                             {"positions", tfi::IntTensor{{3}, {0, 1, 2}}}};
     auto result = model.forward(inputs, model.initial_state());
     return result.outputs.at("logits").size(-1) == 19 ? 0 : 1;

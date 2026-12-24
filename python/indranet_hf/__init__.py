@@ -12,7 +12,7 @@ or from Python:
     convert("path/to/hf-folder", "model.safetensors", dtype="auto")
 
 See SUPPORTED_MODEL_TYPES for the registry. Gemma 4 text files load with
-``tfi.GraphModel.load``. Unsupported architectures raise ``Unsupported``.
+``tfi.TransformerModel.load``. Unsupported architectures raise ``Unsupported``.
 """
 from .convert import convert, translate_config
 from .families import FAMILIES, Unsupported

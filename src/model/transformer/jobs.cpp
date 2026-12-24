@@ -202,7 +202,6 @@ std::vector<ActivationCache> run_gradient_job(const TransformerModel& m, Gradien
                                               const std::function<Hooks(int64_t)>& interpolate,
                                               const std::function<Tensor(const Tensor&)>& dlogits,
                                               const NameFilter& filter) {
-    require_decoder_gradients(m);
     const Tokens& x = corrupt.tokens;
     const int64_t P = std::ssize(x);
     const GradientPlan plan = plan_gradient_steps(m, steps, P);

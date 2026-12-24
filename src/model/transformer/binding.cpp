@@ -4,7 +4,7 @@
 #include <stdexcept>
 #include <string_view>
 
-#include "model/graph/program.h"
+#include "model/program/program.h"
 #include "model/transformer/ops.h"
 #include "model/transformer/program.h"
 #include "model/transformer/recognition.h"
@@ -15,7 +15,7 @@ namespace tfi {
 namespace {
 using namespace detail::names;
 using detail::BlockProgram;
-using detail::Program;
+using detail::DecoderProgram;
 using detail::Step;
 
 // Public names are a runtime policy. Slots for unnamed mathematical
@@ -24,7 +24,7 @@ constexpr std::string_view kPorts[kHookPoints] = {"residual",      "attention_in
                                                   "middle",        "output",       "query",         "key",    "value",
                                                   "probabilities", "context",      "preactivation", "up",     "hidden"};
 
-void bind_block(detail::Executable& exe, const Program& p, int64_t layer) {
+void bind_block(detail::Executable& exe, const DecoderProgram& p, int64_t layer) {
     auto& b = exe.blocks[layer];
     const auto& key = p.values[p.state[layer].first];
     b.kv_heads = key.shape[0];
@@ -125,8 +125,8 @@ void bind_block(detail::Executable& exe, const Program& p, int64_t layer) {
 }  // namespace
 
 // Preserve every named observation. A graph with an extra observable (or
-// different names) still runs through GraphModel with its original API.
-bool detail::can_bind_decoder(const GraphProgram& graph, const DecoderPlan& plan) {
+// different names) still runs through Program with its original API.
+bool detail::can_bind_decoder(const ProgramIR& graph, const DecoderPlan& plan) {
     if (graph.values[plan.ports.at("tokens")].name != "tokens" ||
         graph.values[plan.ports.at("positions")].name != "positions")
         return false;
@@ -166,16 +166,13 @@ bool detail::needs_resume_state(const TransformerModel& m) {
     return exe.side || exe.shared_kv;
 }
 
-void detail::require_decoder_gradients(const TransformerModel& m) {
-    if (needs_resume_state(m))
-        throw std::invalid_argument("per-layer input or shared K/V gradients require the original MDL GraphModel");
-}
+bool detail::cpu_vjp(const TransformerModel& m) { return Executable::get(m).cpu_vjp; }
 
-void TransformerModel::bind_program(const detail::Program* external, const detail::DecoderPlan* decoder) {
+void TransformerModel::bind_program(const detail::DecoderProgram* external, const detail::DecoderPlan* decoder) {
     (void)detail::knob(detail::Knob::threads);
     if (cfg_.d_mlp == 0) cfg_.d_mlp.reset();
     const bool separate = w_.contains("unembed.weight");
-    detail::Program native;
+    detail::DecoderProgram native;
     if (external) detail::verify_program(*external, cfg_, separate);
     else {
         native = detail::build_program(cfg_, separate);
@@ -192,7 +189,12 @@ void TransformerModel::bind_program(const detail::Program* external, const detai
         if (w.dim() == 2 && name.starts_with("blocks.")) block_weights_ += static_cast<double>(w.numel());
 
     auto exe = std::make_shared<detail::Executable>();
-    if (decoder) exe->side = decoder->side;
+    if (decoder) {
+        exe->side = decoder->side;
+        exe->reverse = decoder->reverse;
+    } else {
+        for (auto i = cfg_.n_layers; i-- > 0;) exe->reverse.push_back({i, i, -1});
+    }
     exe->blocks.resize(p.state.size());
     exe->hooks.emplace_back("hook_embed");
     for (const auto& v : p.values) {
@@ -217,6 +219,7 @@ void TransformerModel::bind_program(const detail::Program* external, const detai
             b.pairs = layer.pairs;
             if (layer.value_norm) b.value_norm = Tensor({b.config.head_dim()}, 1.f);
             if (b.source != i) exe->shared_kv = exe->blocks[b.source].shared = true;
+            if (exe->side || b.source != i || layer.pairs || layer.value_norm) exe->cpu_vjp = true;
             if (exe->side) {
                 b.side_input = detail::layer_prefix(i) + "hook_per_layer_input";
                 b.side_out = detail::layer_prefix(i) + "hook_per_layer_out";

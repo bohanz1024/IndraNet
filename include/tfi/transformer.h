@@ -24,9 +24,9 @@ namespace tfi {
 
 namespace detail {
 struct Executable;
-struct Program;
+struct DecoderProgram;
 struct DecoderPlan;
-struct GraphProgram;
+struct ProgramIR;
 struct Forward;        // internal (src/model/transformer/execution.h)
 struct RowBatch;       // internal (src/model/transformer/ops.h)
 struct GradientOptions;  // internal (src/model/transformer/ops.h)
@@ -196,7 +196,7 @@ class Hooks {
 
   private:
     friend struct detail::Forward;
-    friend class GraphModel;
+    friend class Program;
     void from_layer(int64_t layer);  // skip per-segment hooks until the segment joins
     struct Entry {
         NameFilter filter;
@@ -451,8 +451,8 @@ class TransformerModel {
     // The forward pass is forward()'s. `hooks` may edit activations; the backward pass then treats
     // each edited value as the activation itself (e.g. replacing hook_embed runs the model on other
     // embeddings). If `acts` is given it receives every activation. Returns the logits. With a GPU the
-    // whole pass runs on the GPU where a single pass of the tokens would (forward()'s rule), with the same
-    // results up to float rounding; the embeddings are made on the CPU. It multiplies in float32 there even
+    // forward follows ordinary placement. The backward pass also runs there for standard decoders, while
+    // extended VJPs (e.g. shared K/V) use CPU kernels. It multiplies in float32 even
     // with fp16 weights, where forward() on the GPU rounds the multiplies' inputs to fp16: its activations then
     // differ from forward()'s by about 1e-3 relative.
     Tensor run_with_gradients(const Tokens& tokens, const std::function<Tensor(const Tensor& logits)>& dlogits,
@@ -514,11 +514,12 @@ class TransformerModel {
   private:
     friend struct detail::Forward;
     friend struct detail::Executable;
+    friend class Program;
     TransformerModel(ModelConfig cfg, std::map<std::string, Weight> weights, WeightFormat format,
-                     const detail::Program* program, const detail::DecoderPlan* decoder);
-    static TransformerModel load_weights(const std::string& path, WeightFormat format, const detail::Program* program,
-                                         const detail::GraphProgram* graph = nullptr);
-    void bind_program(const detail::Program* program, const detail::DecoderPlan* decoder = nullptr);
+                     const detail::DecoderProgram* program, const detail::DecoderPlan* decoder);
+    static TransformerModel load_weights(const std::string& path, WeightFormat format, const detail::DecoderProgram* program,
+                                         const detail::ProgramIR* graph = nullptr);
+    void bind_program(const detail::DecoderProgram* program, const detail::DecoderPlan* decoder = nullptr);
 
     ModelConfig cfg_;
     std::shared_ptr<const detail::Executable> program_;

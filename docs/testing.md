@@ -153,9 +153,14 @@ with `TransformerModel` and PyTorch, including attention captures, KV prefixes,
 gradients and tied weights. A decoder sharing K/V without side inputs checks
 head patching against whole-prompt edits. The [Gemma tests](../python/tests/test_gemma4.py)
 exercise per-layer inputs with and without K/V sharing. They compare joined
-Metal passes and multiple batches against CPU patch effects.
-A recurrent graph tests branch selection, scan
-gradients and edits at fused boundaries. [Native tests](../tests/unit/graph.cpp)
+Metal passes and multiple batches against CPU patch effects. Decoder
+activation gradients, integrated attribution and Jacobian rows are checked
+against seeded tensor programs. With Gemma 4 support in Transformers, the
+reference test also compares intermediate gradients against PyTorch autograd.
+
+The recurrent example checks branch selection, scan gradients and edits at
+fused boundaries. Tests also check repeated gradient edges and seeds,
+malformed reverse instructions, stale lifetimes and nested regions. [Native tests](../tests/unit/graph.cpp)
 exercise invalid schedules, separate execution, hooks and FP16 recovery.
 Run just those cases with `make test FILTER="MDL graph"`.
 

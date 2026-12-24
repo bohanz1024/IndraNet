@@ -159,7 +159,7 @@ struct RowBatch {
     bool whole = false;  // one whole sequence, full pattern
     bool cached = false;  // one continuation, grouped-query attention and a rectangular pattern
     bool fused = false;   // cached-style GPU submission, also for a transient batch without a KV store
-    bool round_kv = false;  // new device K/V round after user hooks, before attention
+    bool round_kv = false;  // FP16 cache precision after user hooks, including restored K/V
     // Segments that join a batched pass (TransformerModel::run_rows) at a later layer: join[s] is the layer segment s
     // enters (non-decreasing, at least the pass's first layer), its rows in the pass's input being its residual stream
     // there. The segments not yet joined take no part in a layer: its rows are those of the segments joined by it.

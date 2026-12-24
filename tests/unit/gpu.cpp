@@ -2248,6 +2248,22 @@ void test_kv_random(const TransformerModel& m, uint64_t seed) {
         }
         CHECK(cache.size() == std::ssize(history));
     }
+    // Grow the first region while the second's only up-to-date copy is on
+    // the device. The second region moves and then resumes from those rows.
+    set_device(Device::Gpu);
+    KVBatch grow(2), reserved(2);
+    grow.reserve({3, 8});
+    reserved.reserve({8, 8});
+    for (const auto& tokens : std::vector<std::vector<Tokens>>{{{1, 2, 3}, {2, 1}}, {{4}, {}}, {{}, {4, 3}}}) {
+        const auto got = m.forward_cached(tokens, grow);
+        const auto expected = m.forward_cached(tokens, reserved);
+        for (size_t i = 0; i < tokens.size(); ++i) CHECK(got[i].data == expected[i].data);
+    }
+    for (int i = 0; i < 2; ++i)
+        for (int64_t l = 0; l < L; ++l) {
+            CHECK(grow[i].keys(l).data == reserved[i].keys(l).data);
+            CHECK(grow[i].values(l).data == reserved[i].values(l).data);
+        }
     // A batch of three: random subsets of sequences, each a random chunk, on the GPU or the CPU. Each sequence's region
     // of the GPU copy sized by a small hint (KVBatch::reserve), then grown: regions of uneven sizes.
     KVBatch batch(3);

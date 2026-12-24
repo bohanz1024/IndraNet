@@ -425,18 +425,19 @@ struct GpuBlocks {
     // transpose each segment's selected rows on delivery, preserving duplicates and order.
     bool capture_rows(const std::string& name, size_t entry, int src, int64_t width, View view, int64_t D) {
         if (!batch || !batch->capture) return false;
-        auto& plan = *batch->capture;
-        if (entry != plan.entry || plan.starts.size() == 1) return false;
+        auto& capture = *batch->capture;
+        const auto& plan = capture.selection(name);
+        if (entry != capture.entry || plan.starts.size() == 1) return false;
         const size_t active = batch->segments_at(name == "hook_final" ? m.cfg().n_layers : detail::hook_layer(name));
         const int64_t count = plan.starts[active];
         if (count >= R) return false;
         const int dst = capture_slot(std::max<int64_t>(1, count * width));
         s.gather(src, dst, R, width, std::span(plan.indices).first(count));
         Capture c{name, dst, {}, view, width, D, count};
-        c.deliver = [&plan, active, name, width, view, D](const float* data) {
+        c.deliver = [&capture, &plan, active, name, width, view, D](const float* data) {
             for (size_t i = 0; i < active; ++i) {
                 const int64_t off = plan.starts[i], n = plan.starts[i + 1] - off;
-                plan.store(i, name, view_of(data + off * width, n, width, view, D));
+                capture.store(i, name, view_of(data + off * width, n, width, view, D));
             }
         };
         captures.push_back(std::move(c));
@@ -766,7 +767,7 @@ struct GpuBlocks {
         } else if (history) {
             out.slot = temporary(out.size());
             auto x = frame.values[inputs[0]];
-            if (rows.round_kv) {
+            if (rows.fused && rows.round_kv) {
                 x.slot = recorder.allocate(x.size());
                 s.copy(frame.values[inputs[0]].slot, x.slot, x.size());
                 s.round_half(x.slot, x.size());
@@ -1613,7 +1614,7 @@ Tensor TransformerModel::run_rows(int64_t layer, Tensor x, const detail::RowBatc
                     }
                     k = gb.at(p + "hook_k", k, Hkv * D, GpuBlocks::View::Heads, D);
                     v = gb.at(p + "hook_v", v, Hkv * D, GpuBlocks::View::Heads, D);
-                    if (batch.round_kv) {
+                    if (batch.fused && batch.round_kv) {
                         s.round_half(k, count);
                         s.round_half(v, count);
                     }

@@ -30,6 +30,18 @@ struct Environment {
 
 void test_hardware() {
     using namespace tfi::detail;
+    RowBatch packed;
+    for (int i = 0; i < 8; ++i) packed.add(40, 33);
+    CHECK(attention_work(packed, 19, 0) == 30096);
+    CHECK(attention_work(packed, 19, 32) == 2 * 264 * 32);
+    RowBatch joined;
+    joined.add(1, 4);
+    joined.add(3, 2);
+    joined.join = {1, 2};
+    CHECK(attention_work(joined, 0, 0) == 0);
+    CHECK(attention_work(joined, 1, 3) == 2 * (2 + 3 + 3 + 3));
+    CHECK(attention_work(joined, 2, 3) == 2 * (2 + 3 + 3 + 3 + 3 + 3));
+    CHECK(attention_work(joined, 2, 0) == 2 * (2 + 3 + 4 + 5 + 4 + 5));
     const auto& cpu = cpu_caps();
     CHECK(cpu.logical > 0 && cpu.physical > 0);
     Environment env;

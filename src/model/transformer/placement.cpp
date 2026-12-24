@@ -89,6 +89,20 @@ bool single_pass_on_gpu(int64_t T, int64_t layers, double layer_weights, bool st
             static_cast<double>(T) * layer_weights >= knob(Knob::single_pass_row_work));
 }
 
+// Twice the sum of visible key counts. The count rises by one per query
+// until the sliding window is full, then remains constant.
+static double causal_work(int64_t prefix, int64_t queries, int64_t window) {
+    const auto rising = window ? std::clamp<int64_t>(window - prefix, 0, queries) : queries;
+    return rising * (2. * prefix + rising + 1.) + 2. * (queries - rising) * window;
+}
+
+double attention_work(const RowBatch& batch, int64_t layer, int64_t window) {
+    double work = 0;
+    for (size_t i = 0, n = batch.segments_at(layer); i < n; ++i)
+        work += causal_work(batch.start[i], batch.len[i], window);
+    return work;
+}
+
 namespace {
 // The device setting allows the GPU, and a GPU backend was built (without one, every pass runs on the CPU).
 bool may_use_gpu() { return use_gpu() && Gpu::any_built(); }
@@ -104,8 +118,10 @@ Profile measured(bool half) {
 }
 
 bool choose_region(const TransformerModel& m, const Calibration& p, int64_t layer, int64_t rows,
-                   bool backward, const CacheTraffic& cache = {}) {
-    const auto count = m.cfg().n_layers - layer;
+                   bool backward, const CacheTraffic& cache = {}, const RowBatch* batch = nullptr,
+                   int64_t sequences = 1) {
+    const auto end = batch && batch->stop >= 0 ? batch->stop : m.cfg().n_layers;
+    const auto count = std::max<int64_t>(0, end - layer);
     const bool half = fp16_passes(m);
     const double weights = block_weights_per_layer(m) * count;
     Region region{rows, count, backward ? 2 * count : 1, weights};
@@ -113,7 +129,8 @@ bool choose_region(const TransformerModel& m, const Calibration& p, int64_t laye
     region.backward = backward;
     region.resident = cache.resident;
     region.gpu_bytes = 2. * rows * m.cfg().d_model * sizeof(float);
-    for (int64_t l = layer; l < m.cfg().n_layers; ++l) {
+    // A mirror update covers every owner, even when a replay skips earlier blocks.
+    for (int64_t l = 0; l < m.cfg().n_layers; ++l) {
         const auto& b = block_program(m, l);
         if (b.kv_heads == 0) continue;
         if (b.source == l) {
@@ -121,8 +138,10 @@ bool choose_region(const TransformerModel& m, const Calibration& p, int64_t laye
             region.gpu_bytes += cache.upload * bytes;
             region.cpu_bytes += cache.download * bytes;
         }
-        const double live = b.window ? std::min(b.window, cache.longest + rows) : cache.longest + rows;
-        region.attention += double(rows) * (live + std::min<double>(live, cache.longest + 1)) * b.heads * b.width;
+        if (l < layer || l >= end) continue;
+        const auto work = batch ? attention_work(*batch, l, b.window)
+                                : sequences * causal_work(0, rows / sequences, b.window);
+        region.attention += work * b.heads * b.width;
     }
     // Preserve auto-start for models whose steady-state one-token passes
     // already amortize the launch overhead. Otherwise charge a cold start.
@@ -204,11 +223,13 @@ Gpu* single_pass_gpu(const TransformerModel& m, int64_t layer, int64_t T, bool g
     return on ? m.gpu() : nullptr;
 }
 
-Gpu* cached_pass_gpu(const TransformerModel& m, int64_t rows, bool fresh, const CacheTraffic& cache) {
-    if (!g_gpu_resident.load() || !may_use_gpu() || !gpu_attention_fits(m, 0)) return nullptr;
-    if (fresh) return single_pass_gpu(m, 0, rows);
+Gpu* cached_pass_gpu(const TransformerModel& m, int64_t layer, const RowBatch& batch, bool fresh,
+                     const CacheTraffic& cache) {
+    if (!g_gpu_resident.load() || !may_use_gpu() || !gpu_attention_fits(m, layer)) return nullptr;
+    const int64_t rows = batch.rows();
+    if (fresh) return single_pass_gpu(m, layer, rows);
     if (auto p = measured(fp16_passes(m)); p && !explicit_single())
-        return choose_region(m, *p, 0, rows, false, cache) ? m.gpu() : nullptr;
+        return choose_region(m, *p, layer, rows, false, cache, &batch) ? m.gpu() : nullptr;
     if (gpu_only() || rows >= gpu_rows(m, fp16_passes(m)) || block_weights(m) >= knob(Knob::decode_weights))
         return m.gpu();
     return nullptr;
@@ -281,11 +302,11 @@ bool overlap_single_gradient(const Calibration& p, int64_t rows, bool started, d
 }
 
 bool gradient_runs_use_gpu(const TransformerModel& m, int64_t steps, int64_t positions) {
-    if (!may_use_gpu()) return false;
+    if (steps <= 0 || !may_use_gpu()) return false;
     const int64_t rows = steps * positions;
     if (auto p = measured(false); p && !explicit_single()) {
         if (steps == 1 && !overlap_single_gradient(*p, rows, m.has_gpu(), block_weights_per_layer(m))) return false;
-        return choose_region(m, *p, 0, rows, true);
+        return choose_region(m, *p, 0, rows, true, {}, nullptr, steps);
     }
     if (m.has_gpu()) return rows >= gpu_rows(m, false);
     return 3.0 * static_cast<double>(rows * m.cfg().n_layers) * block_weights_per_layer(m) >= gpu_min_work();

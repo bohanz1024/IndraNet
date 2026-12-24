@@ -47,16 +47,12 @@ bool owns_kv(const auto& slot) { return slot.H && slot.alias < 0; }
 
 // Floats a KV slot needs for n values: n, or for fp16 values half that.
 int64_t kv_floats(bool half, int64_t n) { return half ? (n + 1) / 2 : n; }
-// Positions [from, to) of a CPU cache layer (H, c, D: float32 f, or for an fp16 cache fp16 bits h) into a GPU
-// buffer (H, Tp, D) at position base + j, copied as they are (both copies hold the cache's type).
-void upload_rows(detail::Gpu::Buffer& buffer, bool half, const float* f, const uint16_t* bits, int64_t H, int64_t c, int64_t D,
-                 int64_t Tp, int64_t base, int64_t from, int64_t to) {
-    const int64_t n = (to - from) * D;
-    for (int64_t h = 0; h < H; ++h) {
-        const int64_t src = (h * c + from) * D, at = (h * Tp + base + from) * D;
-        if (half) std::copy_n(bits + src, n, reinterpret_cast<uint16_t*>(buffer.data()) + at);
-        else std::copy_n(f + src, n, buffer.data() + at);
-    }
+// Both mirrors and a replacement Metal allocation store the same head-major
+// elements. Copy live rows with their original precision and independent strides.
+template <class T>
+void copy_rows(T* dst, int64_t dst_stride, const T* src, int64_t src_stride, int64_t heads, int64_t width, int64_t n) {
+    for (int64_t h = 0; h < heads; ++h)
+        std::copy_n(src + h * src_stride * width, n * width, dst + h * dst_stride * width);
 }
 
 }  // namespace
@@ -200,23 +196,16 @@ void KVCache::sync_cpu() const {
     const int64_t Tp = gpu_->positions(), base = gpu_->base(region_);
     for (size_t l = 0; l < k_.size(); ++l) {
         if (!owns_kv(k_[l])) continue;
-        const int64_t H = k_[l].H, c = k_[l].cap, D = k_[l].D;
-        for (int64_t h = 0; h < H; ++h) {
-            const int64_t from = (h * Tp + base + cpu_len_) * D, n = (len_ - cpu_len_) * D, to = (h * c + cpu_len_) * D;
-            if (gpu_->half) {  // fp16 on both sides: copied as they are
-                const uint16_t* gk = reinterpret_cast<const uint16_t*>(gpu_->layers[l].k->data()) + from;
-                const uint16_t* gv = reinterpret_cast<const uint16_t*>(gpu_->layers[l].v->data()) + from;
-                std::copy_n(gk, n, k_[l].h.data() + to);
-                std::copy_n(gv, n, v_[l].h.data() + to);
-            } else {
-                float* dk = k_[l].f.data() + to;
-                float* dv = v_[l].f.data() + to;
-                const float* gk = gpu_->layers[l].k->data();
-                const float* gv = gpu_->layers[l].v->data();
-                std::copy_n(gk + from, n, dk);
-                std::copy_n(gv + from, n, dv);
-            }
-        }
+        auto download = [&](Store& dst, const detail::Gpu::Buffer& src) {
+            const auto at = (base + cpu_len_) * dst.D, to = cpu_len_ * dst.D;
+            if (half_)
+                copy_rows(dst.h.data() + to, dst.cap, reinterpret_cast<const uint16_t*>(src.data()) + at, Tp,
+                          dst.H, dst.D, len_ - cpu_len_);
+            else
+                copy_rows(dst.f.data() + to, dst.cap, src.data() + at, Tp, dst.H, dst.D, len_ - cpu_len_);
+        };
+        download(k_[l], *gpu_->layers[l].k);
+        download(v_[l], *gpu_->layers[l].v);
     }
     cpu_len_ = len_;
 }
@@ -373,7 +362,6 @@ std::shared_ptr<GpuKV> Forward::observed(const TransformerModel& m, std::span<co
 void Forward::prepare_device(std::span<const int64_t> need, bool fresh) {
     auto& device = *storage;
     if (!need.empty()) {
-        for (const KVCache& c : caches) c.sync_cpu();
         int64_t budget = 0;
         if (const auto p = profile(); p && p->memory_budget) {
             int64_t size = 0;
@@ -392,13 +380,36 @@ void Forward::prepare_device(std::span<const int64_t> need, bool fresh) {
             }
             starts.push_back(starts.back() + cap);
         }
-        // Publish only after all allocations succeed. A concurrent suffix may still
-        // be reading the previous storage through its own StateView.
-        device = allocate(m, std::move(starts), rows.fp16, 0);
+        // Metal buffers are host-visible. Move the device-valid prefix directly
+        // into its new region, including inactive streams and physical stale tails.
+        // Keep the old storage pinned until every allocation and copy succeeds.
+        auto next = allocate(m, std::move(starts), rows.fp16, 0);
+        for (size_t i = 0; i < caches.size(); ++i) {
+            const auto& c = caches[i];
+            if (!c.gpu_len_) continue;
+            m.check_cache(c);
+            const auto& old = *c.gpu_;
+            for (size_t l = 0; l < c.k_.size(); ++l) {
+                const auto& t = c.k_[l];
+                if (!owns_kv(t)) continue;
+                auto move = [&](Gpu::Buffer& dst, const Gpu::Buffer& src) {
+                    const auto to = next->base(i) * t.D, at = old.base(c.region_) * t.D;
+                    if (next->half)
+                        copy_rows(reinterpret_cast<uint16_t*>(dst.data()) + to, next->positions(),
+                                  reinterpret_cast<const uint16_t*>(src.data()) + at, old.positions(),
+                                  t.H, t.D, c.gpu_len_);
+                    else
+                        copy_rows(dst.data() + to, next->positions(), src.data() + at, old.positions(),
+                                  t.H, t.D, c.gpu_len_);
+                };
+                move(*next->layers[l].k, *old.layers[l].k);
+                move(*next->layers[l].v, *old.layers[l].v);
+            }
+        }
+        device = std::move(next);
         for (size_t i = 0; i < caches.size(); ++i) {
             caches[i].gpu_ = device;
             caches[i].region_ = i;
-            caches[i].gpu_len_ = 0;
         }
     }
     for (const Segment& s : segments) {
@@ -409,8 +420,13 @@ void Forward::prepare_device(std::span<const int64_t> need, bool fresh) {
         for (int64_t l = 0; l < m.cfg().n_layers; ++l) {
             if (!owns_kv(c.k_[l])) continue;
             auto upload = [&](Gpu::Buffer& buffer, const KVCache::Store& src) {
-                upload_rows(buffer, device->half, src.f.data(), src.h.data(), src.H, src.cap, src.D, device->positions(),
-                            device->base(s.source), c.gpu_len_, c.len_);
+                const auto to = (device->base(s.source) + c.gpu_len_) * src.D, at = c.gpu_len_ * src.D;
+                if (device->half)
+                    copy_rows(reinterpret_cast<uint16_t*>(buffer.data()) + to, device->positions(), src.h.data() + at,
+                              src.cap, src.H, src.D, c.len_ - c.gpu_len_);
+                else
+                    copy_rows(buffer.data() + to, device->positions(), src.f.data() + at, src.cap,
+                              src.H, src.D, c.len_ - c.gpu_len_);
             };
             upload(*device->layers[l].k, c.k_[l]);
             upload(*device->layers[l].v, c.v_[l]);
@@ -456,22 +472,23 @@ void Forward::prepare_state(Hooks& hooks) {
         // to len_. Suffix branches with the same source pay for that copy once.
         std::vector<bool> seen(caches.size());
         for (const auto& s : segments) {
-            traffic.longest = std::max(traffic.longest, s.start);
+            traffic.resident |= s.start > 0;
             if (seen[s.source]) continue;
             seen[s.source] = true;
             const auto& c = caches[s.source];
-            traffic.upload += need.empty() ? c.len_ - c.gpu_len_ : c.len_;
+            traffic.upload += c.len_ - c.gpu_len_;
             traffic.download += c.len_ - c.cpu_len_;
         }
-        // Growing device storage reads back even the inactive regions.
+        // Growth copies device-valid rows once, even for inactive regions.
         if (!need.empty())
-            for (const auto& c : caches) traffic.upload += c.len_ - c.cpu_len_;
-        traffic.resident = traffic.longest && !traffic.upload;
+            for (const auto& c : caches) traffic.upload += c.gpu_len_;
+        traffic.resident = traffic.resident && !traffic.upload;
     }
-    rows.gpu = pattern ? nullptr : cached_pass_gpu(m, rows.rows(), fresh, traffic);
+    const int64_t layer = segments.front().layer;
+    rows.gpu = pattern ? nullptr : cached_pass_gpu(m, layer, rows, fresh, traffic);
     rows.fused = rows.gpu != nullptr;
+    rows.round_kv = rows.fp16;
     if (rows.fused) {
-        rows.round_kv = rows.fp16;
         if (storage) {
             if (!measured) plan_storage(rows.gpu);
             prepare_device(need, replace);
@@ -480,7 +497,7 @@ void Forward::prepare_state(Hooks& hooks) {
     }
     if (fresh) {
         rows.whole = true;
-        rows.gpu = single_pass_gpu(m, 0, rows.rows());
+        rows.gpu = single_pass_gpu(m, layer, rows.rows());
     } else if (storage) {
         rows.cached = single;
         rows.state.host.resize(caches.size());
@@ -491,9 +508,9 @@ void Forward::prepare_state(Hooks& hooks) {
     }
     // Even a discarded suffix must attend to K/V at the cache's precision.
     if ((needs_resume_state(m) || Executable::get(m).tensor_layers) && !fresh &&
-        (pattern || !gpu_attention_fits(m, 0) || !profile()))
-        rows.gpu = single_pass_gpu(m, 0, rows.rows());
-    if (rows.fp16) add_kv_rounding(hooks, L);
+        (pattern || !gpu_attention_fits(m, layer) || !profile()))
+        rows.gpu = single_pass_gpu(m, layer, rows.rows());
+    if (rows.round_kv) add_kv_rounding(hooks, L);
     if (rows.state.update == StateUpdate::discard) return;
     k.resize(L);
     v.resize(L);

@@ -36,9 +36,13 @@ struct Cost {
 };
 Cost estimate(const Calibration& p, const Region& region);
 struct CacheTraffic {
-    int64_t longest = 0, upload = 0, download = 0;  // positions
+    int64_t upload = 0, download = 0;  // positions, counting each source once
     bool resident = false;
 };
+
+// Query-key and probability-value products per head dimension. Segments
+// attend only to their own prefix and to earlier rows in the same segment.
+double attention_work(const RowBatch& batch, int64_t layer, int64_t window);
 
 // Batched passes and linear layers with at least this many rows use the GPU (smaller ones are
 // faster on the CPU). GPU-only mode (Device::Gpu): 1.
@@ -92,7 +96,8 @@ Gpu* single_pass_gpu(const TransformerModel& m, int64_t layer, int64_t T, bool g
 // as a single pass; later ones when the rows are many, the model large (placement.decode_weights), or in GPU-only
 // mode. Never when a layer's heads are too wide for the GPU's attention. (A hook reading the pattern is the caller's to
 // check: only the CPU's cached attention hands it over.)
-Gpu* cached_pass_gpu(const TransformerModel& m, int64_t rows, bool fresh, const CacheTraffic& cache = {});
+Gpu* cached_pass_gpu(const TransformerModel& m, int64_t layer, const RowBatch& batch, bool fresh,
+                     const CacheTraffic& cache = {});
 
 // Whether the GPU's attention kernels take every layer from `layer` on (Gpu::kMaxHeadDim).
 bool gpu_attention_fits(const TransformerModel& m, int64_t layer);

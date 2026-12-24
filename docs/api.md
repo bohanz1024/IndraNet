@@ -306,7 +306,7 @@ np.testing.assert_allclose(replay, logits, rtol=1e-4, atol=1e-5)
 | `m.forward(tokens, last_only=False)` | Float32 logits shaped `(T, V)`. With `last_only=True` only the last row is unembedded, giving `(1, V)`. |
 | `m.run_with_cache(tokens, names=None)` | `(logits, activations)`. Omit `names` to capture every point, pass a list to select names or `[]` to capture none. `last_only` changes only the logits. |
 | `m.restart_names(layer)` | Capture names for replay. The first names the input residual, followed by any required per-layer inputs and shared keys and values. |
-| `m.forward_from(layer, resid, state=None, hooks=None)` | Replay from a `(T, d_model)` block input at position zero. Layer `m.n_layers` runs final normalization and readout only. |
+| `m.forward_from(layer, resid, state=None, hooks=None, last_only=False)` | Replay from a `(T, d_model)` block input at position zero. Layer `m.n_layers` runs final normalization and readout only. With `last_only=True`, hooks still see all rows and the result has shape `(1, V)`. |
 | `m.embed(tokens)`, `m.final_norm(resid)`, `m.logits_from_final(normed)` | Embedding, final normalization and unembedding with any final logit softcap. |
 | `m.forward_cached(tokens, cache)` | Append to a `tfi.KVCache`. Only new rows produce logits and run hooks. |
 | `m.weight_names()`, `m.weight(name)` | List available weights or read one as a float32 array. |
@@ -408,10 +408,13 @@ are `BatchResult::logits` and `BatchResult::activations`.
 | `logits` | `"last"` | `"all"`, `"last"`, `"positions"` or `"none"`. The last option skips unembedding and returns `(0, V)` per prompt. |
 | `names` | `None` | No captures by default in `run_batch`. Supply exact hook names to collect activations. |
 | `rows` | `"all"` | Same four modes, applied to captures independently of logits. Called `capture_rows` in C++. |
+| `rows_by_name` | `None` | A dictionary mapping hook names to row modes or per-prompt position lists. Each key requests a capture and overrides `rows` at that point. |
 | `positions` | `None` | One list per prompt when either selection uses `"positions"`. Order, repeated indices and empty lists are preserved. Negative indices count from the end. |
 | `hooks` | `None` | A dictionary acts on each stacked pass. A list contains one dictionary or `None` per prompt. |
 | `max_rows` | `0` | Use the configured row budget. A prompt longer than the budget runs alone. |
 | `prefix`, `prefix_of` | `None` | Use a previously computed `KVBatch` and map each suffix to a sequence in it. |
+| `start_layer` | `None` | Supply a list of `(T, d_model)` residual arrays at this block instead of token lists. All inputs start at the same block. |
+| `states` | `None` | For a restart that needs additional inputs, pass one activation dictionary per residual, in input order. |
 
 ```python
 prefix = m.prefill([clean[:3]])
@@ -444,6 +447,32 @@ entire stack, so its last row belongs to the last prompt in that pass.
 Use a list of hooks for one last-row edit per prompt. With named captures,
 `logits="none"` and no external hooks, execution can stop after the last
 requested block. `hook_final` still requires the final norm.
+
+For repeated edits, capture the input rows to the first block you want to
+rerun. Each residual needs its own matching suffix state, even if several
+inputs use the same prefix. Only the rows after the prefix belong in each
+dictionary. Keep all rows for every name from `restart_names`.
+
+```python
+suffixes = [clean[3:], clean[3:]]
+history = dict(prefix=prefix, prefix_of=[0, 0])
+needed = m.restart_names(1)
+reference, saved = m.run_batch(
+    suffixes, names=needed, rows_by_name={pattern: "last"}, **history,
+)
+replayed, observed = m.run_batch(
+    [s[needed[0]] for s in saved], start_layer=1, states=saved,
+    rows_by_name={"hook_final": [[-1, 0], [0]]}, **history,
+)
+np.testing.assert_allclose(replayed, reference, rtol=1e-4, atol=1e-5)
+assert observed[0]["hook_final"].shape == (2, m.d_model)
+```
+
+Use `hooks` on the second call to intervene at or after the restart.
+In C++ the corresponding overload is `run_batch(m, layer, residuals, options, states)`.
+Set `options.rows_by_name[name]` to `{BatchRows::last}` or to
+`{BatchRows::positions, lists}`. A hook using the `"positions"` mode
+without its own lists uses the common `positions` argument.
 
 Use a separate `KVCache` for incremental reads and writes. Its `keys(layer)`
 and `values(layer)` have shape `(Hkv, positions, D)`, including earlier chunks.

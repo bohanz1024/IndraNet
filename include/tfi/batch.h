@@ -7,6 +7,8 @@
 #pragma once
 
 #include <cstdint>
+#include <map>
+#include <string>
 #include <vector>
 
 #include "tfi/transformer.h"
@@ -19,6 +21,12 @@ enum class BatchRows {
     last,       // the last position, (1, ...)
     positions,  // BatchOptions::positions, in the order given, (n, ...)
     none,       // nothing, (0, ...) (logits: no unembedding at all)
+};
+
+struct BatchSelection {
+    BatchRows rows = BatchRows::positions;
+    // Optional per-prompt lists for this hook. Empty uses BatchOptions::positions.
+    std::vector<std::vector<int64_t>> positions{};
 };
 
 struct BatchOptions {
@@ -46,6 +54,8 @@ struct BatchOptions {
     // hook_pattern's keys and the positions of masks and other hooks are the sequence's, prefix included.
     KVBatch* prefix = nullptr;
     std::vector<int64_t> prefix_of;
+    // Also capture these points. Each entry overrides capture_rows at that point.
+    std::map<std::string, BatchSelection> rows_by_name{};
 };
 
 struct BatchResult {
@@ -56,6 +66,12 @@ struct BatchResult {
 // The prompts' logits and activations, each prompt in its own position 0.. (or after its prefix), stacked into as
 // few passes as max_rows allows (in order). A prompt may not be empty.
 BatchResult run_batch(const TransformerModel& m, const std::vector<Tokens>& prompts, const BatchOptions& opt = {});
+
+// Restart the same block for every input, borrowing (suffix rows, d_model) residuals.
+// For models with additional restart_names, supply one state per input, captured over
+// those same rows. Prefixes remain read-only and may be shared independently of states.
+BatchResult run_batch(const TransformerModel& m, int64_t layer, const std::vector<Tensor>& residuals,
+                      const BatchOptions& opt = {}, const std::vector<ActivationCache>& states = {});
 
 // Every prompt's keys and values, run in as few stacked passes as max_rows allows (0: the setting batching.max_rows),
 // no logits: prefixes for run_batch's suffixes (BatchOptions::prefix). On the GPU, the batch keeps its copy there,

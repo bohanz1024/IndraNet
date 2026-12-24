@@ -33,23 +33,28 @@ void restart_inputs(const TransformerModel& m, int64_t layer, auto&& visit) {
     }
 }
 
-void check_restart(const TransformerModel& m, const Segment& s, const ActivationCache* state, int64_t start,
-                   bool cached) {
-    if (start < 0 || start > s.start) throw std::invalid_argument("restart: invalid state start");
-    int64_t count = cached ? 0 : s.len;
-    restart_inputs(m, s.layer, [&](const std::string& name, int64_t heads, int64_t width) {
+void check_inputs(const TransformerModel& m, int64_t layer, const ActivationCache* state, int64_t count,
+                  int64_t offset) {
+    restart_inputs(m, layer, [&](const std::string& name, int64_t heads, int64_t width) {
         if (!state || !state->contains(name))
             throw std::invalid_argument(std::format("restart: missing {} '{}' in state",
                 heads ? "skipped shared K/V producer" : "per-layer input", name));
         const Tensor& t = state->at(name);
         if (!count && t.dim() == (heads ? 3 : 2)) count = t.shape[heads ? 1 : 0];
         const Shape expected = heads ? Shape{heads, count, width} : Shape{count, width};
-        if (count <= s.start - start || t.shape != expected || t.numel() != shape_numel(expected))
+        if (count <= offset || t.shape != expected || t.numel() != shape_numel(expected))
             throw std::invalid_argument(std::format("restart: state '{}' expected {} covering position {}, got {}",
-                name, shape_str(expected), s.start, shape_str(t.shape)));
+                name, shape_str(expected), offset, shape_str(t.shape)));
     });
 }
 }  // namespace
+
+void check_restart(const TransformerModel& m, int64_t layer, const Tensor& x, const ActivationCache* state) {
+    if (layer < 0 || layer > m.cfg().n_layers) throw std::out_of_range("forward_from: layer out of range");
+    if (x.dim() != 2 || x.shape[0] <= 0 || x.shape[1] != m.cfg().d_model || x.numel() != shape_numel(x.shape))
+        throw std::invalid_argument("forward_from: residual must be (T, d_model), got " + shape_str(x.shape));
+    check_inputs(m, layer, state, x.shape[0], 0);
+}
 
 void Forward::layout() {
     const bool single = kind == Kind::sequence;
@@ -86,7 +91,7 @@ void Forward::layout() {
             if (!single) rows.state.sources.push_back(s.source);
         }
         if (s.layer < layer || s.layer > m.cfg().n_layers || s.layer < 0 ||
-            (s.layer == m.cfg().n_layers && (!single || storage)))
+            (s.layer == m.cfg().n_layers && (kind == Kind::planned || update != StateUpdate::discard)))
             throw std::out_of_range("forward: invalid layer join");
         if (s.start < 0 || s.len <= 0) throw std::invalid_argument("forward: invalid segment");
         if (s.tokens && (s.layer || s.len != std::ssize(*s.tokens)))
@@ -144,11 +149,34 @@ Tensor Forward::input(const Hooks* hooks) const {
     return x;
 }
 
+void CaptureRows::pack(const RowBatch& rows) {
+    auto make = [&](Packed& plan, const std::string& name) {
+        if (std::ranges::none_of(segments, [&](const Segment& s) {
+                const auto& pick = s.selection(name);
+                return pick && std::ssize(*pick) < s.len;
+            })) return;
+        for (size_t i = 0; i < segments.size(); ++i) {
+            const Segment& s = segments[i];
+            if (const auto& pick = s.selection(name))
+                for (int64_t r : *pick) plan.indices.push_back(rows.offset[i] + r);
+            else
+                for (int64_t r = 0; r < s.len; ++r) plan.indices.push_back(rows.offset[i] + r);
+            plan.starts.push_back(std::ssize(plan.indices));
+        }
+    };
+    make(common, {});
+    for (const auto& [name, pick] : segments.front().named_rows)
+        if (!name.ends_with("hook_pattern")) make(named[name], name);
+}
+
 Tensor Forward::run() {
     layout();
     const Segment& first = segments.front();
-    if (kind == Kind::sequence && !first.tokens && needs_resume_state(m))
-        check_restart(m, first, baseline, baseline_start, storage != nullptr);
+    if (rows.state.update == StateUpdate::overwrite && needs_resume_state(m)) {
+        if (first.baseline_start < 0 || first.baseline_start > first.start)
+            throw std::invalid_argument("restart: invalid state start");
+        check_inputs(m, first.layer, first.baseline, 0, first.start - first.baseline_start);
+    }
     Hooks hooks;
     const Hooks* active = &hooks;
     if (kind == Kind::sequence && !storage) {
@@ -178,8 +206,9 @@ Tensor Forward::run() {
                     for (size_t i = 0; i < segments.size(); ++i) {
                         const Segment& s = segments[i];
                         if (rows.offset[i] >= a.size(heads ? 1 : 0)) break;  // not joined yet
-                        const auto* pick = s.capture_rows ? &*s.capture_rows : nullptr;
-                        rows.capture->store(i, name, take_rows(a, rows.offset[i], s.len, pick, heads));
+                        const auto& pick = s.selection(name);
+                        auto part = take_rows(a, rows.offset[i], s.len, pick ? &*pick : nullptr, heads);
+                        rows.capture->store(i, name, std::move(part));
                     }
                 });
         };
@@ -198,17 +227,24 @@ Tensor Forward::run() {
             // reference to its mutex or an old join layer in a reusable segment.
             Hooks& own = local.emplace_back(s.hooks);
             if (patterns) {
-                std::vector<int64_t> at;
-                if (s.capture_rows)
-                    for (int64_t t : *s.capture_rows) at.push_back(s.start + t);
-                else
-                    for (int64_t t = 0; t < s.len; ++t) at.push_back(s.start + t);
-                own.add_pattern_rows(
-                    [this](const std::string& n) { return n.ends_with("hook_pattern") && capture(n); },
-                    std::move(at), [this, dest = s.captured](const std::string& n, Tensor& a) {
+                auto observe = [&](NameFilter filter, const Segment::Selection& pick) {
+                    std::vector<int64_t> at;
+                    if (pick)
+                        for (int64_t t : *pick) at.push_back(s.start + t);
+                    else
+                        for (int64_t t = 0; t < s.len; ++t) at.push_back(s.start + t);
+                    auto store = [this, dest = s.captured](const std::string& n, Tensor& a) {
                         std::scoped_lock lock(rows.capture->mutex);
                         (*dest)[n] = std::move(a);
-                    });
+                    };
+                    own.add_pattern_rows(std::move(filter), std::move(at), std::move(store));
+                };
+                observe([this, &s](const std::string& n) {
+                    return n.ends_with("hook_pattern") && !s.named_rows.contains(n) && capture(n);
+                }, s.capture_rows);
+                for (const auto& [name, pick] : s.named_rows)
+                    if (name.ends_with("hook_pattern") && capture(name))
+                        observe([name](const std::string& n) { return n == name; }, pick);
             }
             if (s.layer > first.layer) own.from_layer(s.layer);
             per.push_back(&own);
@@ -217,24 +253,10 @@ Tensor Forward::run() {
         if (kind == Kind::planned) collect();
     }
     if (storage || kind == Kind::prompts) prepare_state(hooks);
-    if (rows.capture && rows.gpu && std::ranges::any_of(segments, [](const Segment& s) {
-            return s.capture_rows && std::ssize(*s.capture_rows) < s.len;
-        })) {
-        auto& plan = *rows.capture;
-        for (size_t i = 0; i < segments.size(); ++i) {
-            const Segment& s = segments[i];
-            if (s.capture_rows)
-                for (int64_t r : *s.capture_rows) plan.indices.push_back(rows.offset[i] + r);
-            else
-                for (int64_t r = 0; r < s.len; ++r) plan.indices.push_back(rows.offset[i] + r);
-            plan.starts.push_back(std::ssize(plan.indices));
-        }
-    }
+    if (rows.capture && rows.gpu) rows.capture->pack(rows);
     Tensor x = input(active);
     if (needs_resume_state(m) && first.layer < m.cfg().n_layers) {
         rows.decoder = std::make_shared<DecoderInputs>();
-        rows.decoder->baseline = baseline;
-        rows.decoder->baseline_start = baseline_start;
         rows.decoder->prepare(m, rows, x, segments);
     }
     if (rows.state.device && rows.state.update == StateUpdate::overwrite) {
@@ -253,7 +275,7 @@ Tensor Forward::run() {
 
 Tensor Forward::blocks(const TransformerModel& m, int64_t layer, Tensor x, const RowBatch& rows, const Hooks* hooks,
                        Output output, std::span<const Segment> segments) {
-    if (layer < 0 || layer > m.cfg().n_layers || (layer == m.cfg().n_layers && !rows.whole))
+    if (layer < 0 || layer > m.cfg().n_layers || (layer == m.cfg().n_layers && output != Output::logits))
         throw std::out_of_range("forward: layer out of range");
     if (x.dim() != 2 || x.shape[1] != m.cfg().d_model || x.shape[0] != rows.rows())
         throw std::invalid_argument("forward: residual must be (rows, d_model), got " + shape_str(x.shape));
@@ -326,13 +348,13 @@ Tensor Forward::blocks(const TransformerModel& m, int64_t layer, Tensor x, const
 Tensor single_pass(const TransformerModel& m, Segment s, const Hooks* hooks, bool last_only, KVCache* cache,
                    NameFilter capture, TensorTape* tape, const ActivationCache* state, int64_t state_start) {
     if (last_only) s.pick = {s.len - 1};
+    s.baseline = state;
+    s.baseline_start = state_start;
     Forward request{m, {&s, 1}, Output::logits};
     request.kind = Forward::Kind::sequence;
     request.shared = hooks;
     request.rows.tape = tape;
     request.capture = std::move(capture);
-    request.baseline = state;
-    request.baseline_start = state_start;
     if (cache) request.use(*cache, s.tokens ? StateUpdate::append : StateUpdate::overwrite);
     return request.run();
 }
@@ -369,10 +391,10 @@ std::vector<std::string> TransformerModel::restart_names(int64_t layer) const {
     return names;
 }
 
-Tensor TransformerModel::forward_from(int64_t layer, Tensor x, const Hooks* hooks, const ActivationCache* state) const {
-    if (x.dim() != 2 || x.shape[1] != cfg_.d_model || x.numel() != shape_numel(x.shape))
-        throw std::invalid_argument("forward_from: residual must be (T, d_model), got " + shape_str(x.shape));
-    return single_pass(*this, {.len = x.shape[0], .own = std::move(x), .layer = layer}, hooks, false,
+Tensor TransformerModel::forward_from(int64_t layer, Tensor x, const Hooks* hooks, const ActivationCache* state,
+                                      bool last_only) const {
+    detail::check_restart(*this, layer, x, state);
+    return single_pass(*this, {.len = x.shape[0], .own = std::move(x), .layer = layer}, hooks, last_only,
                        nullptr, {}, nullptr, state);
 }
 

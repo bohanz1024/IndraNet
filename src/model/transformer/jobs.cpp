@@ -117,12 +117,12 @@ void run_job(const TransformerModel& m, const Job& job, const std::function<void
         for (size_t i = 0; i < b.items.size(); ++i) {
             Segment& pass = passes.emplace_back(job.pass(b.item_layers[i], b.items[i]));
             pass.layer = b.item_layers[i];
+            pass.baseline = job.baseline;
             if (!job.captures.empty()) pass.captured = &out.caches_[i];
             if (pass.len != job.rows(pass.layer, b.items[i]))
                 throw std::logic_error("run_job: a pass's rows differ from the job's");
         }
         Forward request{m, passes, job.logit_tokens.empty() ? job.output : Output::last_final};
-        request.baseline = job.baseline;
         if (job.capture_stop >= 0) {
             if (job.output != Output::none || job.captures.empty() || b.shared() || job.capture_stop <= b.layer)
                 throw std::logic_error("run_job: invalid capture range");

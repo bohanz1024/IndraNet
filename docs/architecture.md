@@ -297,7 +297,7 @@ attention, captures, logits and cache writes.
 | Caller | Input | History and update |
 |---|---|---|
 | `forward`, `forward_from` | Tokens or residuals at a block boundary | Discard |
-| `run_batch` | A planner slice of prompts | Discard, with optional read-only prefixes |
+| `run_batch` | A planner slice of prompts or residuals at a common block | Discard, with optional read-only prefixes |
 | `prefill`, `forward_cached` | Active token lists | Append to each sequence, including when no logits are requested |
 | `forward_after` | Suffixes | Read a prefix by index, discard new K/V |
 | Exact or mixed patching | Residuals starting at the affected layer and token | Read observed baseline K/V through the preceding position |
@@ -315,6 +315,13 @@ weights and final logit softcap to each batch. Log-probability metrics still
 use the full vocabulary for normalization.
 Ablation can take normalized residuals and unembed them later. Internal callers
 with a prepared layout pass `last_logits` or `final_rows` to `Forward::blocks`.
+
+The batch planner validates residual shapes and restart dependencies for
+every input before executing the first slice. Each segment borrows its
+own activation source and records the sequence position of its first row.
+This lets two suffixes reuse one prefix with different K/V producers and
+per-layer inputs. A patch job can still borrow one whole-prompt baseline
+across all its segments.
 
 For a read-only `run_batch` with captures, no logits and no external hooks,
 `RowBatch::stop` is the exclusive block limit. An embedding alone runs zero
@@ -372,6 +379,12 @@ prefill and generation a size hint. Each pass gets a private `Gpu::Seq` for the
 operation list, scratch buffers and capture slots. Metal retains bound buffers until
 the recording is released and pools scratch separately. A transient `run_batch`
 pass can use the same fused schedule without allocating persistent K/V.
+
+On growth, [the cache implementation](../src/model/transformer/kv.cpp)
+copies each device-valid region directly between host-visible Metal
+buffers. This preserves the stored bits for inactive sequences and rows
+awaiting repair. The old allocation stays alive until all regions have
+moved. Only missing rows of active sequences need a CPU upload.
 
 For exact patch jobs with GPU attention, the first batch needing a prefix
 uploads the observed FP32 keys and values once. Other batches in the job bind
@@ -614,7 +627,10 @@ counts on a log scale. Forward uses the selected multiply precision and
 gradient jobs use float32. Estimates include attention work, launch and
 completion overheads, and missing host or device data. Cached branches
 sharing a prefix pay once for the rows missing from the selected mirror.
-Growing device storage also charges for reading back unsynchronized rows.
+On growth the estimate includes the device rows copied to the new storage.
+Attention cost sums each active sequence's visible keys separately, with
+its own prefix length and the block's sliding window. The estimate for
+stacked gradient steps also counts each sequence separately.
 A new GPU placement needs an estimated 10% gain. A resident prefix can
 stay on the GPU within 10% of CPU time to avoid repeated transfers.
 Capability checks, hook semantics, device selection and float32 retries

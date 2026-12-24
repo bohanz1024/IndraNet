@@ -197,6 +197,7 @@ def test_restart(compiled_decoder):
     kept = {n: x.copy() for n, x in state.items()}
     x = state[names[0]]
     np.testing.assert_allclose(m.forward_from(4, x, state=state), expected, atol=1e-5)
+    np.testing.assert_allclose(m.forward_from(4, x, state=state, last_only=True), expected[-1:], atol=1e-5)
     replace = {side: lambda x, n: x * 0}
     np.testing.assert_allclose(m.forward_from(4, x, state, hooks=replace),
                                m.forward(TOKENS, hooks={**edits, **replace}), atol=1e-5)
@@ -211,6 +212,39 @@ def test_restart(compiled_decoder):
                 incomplete[key] = np.ascontiguousarray(bad)
             with pytest.raises(ValueError, match=key):
                 m.forward_from(4, x, incomplete, hooks={names[0]: lambda x, n: pytest.fail("ran before validation")})
+
+
+@pytest.mark.parametrize("half", [False, True])
+def test_batch_restart(checkpoint, compiled_decoder, tfi, half):
+    m = tfi.TransformerModel.load(str(checkpoint), fp16=True) if half else compiled_decoder
+    prefix = m.prefill([TOKENS[:2], TOKENS[:4]])
+    suffixes = [TOKENS[2:6], TOKENS[6:9], TOKENS[4:]]
+    opts = dict(prefix=prefix, prefix_of=[0, 0, 1], max_rows=7)
+    names = m.restart_names(4)
+    _, states = m.run_batch(suffixes, names=names, logits="none", **opts)
+    inputs = [s[names[0]] for s in states]
+    kept = [{k: v.copy() for k, v in s.items()} for s in states]
+    pattern, final = "blocks.5.attn.hook_pattern", "hook_final"
+    hooks = [{names[0]: tfi.Intervention("add", [.4] * m.d_model, positions=[3])},
+             {pattern: tfi.Intervention.mask([(2, 5, 0, 1)])}, None]
+    want, cache = m.run_batch(suffixes, logits="all", names=[pattern, final], hooks=hooks, **opts)
+    queries = [[-1, 0, -1], [], [1]]
+    got, selected = m.run_batch(inputs, start_layer=4, states=states, logits="all", hooks=hooks,
+                                rows_by_name={pattern: queries, final: "last"}, **opts)
+    for i, state in enumerate(states):
+        np.testing.assert_allclose(got[i], want[i], atol=1e-5)
+        np.testing.assert_allclose(selected[i][pattern], cache[i][pattern][:, queries[i]], atol=1e-5)
+        np.testing.assert_allclose(selected[i][final], cache[i][final][-1:], atol=1e-5)
+        for name in names:
+            np.testing.assert_array_equal(state[name], kept[i][name])
+    assert prefix.lengths == [2, 4]
+    # Validate the last planner slice before invoking any hook on the first one.
+    for key in ("blocks.3.attn.hook_v", "blocks.5.hook_per_layer_input"):
+        incomplete = [*states[:-1], dict(states[-1])]
+        del incomplete[-1][key]
+        with pytest.raises(ValueError, match=key):
+            m.run_batch(inputs, start_layer=4, states=incomplete, **opts,
+                        hooks={final: lambda x, n: pytest.fail("ran before validation")})
 
 
 @pytest.mark.parametrize("half", [False, True])

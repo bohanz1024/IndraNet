@@ -936,6 +936,38 @@ def test_run_batch_patterns(tfi, tmp_path):
     assert np.all(acts[0][names[0]][:, 1, 0:2] == 0)  # the mask: the last query to keys 0, 1
 
 
+def test_batch_residuals_and_named_rows(tfi, tmp_path):
+    _, path = exported(tmp_path)
+    m = tfi.TransformerModel.load(str(path))
+    prompts = [TOKENS, CORRUPT[:4]]
+    k, z = "blocks.1.attn.hook_k", "blocks.1.attn.hook_z"
+    site = m.restart_names(1)[0]
+    last = m.restart_names(m.n_layers)[0]
+    indices = [[-1, 0, -1], []]
+    original, full = m.run_batch(prompts, names=[k, z, site, last], logits="all")
+    inputs = [c[site] for c in full]
+    rows = {k: "positions", z: [[0], [-1]], last: "all"}
+    result, chosen = m.run_batch(inputs, start_layer=1, names=[last, "hook_final"], rows="last",
+                                 logits="positions", positions=indices, rows_by_name=rows)
+    readout, _ = m.run_batch([c[last] for c in full], start_layer=m.n_layers)
+    for i, c in enumerate(chosen):
+        np.testing.assert_allclose(result[i], original[i][indices[i]], atol=1e-5)
+        np.testing.assert_allclose(readout[i], original[i][-1:], atol=1e-5)
+        np.testing.assert_allclose(c[k], full[i][k][:, indices[i]], atol=1e-5)
+        np.testing.assert_allclose(c[z], full[i][z][rows[z][i]], atol=1e-5)
+        np.testing.assert_allclose(c[last], full[i][last], atol=1e-5)
+        assert c["hook_final"].shape == (1, m.d_model)
+    for invalid in ({k: "bad"}, {k: [[1]]}, {k: [[-10], []]}, {"unknown": "last"}, {k: "positions"}):
+        with pytest.raises(ValueError):
+            m.run_batch(prompts, rows_by_name=invalid)
+    with pytest.raises(ValueError):
+        m.run_batch(inputs, start_layer=1, states=[{}])
+    with pytest.raises(ValueError):
+        m.run_batch(prompts, states=full)
+    with pytest.raises(ValueError):
+        m.run_batch([inputs[0][:, :-1]], start_layer=1)
+
+
 def test_run_batch_suffixes(tfi, tmp_path):
     """prefill + run_batch(prefix=): each suffix's results = its whole prompt's, its own hooks too; the batch kept."""
     _, path = exported(tmp_path, n_kv_heads=2)

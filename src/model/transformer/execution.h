@@ -1,6 +1,7 @@
 // One planner batch, one prompt or one decoding step. Internal to the model layer.
 #pragma once
 
+#include <map>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -24,16 +25,27 @@ struct Segment {
     int64_t source = 0;  // cache index, independent of segment and result order
     Tensor* result = nullptr;
     // Local rows in the requested order. Absent means all, empty means none.
-    std::optional<std::vector<int64_t>> pick{}, capture_rows{};
+    using Selection = std::optional<std::vector<int64_t>>;
+    Selection pick{}, capture_rows{};
+    std::map<std::string, Selection> named_rows{};
+    const Selection& selection(const std::string& name) const {
+        auto it = named_rows.find(name);
+        return it == named_rows.end() ? capture_rows : it->second;
+    }
+    // Separate from source, which indexes the prefix KV. Jobs may share a
+    // whole-prompt baseline while a residual batch supplies one per suffix.
+    const ActivationCache* baseline = nullptr;
+    int64_t baseline_start = 0;
 };
+
+void check_restart(const TransformerModel& m, int64_t layer, const Tensor& residual, const ActivationCache* state);
 
 // Tensor dependencies that survive a block boundary independently of
 // its residual. A joined job borrows skipped producers from its baseline.
 struct DecoderInputs {
     Tensor side;  // (token rows, layers * side width)
     std::vector<std::pair<Tensor, Tensor>> shared;
-    const ActivationCache* baseline = nullptr;
-    int64_t baseline_start = 0;  // absolute position of the baseline's first row
+    std::span<const Segment> inputs{};
 
     void prepare(const TransformerModel& m, const RowBatch& rows, const Tensor& x, std::span<const Segment> segments);
     void extend(const TransformerModel& m, const RowBatch& rows, int64_t source);
@@ -47,9 +59,19 @@ struct DecoderInputs {
 // selections. The full-tensor fallback and asynchronous GPU delivery use the same stores.
 struct CaptureRows {
     size_t entry = 0;
-    std::vector<int64_t> indices, starts{0};
+    struct Packed {
+        std::vector<int64_t> indices, starts{0};
+    };
+    Packed common;
+    std::map<std::string, Packed> named;
     std::span<Segment> segments;
     std::mutex mutex;
+
+    void pack(const RowBatch& rows);
+    const Packed& selection(const std::string& name) const {
+        auto it = named.find(name);
+        return it == named.end() ? common : it->second;
+    }
 
     void store(size_t i, const std::string& name, Tensor part) {
         std::scoped_lock lock(mutex);
@@ -82,8 +104,6 @@ struct Forward {
     std::mutex* prepare = nullptr;  // shared prefix batches only, never held during execution
     std::span<const int64_t> room{};
     std::vector<Tensor> k{}, v{};
-    const ActivationCache* baseline = nullptr;
-    int64_t baseline_start = 0;
 
     void use(KVCache& cache, StateUpdate update);
     void use(KVBatch& batch, StateUpdate update);

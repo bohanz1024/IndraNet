@@ -1266,6 +1266,34 @@ void test_run_batch(const TransformerModel& m) {
             }
         }
     }
+    // Different gathers in one pass, including empty, repeated and heads-first rows.
+    BatchOptions mixed;
+    mixed.max_rows = 10;
+    mixed.capture = [](const std::string& n) { return n == "hook_final"; };
+    mixed.capture_rows = BatchRows::last;
+    const auto input = m.restart_names(1).front();
+    const std::string key = "blocks.0.attn.hook_k", pattern = "blocks.0.attn.hook_pattern";
+    mixed.rows_by_name[input] = {BatchRows::all};
+    mixed.rows_by_name[key] = {BatchRows::positions, where};
+    mixed.rows_by_name[pattern] = {BatchRows::positions, where};
+    const auto captured = run_batch(m, prompts, mixed);
+    std::vector<Tensor> residuals;
+    for (size_t i = 0; i < prompts.size(); ++i) {
+        const auto& got = captured.activations[i];
+        for (const auto& name : {key, pattern})
+            check_close(got.at(name), pick(caches[i].at(name), where[i], true));
+        check_close(got.at("hook_final"), pick(caches[i].at("hook_final"), {-1}, false));
+        residuals.push_back(got.at(input));
+        check_close(m.forward_from(1, residuals.back(), nullptr, nullptr, true), captured.logits[i]);
+    }
+    mixed.rows_by_name.clear();
+    mixed.logits = BatchRows::positions;
+    mixed.positions = where;
+    const auto replay = run_batch(m, 1, residuals, mixed);
+    for (size_t i = 0; i < prompts.size(); ++i) {
+        check_close(replay.logits[i], pick(full[i], where[i], false));
+        check_close(replay.activations[i].at("hook_final"), captured.activations[i].at("hook_final"));
+    }
     // A hook on the stacked passes: zeroing block 0's MLP output, = each prompt's pass with the same hook.
     Hooks zero;
     zero.add("blocks.0.hook_mlp_out", [](const std::string&, Tensor& a) { std::ranges::fill(a.data, 0.f); });

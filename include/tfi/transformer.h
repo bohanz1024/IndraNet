@@ -410,8 +410,9 @@ class TransformerModel {
     // Run blocks layer..n_layers-1 and readout from resid (T, d_model).
     // Additional dependencies come from state, read only. Captures are
     // post-hook, so pass only edits that should run on the restored values.
+    // As in forward(), last_only projects just the last row after hook_final.
     Tensor forward_from(int64_t layer, Tensor resid, const Hooks* hooks = nullptr,
-                        const ActivationCache* state = nullptr) const;
+                        const ActivationCache* state = nullptr, bool last_only = false) const;
     // Internal, for attribution patching (needs batch.gpu): forward and backward passes of
     // several whole sequences stacked together (every segment starts at position 0), from
     // `x0`, the (rows, d_model) input to block 0, on the GPU: attention too in GPU-only mode, or where it and

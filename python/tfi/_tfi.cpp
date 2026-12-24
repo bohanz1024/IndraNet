@@ -138,6 +138,21 @@ BatchRows batch_rows(const std::string& s, const char* what) {
     throw std::invalid_argument(std::format("{} must be 'all', 'last', 'positions' or 'none', got '{}'", what, s));
 }
 
+// The residual is supplied separately. Skip unrelated (potentially large)
+// observations in a caller's cache and borrow no Python data during execution.
+ActivationCache restart_state(const std::vector<std::string>& names, const nb::dict& state) {
+    ActivationCache deps;
+    for (size_t i = 1; i < names.size(); ++i) {
+        const auto key = nb::str(names[i].c_str());
+        if (!state.contains(key)) continue;
+        FloatIn a;
+        if (!nb::try_cast(state[key], a))
+            throw std::invalid_argument("restart: expected a float array for " + names[i]);
+        deps[names[i]] = from_numpy(a);
+    }
+    return deps;
+}
+
 // A RuntimeWarning for each way limited precision may have changed the result, as the CLI's warnings. Its notes, where
 // only the time is affected, are left to TransformerModel.half_counts.
 void warn_numerics(const NumericReport& r) {
@@ -696,10 +711,28 @@ NB_MODULE(_tfi, mod) {
             [](const TransformerModel& m, const nb::list& prompts, const std::string& logits,
                std::optional<std::vector<std::string>> names, const std::string& rows,
                std::optional<std::vector<std::vector<int64_t>>> positions, nb::object hooks, int64_t max_rows,
-               KVBatch* prefix, std::optional<std::vector<int64_t>> prefix_of) {
+               KVBatch* prefix, std::optional<std::vector<int64_t>> prefix_of, std::optional<int64_t> start_layer,
+               std::optional<nb::list> states, std::optional<nb::dict> rows_by_name) {
                 std::vector<Tokens> toks;
+                std::vector<Tensor> residuals;
+                std::vector<ActivationCache> deps;
+                if (states) {
+                    if (!start_layer || states->size() != prompts.size())
+                        throw std::invalid_argument("run_batch: provide start_layer and one state per residual");
+                    const auto needed = m.restart_names(*start_layer);
+                    for (nb::handle state : *states) {
+                        if (!nb::isinstance<nb::dict>(state))
+                            throw std::invalid_argument("run_batch: expected a dictionary per state");
+                        deps.push_back(restart_state(needed, nb::borrow<nb::dict>(state)));
+                    }
+                }
                 for (nb::handle p : prompts) {
-                    if (nb::isinstance<nb::str>(p)) {
+                    if (start_layer) {
+                        FloatIn a;
+                        if (!nb::try_cast(p, a))
+                            throw std::invalid_argument("run_batch: start_layer requires residual arrays");
+                        residuals.push_back(from_numpy(a));
+                    } else if (nb::isinstance<nb::str>(p)) {
                         const std::string text = nb::cast<std::string>(p);
                         nb::gil_scoped_release release;
                         toks.push_back(m.tokenize(text));
@@ -712,13 +745,23 @@ NB_MODULE(_tfi, mod) {
                 o.capture_rows = batch_rows(rows, "rows");
                 HookContext ctx{m};
                 if (names) o.capture = names_filter(ctx, names);
+                if (rows_by_name) {
+                    for (auto [key, value] : *rows_by_name) {
+                        auto& selection = o.rows_by_name[nb::cast<std::string>(key)];
+                        if (nb::isinstance<nb::str>(value))
+                            selection.rows = batch_rows(nb::cast<std::string>(value), "rows_by_name");
+                        else if (!nb::try_cast(value, selection.positions) ||
+                                 selection.positions.size() != prompts.size())
+                            throw std::invalid_argument("rows_by_name: give a row mode or one list per prompt");
+                    }
+                }
                 if (positions) o.positions = std::move(*positions);
                 o.max_rows = max_rows;
                 o.prefix = prefix;
                 if (prefix_of) {
                     o.prefix_of = std::move(*prefix_of);
                 } else if (prefix) {  // one prefix per prompt, in order
-                    if (prefix->size() != std::ssize(toks))
+                    if (prefix->size() != static_cast<int64_t>(prompts.size()))
                         throw std::invalid_argument("run_batch: prefix_of is needed unless prefix has one sequence per "
                                                     "prompt");
                     for (int64_t i = 0; i < prefix->size(); ++i) o.prefix_of.push_back(i);
@@ -732,11 +775,11 @@ NB_MODULE(_tfi, mod) {
                     if (h) o.hooks = &*h;
                 } else if (!hooks.is_none()) {
                     nb::list l = nb::cast<nb::list>(hooks);
-                    if (l.size() != toks.size())
+                    if (l.size() != prompts.size())
                         throw std::invalid_argument("run_batch: hooks: one dict per prompt (or one dict for all)");
-                    own.resize(toks.size());
-                    o.prompt_hooks.assign(toks.size(), nullptr);
-                    for (size_t i = 0; i < toks.size(); ++i) {
+                    own.resize(prompts.size());
+                    o.prompt_hooks.assign(prompts.size(), nullptr);
+                    for (size_t i = 0; i < prompts.size(); ++i) {
                         if (!l[i].is_none()) own[i] = python_hooks(ctx, nb::cast<nb::dict>(l[i]));
                         if (own[i]) o.prompt_hooks[i] = &*own[i];
                     }
@@ -744,7 +787,7 @@ NB_MODULE(_tfi, mod) {
                 BatchResult r;
                 {
                     nb::gil_scoped_release release;
-                    r = run_batch(m, toks, o);
+                    r = start_layer ? run_batch(m, *start_layer, residuals, o, deps) : run_batch(m, toks, o);
                 }
                 nb::list lg, acts;
                 for (Tensor& t : r.logits) lg.append(to_numpy(std::move(t)));
@@ -753,10 +796,13 @@ NB_MODULE(_tfi, mod) {
             },
             "prompts"_a, "logits"_a = "last", "names"_a = nb::none(), "rows"_a = "all", "positions"_a = nb::none(),
             "hooks"_a = nb::none(), "max_rows"_a = 0, "prefix"_a = nb::none(), "prefix_of"_a = nb::none(),
+            "start_layer"_a = nb::none(), "states"_a = nb::none(), "rows_by_name"_a = nb::none(),
             "Many prompts (token lists or strings) in as few passes as batching.max_rows allows, each in its own "
             "positions 0..: ([logits per prompt], [{hook name: activation} per prompt]). logits and rows choose the "
             "rows kept of the logits and of the activations of the hook points in names: 'all', 'last', 'positions' "
-            "(positions: one list per prompt, negative from the end) or 'none'. names=None captures nothing. "
+            "(positions: one list per prompt, negative from the end) or 'none'. rows_by_name also captures each "
+            "listed name with its own mode or per-prompt position lists. With start_layer, supply residual arrays "
+            "instead of tokens and, for models with additional restart_names, one cache per suffix in states. "
             "Ordinary captures follow shared hooks and precede per-prompt hooks. blocks.l.attn.hook_pattern "
             "keeps the selected queries' weights after masks, shaped (heads, rows, keys) including prefix keys. "
             "hooks: one dict, which "
@@ -802,31 +848,21 @@ NB_MODULE(_tfi, mod) {
         .def(
             "forward_from",
             [](const TransformerModel& m, int64_t layer, const FloatIn& resid, std::optional<nb::dict> state,
-               std::optional<nb::dict> hooks) {
+               std::optional<nb::dict> hooks, bool last_only) {
                 Tensor r = from_numpy(resid), logits;
                 HookContext ctx{m};
                 std::optional<Hooks> h = python_hooks(ctx, hooks, std::nullopt);
                 ActivationCache deps;
-                if (state) {
-                    const auto names = m.restart_names(layer);
-                    for (size_t i = 1; i < names.size(); ++i) {
-                        const auto key = nb::str(names[i].c_str());
-                        if (!state->contains(key)) continue;
-                        FloatIn a;
-                        if (!nb::try_cast((*state)[key], a))
-                            throw std::invalid_argument("forward_from: expected a float array for " + names[i]);
-                        deps[names[i]] = from_numpy(a);
-                    }
-                }
+                if (state) deps = restart_state(m.restart_names(layer), *state);
                 {
                     nb::gil_scoped_release release;
-                    logits = m.forward_from(layer, std::move(r), h ? &*h : nullptr, state ? &deps : nullptr);
+                    logits = m.forward_from(layer, std::move(r), h ? &*h : nullptr, state ? &deps : nullptr, last_only);
                 }
                 return to_numpy(std::move(logits));
             },
-            "layer"_a, "resid"_a, "state"_a = nb::none(), "hooks"_a = nb::none(),
+            "layer"_a, "resid"_a, "state"_a = nb::none(), "hooks"_a = nb::none(), "last_only"_a = false,
             "Run from resid (T, d_model) at layer. Supply the run_with_cache dictionary as state for per-layer "
-            "inputs and skipped shared K/V. Captures already include edits. Hooks run on the restored values.")
+            "inputs and skipped shared K/V. Hooks run on the restored values. last_only projects just the final row.")
         .def(
             "final_norm",
             [](const TransformerModel& m, const FloatIn& resid) {

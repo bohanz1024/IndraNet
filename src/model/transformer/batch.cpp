@@ -43,13 +43,13 @@ void check_prefixes(const KVBatch& batch, const std::vector<int64_t>& sources, i
 
 // Bound a capture-only pass by its last observation. External hooks may observe later rows,
 // reject an edit, or have side effects. Prefill and other writers never take this path.
-int64_t capture_stop(const TransformerModel& m, const BatchOptions& opt) {
-    if (opt.logits != BatchRows::none || !opt.capture || (opt.hooks && !opt.hooks->empty()) ||
+int64_t capture_stop(const TransformerModel& m, const BatchOptions& opt, const NameFilter& capture) {
+    if (opt.logits != BatchRows::none || !capture || (opt.hooks && !opt.hooks->empty()) ||
         std::ranges::any_of(opt.prompt_hooks, [](const Hooks* h) { return h && !h->empty(); }))
         return -1;
     int64_t stop = 0;
     for (const auto& name : m.hook_names()) {
-        if (!opt.capture(name)) continue;
+        if (!capture(name)) continue;
         const auto layer = detail::hook_layer(name);
         // A user observation need not encode its layer in its name.
         if (layer < 0 && name != "hook_embed" && name != "hook_pos_embed") return -1;
@@ -68,31 +68,30 @@ std::optional<std::vector<int64_t>> kept(BatchRows mode, int64_t n, const std::v
     return p;
 }
 
-std::vector<int64_t> plan(const TransformerModel& m, const std::vector<Tokens>& prompts, int64_t limit, bool all,
-                          KVBatch* prefill = nullptr) {
+std::vector<int64_t> prompt_lengths(std::span<const Tokens> prompts) {
     std::vector<int64_t> lengths;
     for (const Tokens& tokens : prompts) {
         if (tokens.empty()) throw std::invalid_argument(std::format("empty prompt {}", lengths.size()));
         lengths.push_back(std::ssize(tokens));
     }
-    auto starts = detail::plan_prompts(m, lengths, limit, all);
-    if (prefill) prefill->reserve(std::move(lengths));
-    return starts;
+    return lengths;
 }
 
-// Every token entry point uses the same active-segment order. The planner can take a slice
-// without copying token lists or manufacturing empty passes for the other sequences.
+// The planner takes a slice without copying inputs. A residual entry supplies
+// its own rows in configure. Only cached decoding admits inactive sequences.
 template <class Configure>
-std::vector<Segment> token_segments(const std::vector<Tokens>& prompts, int64_t first, int64_t last,
-                                    const std::vector<int64_t>* sources, const std::vector<const Hooks*>* own,
-                                    Configure configure) {
+std::vector<Segment> make_segments(std::span<const Tokens> prompts, int64_t first, int64_t last,
+                                   const std::vector<int64_t>* sources, const std::vector<const Hooks*>* own,
+                                   Configure configure) {
     std::vector<Segment> segments;
     segments.reserve(last - first);
     for (int64_t i = first; i < last; ++i) {
-        if (prompts[i].empty()) continue;
+        if (!prompts.empty() && prompts[i].empty()) continue;
         Segment& s = segments.emplace_back();
-        s.tokens = &prompts[i];
-        s.len = std::ssize(prompts[i]);
+        if (!prompts.empty()) {
+            s.tokens = &prompts[i];
+            s.len = std::ssize(prompts[i]);
+        }
         s.source = sources ? (*sources)[i] : i;
         if (own && !own->empty() && (*own)[i]) s.hooks.extend(*(*own)[i]);
         configure(s, i);
@@ -140,7 +139,7 @@ std::vector<Tensor> TransformerModel::forward_cached(const std::vector<Tokens>& 
     if (prefix_of) check_prefixes(kb, *prefix_of, n_in);
     check_hooks(*this, shared, per_sequence);
     std::vector<Tensor> out(n_in);
-    auto segments = token_segments(tokens, 0, n_in, prefix_of, per_sequence, [&](Segment& s, int64_t i) {
+    auto segments = make_segments(tokens, 0, n_in, prefix_of, per_sequence, [&](Segment& s, int64_t i) {
         s.result = &out[i];
         if (pick) s.pick = (*pick)[i];
         else if (last_only) s.pick = {s.len - 1};
@@ -154,34 +153,67 @@ std::vector<Tensor> TransformerModel::forward_cached(const std::vector<Tokens>& 
     return out;
 }
 
-BatchResult run_batch(const TransformerModel& m, const std::vector<Tokens>& prompts, const BatchOptions& opt) {
-    const int64_t n = std::ssize(prompts);
-    const bool want_positions = opt.logits == BatchRows::positions ||
-                                (opt.capture && opt.capture_rows == BatchRows::positions);
-    if (want_positions && std::ssize(opt.positions) != n)
+namespace {
+
+void check_positions(const std::vector<std::vector<int64_t>>& positions, const std::vector<int64_t>& lengths) {
+    if (positions.size() != lengths.size())
         throw std::invalid_argument(
-            std::format("run_batch: {} position lists for {} prompts", opt.positions.size(), prompts.size()));
-    for (int64_t i = 0; i < n; ++i) {
-        const int64_t T = std::ssize(prompts[static_cast<size_t>(i)]);
-        if (T == 0) throw std::invalid_argument(std::format("run_batch: prompt {} is empty", i));
-        if (want_positions)
-            for (int64_t q : opt.positions[static_cast<size_t>(i)])
-                if (q < -T || q >= T)
-                    throw std::invalid_argument(
-                        std::format("run_batch: position {} of prompt {}, which has {} tokens", q, i, T));
+            std::format("run_batch: {} position lists for {} prompts", positions.size(), lengths.size()));
+    for (size_t i = 0; i < lengths.size(); ++i)
+        for (int64_t q : positions[i])
+            if (q < -lengths[i] || q >= lengths[i])
+                throw std::invalid_argument(
+                    std::format("run_batch: position {} of prompt {}, which has {} tokens", q, i, lengths[i]));
+}
+
+BatchResult batch(const TransformerModel& m, const BatchOptions& opt, std::span<const Tokens> prompts,
+                  int64_t layer = 0, std::span<const Tensor> residuals = {},
+                  std::span<const ActivationCache> states = {}) {
+    auto lengths = prompt_lengths(prompts);
+    if (layer < 0 || layer > m.cfg().n_layers) throw std::out_of_range("run_batch: layer out of range");
+    if (!states.empty() && states.size() != residuals.size())
+        throw std::invalid_argument("run_batch: expected one state per residual");
+    for (size_t i = 0; i < residuals.size(); ++i) {
+        detail::check_restart(m, layer, residuals[i], states.empty() ? nullptr : &states[i]);
+        lengths.push_back(residuals[i].shape[0]);
     }
+    const int64_t n = std::ssize(lengths);
+    bool want_positions = opt.logits == BatchRows::positions ||
+                          (opt.capture && opt.capture_rows == BatchRows::positions);
+    NameFilter capture = opt.capture;
+    if (!opt.rows_by_name.empty()) {
+        const auto names = m.hook_names();
+        for (const auto& [name, selection] : opt.rows_by_name) {
+            if (std::ranges::find(names, name) == names.end())
+                throw std::invalid_argument("run_batch: no hook point named " + name);
+            if (selection.rows == BatchRows::positions) {
+                if (selection.positions.empty()) want_positions = true;
+                else check_positions(selection.positions, lengths);
+            } else if (!selection.positions.empty())
+                throw std::invalid_argument("run_batch: unexpected positions for " + name);
+        }
+        capture = [&opt](const std::string& name) {
+            auto it = opt.rows_by_name.find(name);
+            if (it != opt.rows_by_name.end())
+                return it->second.rows != BatchRows::none || !name.ends_with("hook_pattern");
+            return opt.capture && opt.capture(name) &&
+                   (opt.capture_rows != BatchRows::none || !name.ends_with("hook_pattern"));
+        };
+    }
+    if (want_positions) check_positions(opt.positions, lengths);
     if (!opt.prompt_hooks.empty() && std::ssize(opt.prompt_hooks) != n)
         throw std::invalid_argument(
             std::format("run_batch: {} prompts' hooks for {} prompts", opt.prompt_hooks.size(), prompts.size()));
     if (opt.prefix) check_prefixes(*opt.prefix, opt.prefix_of, n);
     else if (!opt.prefix_of.empty()) throw std::invalid_argument("run_batch: prefix_of without a prefix batch");
-    const auto starts = plan(m, prompts, opt.max_rows, opt.logits == BatchRows::all);
+    const auto starts = detail::plan_prompts(m, lengths, opt.max_rows, opt.logits == BatchRows::all);
     if (n) check_hooks(m, opt.hooks, &opt.prompt_hooks);
     bool patterns = false;
-    for (int64_t l = 0; opt.capture && opt.capture_rows != BatchRows::none && l < m.cfg().n_layers; ++l)
-        patterns = patterns || opt.capture(detail::layer_prefix(l) + "attn.hook_pattern");
+    if (capture && (opt.capture_rows != BatchRows::none || !opt.rows_by_name.empty()))
+        for (int64_t l = layer; !patterns && l < m.cfg().n_layers; ++l)
+            patterns = capture(detail::layer_prefix(l) + "attn.hook_pattern");
 
-    const int64_t stop = n ? capture_stop(m, opt) : -1;
+    const int64_t stop = n ? capture_stop(m, opt, capture) : -1;
     BatchResult out;
     out.logits.resize(n);
     out.activations.resize(n);
@@ -189,19 +221,31 @@ BatchResult run_batch(const TransformerModel& m, const std::vector<Tokens>& prom
         auto configure = [&](Segment& s, int64_t i) {
             s.result = &out.logits[i];
             const auto* given = want_positions ? &opt.positions[i] : nullptr;
+            if (!s.tokens) {
+                s.input = residuals[i].ptr();
+                s.layer = layer;
+                s.len = lengths[i];
+                if (opt.prefix) s.start = (*opt.prefix)[s.source].size();
+                if (!states.empty()) s.baseline = &states[i];
+                s.baseline_start = s.start;
+            }
             s.pick = kept(opt.logits, s.len, given);
-            if (opt.capture) {
-                s.capture_rows = kept(opt.capture_rows, s.len, given);
+            if (capture) {
+                if (opt.capture) s.capture_rows = kept(opt.capture_rows, s.len, given);
+                for (const auto& [name, choice] : opt.rows_by_name) {
+                    const auto* at = choice.positions.empty() ? given : &choice.positions[i];
+                    s.named_rows.emplace(name, kept(choice.rows, s.len, at));
+                }
                 s.captured = &out.activations[i];
             }
         };
-        auto segments = token_segments(prompts, starts[b - 1], starts[b], opt.prefix ? &opt.prefix_of : nullptr,
+        auto segments = make_segments(prompts, starts[b - 1], starts[b], opt.prefix ? &opt.prefix_of : nullptr,
                                        &opt.prompt_hooks, configure);
         Forward request{m, segments, Output::logits};
         request.kind = Forward::Kind::prompts;
         request.shared = opt.hooks;
         request.rows.stop = stop;
-        request.capture = opt.capture;
+        request.capture = capture;
         request.patterns = patterns;
         if (opt.prefix) request.use(*opt.prefix, StateUpdate::discard);
         request.run();
@@ -209,11 +253,24 @@ BatchResult run_batch(const TransformerModel& m, const std::vector<Tokens>& prom
     return out;
 }
 
+}  // namespace
+
+BatchResult run_batch(const TransformerModel& m, const std::vector<Tokens>& prompts, const BatchOptions& opt) {
+    return batch(m, opt, prompts);
+}
+
+BatchResult run_batch(const TransformerModel& m, int64_t layer, const std::vector<Tensor>& residuals,
+                      const BatchOptions& opt, const std::vector<ActivationCache>& states) {
+    return batch(m, opt, {}, layer, residuals, states);
+}
+
 KVBatch prefill(const TransformerModel& m, const std::vector<Tokens>& prompts, int64_t max_rows) {
     KVBatch kb(std::ssize(prompts));
-    const auto starts = plan(m, prompts, max_rows, false, &kb);
+    auto lengths = prompt_lengths(prompts);
+    const auto starts = detail::plan_prompts(m, lengths, max_rows, false);
+    kb.reserve(std::move(lengths));
     for (size_t b = 1; b < starts.size(); ++b) {
-        auto segments = token_segments(prompts, starts[b - 1], starts[b], nullptr, nullptr,
+        auto segments = make_segments(prompts, starts[b - 1], starts[b], nullptr, nullptr,
                                        [](Segment& s, int64_t) { s.pick.emplace(); });  // no logits
         Forward request{m, segments, Output::logits};
         request.kind = Forward::Kind::prompts;

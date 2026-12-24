@@ -89,6 +89,25 @@ maps required tensor names to shapes. Indices refer to the `values` array.
 Version 1 covers the [decoder operations supported by TFI](architecture.md#transformer-programs).
 Sparse autoencoders, transcoders and probes keep their own safetensors loaders.
 
+## MDL program files
+
+A [custom model](mdl.md) uses `format: "tfi.program"` and `version: 2`.
+The `values` array is ordered by dependency. Each element has `op`, `inputs`
+(earlier indices), `shape`, `dtype`, `name` and `attrs`. Negative shape
+dimensions identify symbols. A repeated symbol binds to one size per call.
+Only integer inputs use `i64`. Other values use `f32`, including the logical
+types of weights stored in half precision. The parameter names and static
+shapes must match the supplied weights exactly.
+
+`outputs` and `state` map result names to indices. The latter names match
+the incoming state slots. A `scan` has a `body`. A `cond` has `then` and
+`else` subgraphs. Each region uses ordered inputs and returns one tensor.
+The optional `schedule` records per-value `last_use`, `groups` and `kernels`.
+A last use equal to the value count retains the result for return. A group
+is either `-1` or the first index of adjacent projections of the same input.
+The compiler and model both verify these fields. The native loader selects
+a legal schedule when the graph omits one.
+
 ## Converting Hugging Face checkpoints
 
 Check the converter's [supported model types](../python/indranet_hf/README.md#supported-models)

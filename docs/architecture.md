@@ -5,7 +5,7 @@
 The `tfi` library has seven layers. The [CLI](../tools/indra.cpp) and
 [Python bindings](../python/tfi/_tfi.cpp) call the public API in `include/tfi/`.
 The optional [offline compiler](../compiler/) is a separate executable. It
-uses the model layer's graph representation and writes a [transformer program](#transformer-programs).
+writes [decoder programs](#transformer-programs) and [MDL graphs](#model-description-language).
 The library can load and run that program without linking LLVM or MLIR.
 
 ## Layers
@@ -16,7 +16,7 @@ The library can load and run that program without linking LLVM or MLIR.
 | text | `src/text/` | UTF-8, Unicode tables, the split-pattern regex, tokenizers | support |
 | core | `src/core/` | tensors, the float32 matrix multiply and symmetric eigen-decomposition (`gemm.h`), the memory kept for captures (`buffers.h`), weights (fp32 and fp16, memory mapping), configs, safetensors files | support |
 | backend | `src/backend/` | GPU interface (`backend.h`), shared operations (`backend.cpp`), Metal implementation (`metal/`), chunked GPU work, device selection (`device.cpp`) | core, support |
-| model | `src/model/` | Transformer graphs, program binding, inference and gradients (`transformer/`), sparse autoencoders and transcoders (`sparse/`), linear probes (`probe/`) | backend, core, text, support |
+| model | `src/model/` | Transformer graphs, program binding, inference and gradients (`transformer/`), general tensor programs (`graph/`), sparse autoencoders and transcoders (`sparse/`), linear probes (`probe/`) | backend, core, text, support |
 | analysis | `src/analysis/` | logit lens, Jacobian lens (`jlens.cpp`), DLA, patching, attribution and mixed patching, ablation, circuits | model and below |
 | generation | `src/generation/` | sampling, `generate`, speculative decoding, the prompt-cache runtime | analysis and below |
 
@@ -31,6 +31,9 @@ paths are never part of the public API.
 - [TransformerModel](../include/tfi/transformer.h) consumes tokens or residual rows.
   [transformer/](../src/model/transformer/) owns the blocks and hooks, row execution,
   KV storage, batch planning, placement, gradients and GPU lowering.
+- [GraphModel](../include/tfi/graph.h) accepts named tensors and explicit state.
+  [graph/](../src/model/graph/) checks the program, binds parameters and
+  executes its forward and reverse passes.
 - [SparseModel](../include/tfi/sparse.h) consumes activation rows.
   [sparse/](../src/model/sparse/) loads a trained SAE or transcoder. Its
   [execution code](../src/model/sparse/execution.cpp) uses the core CPU products
@@ -47,7 +50,9 @@ paths are never part of the public API.
 
 Each model directory owns its loader and execution code. Sparse and Probe
 each choose a device and batch size, then call the core CPU operations or
-the GPU backend directly. All three models use the core safetensors API.
+the GPU backend directly. All four models use the core safetensors API.
+The decoder and general graph use [the same weight loader](../src/model/loading.cpp)
+for mapped matrices, FP16 conversion and FP32 overflow handling.
 
 On the training side, [activation capture](../python/indranet/_activations.py)
 selects token rows and batches them for both learners.
@@ -108,6 +113,49 @@ CMake picks up `.cpp` files in a layer's directory and one directory below it.
 It rejects sources at those depths outside the registered layers.
 `CMakeLists.txt` lists Objective-C++ sources such as `src/backend/metal/metal.mm` explicitly.
 
+## Model Description Language
+
+[MDL](mdl.md) is a Python frontend. A definition captures tensor operations
+as typed values. Python helpers and static loops expand during definition.
+Each value refers to earlier results by index. Parameters, call inputs and
+incoming state are separate sources. A pair of result maps identifies
+outputs and state updates. A branch or scan has nested graphs with explicit
+arguments. There are no Python callbacks in the saved program.
+
+```text
+mdl.decoder(checkpoint) → v1 decoder → optional MLIR schedule → TransformerModel
+@mdl.model              → v2 graph   → optional MLIR schedule → GraphModel
+
+GraphModel.forward(inputs, state, hooks)
+  → bind dimensions → run operations and selected regions → outputs, next state
+GraphModel.gradients(inputs, seeds, state, hooks)
+  → record the forward pass → reverse executed regions → named gradients
+```
+
+The [verifier](../src/model/graph/program.cpp) checks types, dominance,
+symbolic shape equations, regions and state before binding. The same code
+validates saved schedules for the runtime and the offline tool. Both program
+versions use the [MLIR passes](../compiler/lowering.cpp) for lifetimes,
+projection groups and gated products. Version 2 makes weight operands explicit
+and schedules each region separately. Mathematics stays in the portable graph.
+MLIR sees tensor dependencies and scheduling attributes. It never chooses
+the sites to capture, interventions or a device.
+
+The [execution frame](../src/model/graph/execution.cpp) belongs to one call.
+It resolves concrete sizes, retains designated outputs and frees intermediates
+at last use. A named activation remains observable even if a fused kernel can
+skip storing it. An edit or capture there requests separate evaluation. A
+[reverse pass](../src/model/graph/grad.cpp) retains the activations and region
+frames it needs, so it never reruns an edit. The graph can send bound linear
+projections to Metal. Remaining graph operations use CPU tensor math. It
+shares the decoder's normalization, activations, rotation and their derivatives.
+
+The `TransformerModel` path below retains decoder-specific scheduling,
+resident GPU execution, generation and optimized analysis. Use it for
+supported checkpoints. A general graph can implement different attention,
+recurrence or readout equations using the [available operations](mdl.md#operations).
+There is no automatic conversion from an arbitrary graph to the decoder schedule.
+
 ## Transformer programs
 
 The CPU block and Metal recorder share one schedule for normalization,
@@ -148,7 +196,7 @@ checkpoint. Only the compiler target links MLIR.
 
 ### From program to execution
 
-The model layer accepts the existing decoder topology. The [verifier](../src/model/transformer/program.cpp)
+`TransformerModel` accepts the version 1 decoder topology. The [verifier](../src/model/transformer/program.cpp)
 checks the resolved configuration, typed graph, weight shapes, entry points,
 K/V outputs, lifetimes and legal kernel choices before binding. A checkpoint
 with different weight values can use the same program if its schema matches.

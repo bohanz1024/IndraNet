@@ -63,6 +63,7 @@ export_model(model, "tiny.safetensors")
 Ordinary `TransformerModel.load` calls build a program in memory. To inspect
 the compiler's choices or reuse a saved program across runs, build
 `tfi_compile` and use `load_program`. Both loaders return the same model type.
+To compile a [model defined in MDL](mdl.md), pass `--graph model.json`.
 Only the offline tool needs LLVM and MLIR. The default build leaves
 `TFI_BUILD_COMPILER` off.
 
@@ -130,6 +131,22 @@ np.testing.assert_allclose(m.forward(tokens, last_only=True), base, rtol=1e-4, a
 For FP16 weights, pass `fp16=True` in Python or `tfi::WeightFormat::fp16` as
 the third argument in C++. The [benchmark](../tools/bench/README.md#compare-the-two-loaders)
 accepts `--program tiny.tfi`. The `indra` CLI always loads the checkpoint directly.
+
+### Custom tensor graphs
+
+Use [MDL](mdl.md) to describe a graph with symbolic shapes, explicit state,
+branches and scans. Save the program in Python, then load it in either
+language with `GraphModel`. The optional compiler also accepts a version 1
+decoder graph from `mdl.decoder(checkpoint)`.
+
+```bash
+build/compiler/tfi_compile weights.safetensors --graph model.json -o model.tfi
+```
+
+The compiler checks both the input graph and the resulting schedule. Parameter
+names and shapes must match the checkpoint. For a general graph, the caller
+passes tensors and state to `forward`, and supplies output seeds to `gradients`.
+See the [recurrent example](mdl.md#a-recurrent-model).
 
 ## C++ API
 
@@ -215,6 +232,7 @@ With `make install` and `pkg-config` installed, compile directly with
 | Header | API |
 |---|---|
 | [transformer.h](../include/tfi/transformer.h) | `TransformerModel::load`, [`load_program`](#optional-offline-compiler), `forward`, `forward_from`, `run_with_cache`, `run_with_gradients`, hooks and KV caches |
+| [graph.h](../include/tfi/graph.h) | `GraphModel::load`, `from_json`, `forward`, `gradients`, `hook_names`, `verify_graph_program` |
 | [batch.h](../include/tfi/batch.h) | `BatchOptions`, `BatchRows`, `run_batch` and `prefill` |
 | [analysis.h](../include/tfi/analysis.h) | Lenses, attribution, patching, head scores, ablation and weight analysis |
 | [jlens.h](../include/tfi/jlens.h) | `JacobianLens`, fit and merge operations and token vectors |

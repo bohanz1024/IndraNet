@@ -124,7 +124,7 @@ ctest --test-dir build-cmake --output-on-failure
 ctest --test-dir build-cmake -R unit_gpu
 ```
 
-### Transformer program checks
+### Model program checks
 
 The [C++ tests](../tests/unit/program.cpp) run without MLIR. They reject
 invalid programs, load a legal alternative schedule, check capture and edit
@@ -136,7 +136,7 @@ and run the [Python integration tests](../python/tests/test_tfi.py).
 
 ```bash
 TFI_COMPILER="$PWD/build/compiler/tfi_compile" \
-    python -m pytest -q python/tests/test_tfi.py -k offline_program
+    python -m pytest -q python/tests/test_tfi.py python/tests/test_mdl.py -k "offline_program or mdl"
 ```
 
 These tests inspect the rewritten MLIR, compare both loaders for FP32 and
@@ -146,6 +146,13 @@ over its input. Set `TFI_COMPILER` to the executable you want to test.
 If the variable is unset, pytest looks in `build/compiler/` and skips these
 cases when the tool is absent. The default CI builds exercise the runtime
 without building the optional compiler.
+
+The [MDL tests](../python/tests/test_mdl.py) compare an explicit-state decoder
+with `TransformerModel` and PyTorch, including attention captures, KV prefixes,
+gradients and tied weights. A recurrent graph tests branch selection, scan
+gradients and edits at fused boundaries. [Native tests](../tests/unit/graph.cpp)
+exercise invalid schedules, separate execution, hooks and FP16 recovery.
+Run just those cases with `make test FILTER="MDL graph"`.
 
 ## CI and releases
 

@@ -25,9 +25,6 @@ struct CaptureRows;
 struct DecoderInputs;
 // A restart may need token-dependent side inputs or a skipped K/V producer.
 bool needs_resume_state(const TransformerModel& m);
-// Composite adjoints without a resident Metal implementation use the
-// native VJP kernels. Their forward passes still follow ordinary placement.
-bool cpu_vjp(const TransformerModel& m);
 class Gpu;     // backend/backend.h
 struct GpuKV;  // model/transformer/kv.h: a KVCache's copy on the GPU
 

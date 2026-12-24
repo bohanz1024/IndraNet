@@ -18,8 +18,54 @@ def branched():
     return mdl.linear(x, table)
 
 
+@mdl.model
+def retry_inputs():
+    table = mdl.parameter("embed.weight", (50, 8))
+    x = mdl.embedding(mdl.input("tokens", ("rows",), "i64"), table)
+    h = x + mdl.parameter("offset", (8,))
+    # At eight tokens the mean would fit in the parameter's slot.
+    y = h + mdl.reshape(mdl.mean(h), ("rows", 1))
+    z = mdl.linear(y * 1.e6, mdl.parameter("projection", (8, 8)))
+    return mdl.linear(mdl.block(x + z * 1.e-6), table)
+
+
+@mdl.model
+def mixed_attention():
+    from indranet_compiler.decoder import attention
+    tokens = mdl.input("tokens", ("rows",), "i64")
+    positions = mdl.input("positions", ("rows",), "i64")
+    table = mdl.parameter("embed.weight", (50, 8))
+    x = mdl.embedding(tokens, table)
+    updates = {}
+    for i in range(2):
+        site = f"blocks.{i}.attn."
+        def split(t):
+            return mdl.transpose(mdl.reshape(t, ("rows", 2, 4)), (1, 0, 2))
+        def append(y, key):
+            name = site + key
+            updates[name] = mdl.concat(mdl.state(name, (2, "past", 4)), y, axis=1)
+            return updates[name]
+        q = mdl.rope(split(x), positions).named(site + "hook_q")
+        k = append(mdl.rope(split(x * 0.75), positions), "k")
+        v = append(split(mdl.activate(x, "sigmoid")), "v")
+        if i == 0:
+            # Extra elementwise score transform prevents contraction.
+            scores = mdl.activate(q @ mdl.transpose(k, (0, 2, 1)), "tanh")
+            p = mdl.softmax(mdl.causal_mask(scores, window=3))
+            z = mdl.reshape(mdl.transpose(p @ v, (1, 0, 2)), ("rows", 8))
+        else:
+            z = attention(q, k, v, site=site, scale=0.5)
+        h = mdl.softcap(x + z, 2).named(f"blocks.{i}.branch")
+        x = mdl.block(x + mdl.normalize(h * h))
+    return {"logits": mdl.linear(x, table)}, updates
+
+
 if __name__ == "__main__":
-    if sys.argv[1] == "branched":
+    if sys.argv[1] == "retry_inputs":
+        definition = retry_inputs()
+    elif sys.argv[1] == "mixed_attention":
+        definition = mixed_attention()
+    elif sys.argv[1] == "branched":
         definition = branched()
     elif sys.argv[1] == "shared":
         # Import only the pure MDL definition, without the NumPy converter.

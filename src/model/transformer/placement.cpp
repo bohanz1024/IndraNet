@@ -98,6 +98,7 @@ Gpu* gpu_for_work(const TransformerModel& m, double work) {
 
 Gpu* single_pass_gpu(const TransformerModel& m, int64_t layer, int64_t T) {
     if (!may_use_gpu()) return nullptr;
+    if (gpu_only() && Executable::get(m).tensor_layers) return m.gpu();
     // placement.gpu_start: a large model's passes are judged as if the GPU had started, which their first such pass
     // then does.
     const bool started =
@@ -108,8 +109,7 @@ Gpu* single_pass_gpu(const TransformerModel& m, int64_t layer, int64_t T) {
 }
 
 Gpu* cached_pass_gpu(const TransformerModel& m, int64_t rows, bool fresh) {
-    if (!g_gpu_resident.load() || !may_use_gpu() || Executable::get(m).composed || !gpu_attention_fits(m, 0))
-        return nullptr;
+    if (!g_gpu_resident.load() || !may_use_gpu() || !gpu_attention_fits(m, 0)) return nullptr;
     if (fresh) return single_pass_gpu(m, 0, rows);
     if (gpu_only() || rows >= gpu_rows(m, fp16_passes(m)) || block_weights(m) >= knob(Knob::decode_weights))
         return m.gpu();
@@ -118,7 +118,7 @@ Gpu* cached_pass_gpu(const TransformerModel& m, int64_t rows, bool fresh) {
 
 bool gpu_attention_fits(const TransformerModel& m, int64_t layer) {
     for (int64_t l = layer; l < m.cfg().n_layers; ++l)
-        if (m.layer_cfg(l).head_dim() > Gpu::kMaxHeadDim) return false;
+        if (const auto& b = block_program(m, l); b.has_attention() && b.width > Gpu::kMaxHeadDim) return false;
     return true;
 }
 
@@ -134,39 +134,53 @@ bool unembed_on_gpu(const TransformerModel& m, const RowBatch* batch, const Tens
 }
 
 // A single pass (batch.whole) comes here only if single_pass_on_gpu chose the GPU for it.
-bool blocks_on_gpu(const TransformerModel& m, const RowBatch& batch, int64_t R, int64_t layer) {
-    if (!g_gpu_resident.load() || !batch.gpu || Executable::get(m).composed) return false;
-    // A live host cache (e.g. rectangular pattern callbacks) must stay on the CPU.
-    if (needs_resume_state(m) && (!batch.state.host.empty() || !gpu_attention_fits(m, layer))) return false;
+bool blocks_on_gpu(const TransformerModel& m, const RowBatch& batch, int64_t R, int64_t) {
+    if (!g_gpu_resident.load() || !batch.gpu) return false;
+    // A CPU pullback needs the host tape, including unnamed operands.
+    if (batch.tape && !batch.tape->empty()) return false;
     return batch.whole || batch.fused || R >= gpu_rows(m, batch.fp16);
 }
 
-// The CPU's attention is faster only while it overlaps the GPU's work on other batches; a single pass has none to
-// overlap, so its attention runs on the GPU too, if the kernels take every layer's head size (GPU-only mode has no
-// CPU to fall back on: the GPU says why it can't). So does a pass reading a KV cache on the GPU (forward_cached
-// checks the head sizes).
-bool batch_attention_on_gpu(const TransformerModel& m, const RowBatch& batch, int64_t layer) {
-    return gpu_only() || batch.fused ||
-           ((g_gpu_attention.load() || batch.whole || needs_resume_state(m)) && gpu_attention_fits(m, layer));
+// A live host continuation needs rectangular attention (and possibly half
+// prefixes). Only that region runs on the host. Its adjoining projections,
+// residual and pointwise steps can still be resident.
+bool attention_on_gpu(const TransformerModel& m, const RowBatch& batch, int64_t layer) {
+    const auto& b = block_program(m, layer);
+    if (!b.has_attention()) return true;
+    if (!batch.state.host.empty() && (batch.cached || !batch.state.sources.empty())) return false;
+    if (gpu_only() || batch.fused) return true;
+    return b.width <= Gpu::kMaxHeadDim && (g_gpu_attention.load() || batch.whole || needs_resume_state(m));
 }
 
-bool gradient_attention_on_gpu(const TransformerModel& m, Gpu& gpu) {
-    bool accelerated = g_attn_tiled.load();
-    for (int64_t l = 0; accelerated && l < m.cfg().n_layers; ++l)
-        accelerated = gpu_attention_backward_accelerated(gpu, m.layer_cfg(l).head_dim());
-    return gpu_only() || ((g_gpu_attention.load() || accelerated) && gpu_attention_fits(m, 0));
+// Device-cache placement and a single fused submission need every active
+// attention region to qualify. A split pass asks the same question per layer.
+bool batch_attention_on_gpu(const TransformerModel& m, const RowBatch& batch, int64_t layer) {
+    const auto stop = batch.stop < 0 ? m.cfg().n_layers : batch.stop;
+    for (int64_t l = layer; l < stop; ++l)
+        if (!attention_on_gpu(m, batch, l)) return false;
+    return true;
+}
+
+bool gradient_attention_on_gpu(const TransformerModel& m, Gpu& gpu, int64_t layer) {
+    const auto& b = block_program(m, layer);
+    if (!b.has_attention() || gpu_only()) return true;
+    if (b.width > Gpu::kMaxHeadDim) return false;
+    return g_gpu_attention.load() || b.shared || b.source != layer || b.pairs || !b.value_norm.empty() ||
+           !b.tensors.empty() || !b.side_input.empty() ||
+           (g_attn_tiled.load() && gpu_attention_backward_accelerated(gpu, b.width));
 }
 
 bool gradients_go_to_gpu(const TransformerModel& m, int64_t T) { return T > 0 && single_pass_gpu(m, 0, T) != nullptr; }
 
 bool gradient_runs_use_gpu(const TransformerModel& m, int64_t rows) {
-    if (!may_use_gpu() || cpu_vjp(m)) return false;
+    if (!may_use_gpu()) return false;
     if (m.has_gpu()) return rows >= gpu_rows(m, false);
     return 3.0 * static_cast<double>(rows * m.cfg().n_layers) * block_weights_per_layer(m) >= gpu_min_work();
 }
 
 Gpu* pull_back_gpu(const TransformerModel& m, int64_t rows) {
-    if (cpu_vjp(m) || rows < gpu_rows(m, false) || (!gpu_only() && !gpu_attention_fits(m, 0))) return nullptr;
+    if (rows < gpu_rows(m, false) || (!gpu_only() && !gpu_attention_fits(m, 0))) return nullptr;
+    if (gpu_only() && Executable::get(m).tensor_layers && may_use_gpu()) return m.gpu();
     return gpu_for_work(m, static_cast<double>(rows) * block_weights(m));
 }
 

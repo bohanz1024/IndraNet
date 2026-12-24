@@ -204,7 +204,9 @@ int main(int argc, char** argv) {
             run("gpu", "circuits on the GPU = CPU, chunked, retried, falling back: " + name,
                 [&] { test_gpu_circuits(random_model(cfg, 46)); });
         run("gpu", "direct and joint edge effects with shared K/V", test_gpu_edges);
+        run("gpu", "program-driven GPU regions, state and gradients", test_gpu_program);
         run("gpu", "GPU block operations", test_gpu_seq);
+        run("gpu", "GPU tensor instructions and their gradients", test_gpu_tensors);
         for (const auto& [name, cfg] : gpu_block_configs())
             run("gpu", "GPU-resident batched passes = per-layer and plain: " + name,
                 [&] { test_gpu_resident(random_model(cfg, 43)); });

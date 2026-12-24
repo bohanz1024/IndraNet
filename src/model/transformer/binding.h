@@ -37,7 +37,10 @@ struct BlockProgram {
     // Only composed blocks need variable-arity operands. Number the incoming
     // residual zero and the remaining tensors in their block-local SSA order.
     std::vector<ProgramValue> tensors;
+    // The boundary of a contracted attention operation, if present. A
+    // primitive block with no such boundary records its steps in one range.
     size_t attention = 0, mlp_begin = 0, mlp_end = 0;
+    bool has_attention() const { return attention < steps.size(); }
     int result = 0;
 };
 
@@ -53,6 +56,7 @@ struct BlockVjp {
     static constexpr int slots = 10;  // residual, four boundaries per branch, side
     int64_t layer = 0, kv = -1, side_offset = -1;
     std::vector<Pullback> steps;
+    std::vector<Adjoint> tensors;  // local reads and destinations in reverse schedule order
     int residual = -1;
     size_t attention = 0;
 };
@@ -60,11 +64,13 @@ struct BlockVjp {
 struct Executable {
     std::vector<BlockProgram> blocks;
     std::vector<BlockVjp> reverse;
+    std::map<int64_t, Tensor> scales;  // unit scales for unweighted tensor normalization
     std::set<std::string> saves;
     std::vector<std::string> hooks;
     std::string embedding, unembedding;
     int64_t side = 0;
-    bool shared_kv = false, cpu_vjp = false, composed = false;
+    bool shared_kv = false;
+    size_t tensor_layers = 0;  // number of variable-sized tapes needed in a recorded pass
     bool scale = false, position = false, learned = false, final_norm = false;
     static const Executable& get(const TransformerModel& m) { return *m.program_; }
 };

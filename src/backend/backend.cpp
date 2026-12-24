@@ -121,9 +121,21 @@ void Gpu::Seq::glu(int gate, int up, int64_t n, GpuAct act) { ops_.push_back(Glu
 
 void Gpu::Seq::add(int a, int b, int out, int64_t n) { ops_.push_back(Add{a, b, out, n}); }
 
+static void check_copy_range(int64_t n, int64_t x_offset, int64_t y_offset) {
+    if (n < 0 || x_offset < 0 || y_offset < 0 || x_offset > INT64_MAX - n || y_offset > INT64_MAX - n)
+        throw std::invalid_argument("Gpu::Seq: invalid copy range");
+}
+
 void Gpu::Seq::copy(int x, int y, int64_t n, int64_t x_offset, int64_t y_offset) {
-    if (x_offset < 0 || y_offset < 0) throw std::invalid_argument("Gpu::Seq: negative copy offset");
+    check_copy_range(n, x_offset, y_offset);
     ops_.push_back(Copy{x, y, n, x_offset, y_offset});
+}
+
+void Gpu::Seq::widen(int src, int dst, int64_t n, int64_t src_offset, int64_t dst_offset) {
+    if (src == dst) throw std::invalid_argument("Gpu::Seq: cannot widen in place");
+    check_copy_range(n, src_offset, dst_offset);
+    if (n > UINT32_MAX) throw std::invalid_argument("Gpu::Seq: too many half elements");
+    ops_.push_back(Copy{src, dst, n, src_offset, dst_offset, true});
 }
 
 void Gpu::Seq::gather(int x, int y, int64_t rows, int64_t width, std::span<const int64_t> indices) {
@@ -310,6 +322,7 @@ std::vector<int> Gpu::Seq::reads(const Op& op) {
             [](const S::GluBwd& o) { return slots_of({o.dpost, o.pre, o.up}); },
             [](const S::Add& o) { return slots_of({o.a, o.b}); },
             [](const S::Copy& o) { return slots_of({o.x}); },
+            [](const S::TensorStep& o) { return slots_of({o.x, o.y, o.dy}); },
             [](const S::Gather& o) { return slots_of({o.x}); },
             [](const S::Edit& o) { return slots_of({o.x}); },
             [](const S::Project& o) { return slots_of({o.x}); },
@@ -348,6 +361,7 @@ std::vector<int> Gpu::Seq::writes(const Op& op) {
                           [](const S::GluBwd& o) { return slots_of({o.dpre, o.dup}); },
                           [](const S::Add& o) { return slots_of({o.out}); },
                           [](const S::Copy& o) { return slots_of({o.y}); },
+                          [](const S::TensorStep& o) { return slots_of({o.dst}); },
                           [](const S::Gather& o) { return slots_of({o.y}); },
                           [](const S::Edit& o) { return slots_of({o.x}); },
                           [](const S::Project& o) { return slots_of({o.x}); },

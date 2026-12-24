@@ -11,6 +11,7 @@
 #include <memory>
 #include <span>
 #include <stdexcept>
+#include <string>
 #include <variant>
 #include <vector>
 
@@ -24,6 +25,15 @@ namespace detail {
 
 // Activations of Gpu::Seq, the same functions as detail::activate_.
 enum class GpuAct : int32_t { Relu, Gelu, GeluTanh, Silu, Tanh, Relu2 };
+
+// Contiguous row-major operands. The model resolves dynamic dimensions before recording.
+struct TensorKernel {
+    static constexpr size_t max_rank = 8;
+    std::string op;
+    Shape x, y, out, axes;
+    int64_t axis = 0, start = 0;
+    float number = 0;
+};
 
 class Gpu {
   public:
@@ -125,6 +135,11 @@ class Gpu::Seq {
     void add(int a, int b, int out, int64_t n);         // out = a + b; out may be a or b
     void copy(int x, int y, int64_t n, int64_t x_offset = 0,
               int64_t y_offset = 0);  // y[y_offset..][0, n) = x[x_offset..][0, n)
+    // As copy, reading fp16 values. The source offset is in halves, the destination offset in floats.
+    void widen(int src, int dst, int64_t n, int64_t src_offset = 0, int64_t dst_offset = 0);
+    // dy >= 0 computes one operand's gradient. For softmax, softcap and sigmoid, x then
+    // holds the unedited forward output. An insert leaves the rest of dst untouched.
+    void tensor(const TensorKernel& kernel, int x, int y, int dst, int dy = -1, int arg = 0);
     // Copy selected rows of x (rows, width) into y in order, including repeats.
     void gather(int x, int y, int64_t rows, int64_t width, std::span<const int64_t> indices);
     // An edit of x (rows, width) in place: in each row listed (every row when rows_listed is empty), values
@@ -318,6 +333,37 @@ class Gpu::Seq {
     struct Copy {  // y[y_offset..][0, n) = x[x_offset..][0, n)
         int x, y;
         int64_t n, x_offset, y_offset;
+        bool widen = false;
+    };
+    struct TensorStep {
+        enum Code : uint32_t {
+            Add,
+            Sub,
+            Mul,
+            Div,
+            Scale,
+            Softcap,
+            Sigmoid,
+            Transpose,
+            Slice,
+            Insert,
+            Mask,
+            Sum,
+            Mean,
+            Softmax,
+            Matmul
+        };
+        struct Layout {
+            Code op;
+            uint32_t grad, rank, repeats;  // grad: 0 forward, 1 dx, 2 dy
+            uint32_t inner, width, start;
+            float number;
+            // Strides over broadcast dimensions, or over batches for a matrix product.
+            uint32_t dims[TensorKernel::max_rank], xs[TensorKernel::max_rank], ys[TensorKernel::max_rank];
+        } layout;
+        int x, y, dst, dy;
+        uint32_t nx, ny, count;
+        uint32_t output_size() const { return layout.grad == 0 ? count : layout.grad == 1 ? nx : ny; }
     };
     struct Gather {
         int x, y;
@@ -398,7 +444,7 @@ class Gpu::Seq {
     };
     using Op = std::variant<Linear, LinearT, Norm, NormBwd, Act, Glu, ActBwd, GluBwd, Add, Copy, Gather, Edit, Project,
                             KvAppend, RoundHalf, SegSum, Rope, Attention, AttentionMask, AttentionRows, AttentionBwd,
-                            Pattern, Apply, DPattern, PatternBwd>;
+                            Pattern, Apply, DPattern, PatternBwd, TensorStep>;
     // The slots an operation reads and those it writes (an in-place one's in both), for backends' scheduling.
     static std::vector<int> reads(const Op& op);
     static std::vector<int> writes(const Op& op);

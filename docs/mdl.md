@@ -160,9 +160,11 @@ shared K/V paths, or a new primitive needs additional implementation.
 The [Gemma definition](../python/indranet_hf/gemma4.py) uses specialized
 regions for per-layer token inputs and shared K/V.
 
-Programs with individual tensor instructions use host scheduling and
-CPU backward. Eligible matrix projections can still run on Metal. Fully
-recognized decoders retain the existing resident Metal optimizations.
+Both CPU and Metal execute individual tensor instructions and their
+activation derivatives. The same program can mix these operations with
+fused regions. An operation beyond the Metal indexing limits (eight
+axes or signed 32-bit element counts) runs on the host, then recording
+resumes. Recognized regions keep the existing optimized kernels.
 
 ## Observe and intervene
 
@@ -199,6 +201,6 @@ keys = kv.keys(source)
 K/V edits belong at the producer. Its readers observe the edited values.
 For FP16 models the cache rounds K/V to half precision. Compare split
 decoding with a single cached pass to keep storage precision fixed.
-Metal supports the forward pass. The reverse pass for shared K/V,
-proportional rotation, unscaled value normalization or per-layer inputs
-currently runs on the CPU.
+CPU and Metal support the forward and reverse passes for shared K/V,
+proportional rotation, unscaled value normalization and per-layer inputs.
+All readers contribute to the gradient at the producer's K/V hooks.

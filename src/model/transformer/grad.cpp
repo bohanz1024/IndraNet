@@ -377,13 +377,14 @@ struct Backward {
         add_(g, linear_backward(dx, w));
     }
 
-    void tensor(const detail::BlockProgram& code, int id, Tensor* slots) const {
+    void tensor(const detail::BlockProgram& code, const detail::Adjoint& rule, Tensor* slots) const {
+        const int id = rule.id;
         using namespace detail::names;
         const auto& v = code.tensors[id];
         Tensor dy = std::move(slots[id]);
         if (!v.port.empty()) report(v.port, dy);
         auto contribute = [&](size_t i, Tensor dx) {
-            auto& dst = slots[v.inputs[i]];
+            auto& dst = slots[rule.targets[i]];
             if (dst.empty()) dst = std::move(dx);
             else add_(dst, dx);
         };
@@ -405,7 +406,7 @@ struct Backward {
             contribute(2, std::move(g.v));
         } else {
             std::vector<const Tensor*> args;
-            for (auto src : v.inputs) args.push_back(&tape[code.layer][src]);
+            for (auto src : rule.reads) args.push_back(&tape[code.layer][src]);
             auto dx = detail::differentiate(v.tensor, args, dy, m, v.weights);
             for (size_t i = 0; i < dx.size(); ++i) contribute(i, std::move(dx[i]));
         }
@@ -429,7 +430,7 @@ struct Backward {
                 case Pullback::mlp: g = mlp(block.layer, g); break;
                 case Pullback::attention: g = attention(block, g); break;
                 case Pullback::side: side_branch(block, g); break;
-                case Pullback::tensor: tensor(code, step.src, slots); continue;
+                case Pullback::tensor: tensor(code, block.tensors[step.input], slots); continue;
             }
             auto& dst = slots[step.dst];
             if (dst.empty()) dst = std::move(g);
@@ -457,7 +458,7 @@ Tensor detail::gradient_pass(const TransformerModel& m, const Tokens& tokens,
         return logits;
     ActivationCache cache;
     const auto& program = Executable::get(m);
-    TensorTape tape(program.composed ? program.blocks.size() : 0);
+    TensorTape tape(program.tensor_layers ? program.blocks.size() : 0);
     NameFilter save;
     if (!acts) save = [&](const std::string& name) { return program.saves.contains(name); };
     Tensor logits = single_pass(m, {.len = std::ssize(tokens), .tokens = &tokens, .captured = &cache}, hooks, last_only,
@@ -518,11 +519,11 @@ void TransformerModel::pull_back(const Tokens& sequence, const Tensor& U, int64_
     };
     detail::Segment s{.len = T, .tokens = &tokens, .captured = &cache};
     s.pick.emplace();  // pull_back seeds the final residual directly, without logits
-    detail::TensorTape tape(program_->composed ? L : 0);
+    detail::TensorTape tape(program_->tensor_layers ? L : 0);
     detail::single_pass(*this, std::move(s), nullptr, false, nullptr, capture, &tape);
     ActivationCache grads;
     const NameFilter none = [](const std::string&) { return false; };
-    const int64_t per = program_->composed ? 1 : std::max<int64_t>(1, detail::kPullBackRows / T);
+    const int64_t per = program_->tensor_layers ? 1 : std::max<int64_t>(1, detail::kPullBackRows / T);
     for (int64_t n0 = 0; n0 < N; n0 += per) {
         const int64_t C = std::min(per, N - n0);
         Tensor g({C * T, d});

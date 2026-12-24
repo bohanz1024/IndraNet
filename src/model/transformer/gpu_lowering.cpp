@@ -17,7 +17,9 @@
 #include "core/buffers.h"
 #include "model/transformer/binding.h"
 #include "model/transformer/execution.h"
+#include "model/transformer/gpu_tensor.h"
 #include "model/transformer/kv.h"
+#include "model/transformer/tensor_ops.h"
 #include "model/transformer/ops.h"
 #include "model/transformer/placement.h"
 #include "model/transformer/planner.h"
@@ -38,15 +40,7 @@ namespace {
 
 using detail::GpuAct;
 
-GpuAct gpu_act(const std::string& act) {
-    if (act == "relu") return GpuAct::Relu;
-    if (act == "gelu") return GpuAct::Gelu;
-    if (act == "gelu_tanh") return GpuAct::GeluTanh;
-    if (act == "silu") return GpuAct::Silu;
-    if (act == "tanh") return GpuAct::Tanh;
-    if (act == "relu2") return GpuAct::Relu2;
-    throw std::runtime_error("unsupported activation " + act);
-}
+using detail::gpu_act;
 
 // Gpu::Seq slots of a batched pass. Inference (run_rows) uses fixed slots: the residual stream
 // alternates between kResid0 and kResid1 (each step reads one and writes the other), and a
@@ -245,12 +239,37 @@ struct GpuBlocks {
     int kbase = -1;                // a slot of each row's region start in pk / pv (several sequences' caches), or none
     bool half_prefix = false;      // pk / pv hold fp16 values (a KV cache kept in fp16)
     const Hooks* hooks = nullptr;  // the pass's hooks (GpuBlocks::at)
-    const detail::RowBatch* batch = nullptr;  // inference only, for sparse captures
+    const detail::RowBatch* batch = nullptr;  // active rows, prefixes and capture selections
     // Gradient passes: hooked and captured activations go past every layer's slots, and a hook's edit goes back
     // into the activation's own slot (at), where the backward pass reads it as the activation, as
     // run_with_gradients' cache holds it. (Their runs are float32, never repeated.)
     int hand0 = kHand0, capture0 = kCapture0;
     bool in_place = false;
+    int next = side_slot(m.cfg().n_layers, m.cfg().n_layers);
+    detail::TensorRecorder recorder{m, s, next, kMeta};
+    std::function<void(const std::string&, const detail::DeviceValue&)> grad_tensor;
+    // A variable-size frame only for blocks containing tensor instructions.
+    // Activation slots hold post-hook values. Output-based derivatives keep
+    // their unedited primals separately.
+    struct Frame {
+        std::vector<detail::DeviceValue> values;
+        std::vector<int> raw, gradients;
+        detail::RowBatch rows;
+        int64_t run = 0;
+    };
+    std::map<int64_t, Frame> frames;
+    std::map<int64_t, std::vector<int>> available;
+    int temporary(int64_t n) {
+        if (!in_place) {
+            auto& free = available[n];
+            if (!free.empty()) {
+                const int slot = free.back();
+                free.pop_back();
+                return slot;
+            }
+        }
+        return recorder.allocate(n);
+    }
     // Gradient passes: called with each hook point's gradient where the backward pass leaves it (rows x width, a
     // View as at()'s), for the caller to copy before a later step overwrites it.
     std::function<void(const std::string& name, int slot, int64_t width, int view, int64_t D)> grad_at = nullptr;
@@ -345,7 +364,9 @@ struct GpuBlocks {
         finish();  // earlier captures reach their stores before a hook function runs (and not beside it)
         const float* src = s.data(slot);
         Tensor t = view_of(src, R, width, view, D);
+        const auto expected = t.shape;
         hook(hooks, name, t);
+        if (t.shape != expected) throw std::runtime_error(name + ": hook changed shape");
         const Tensor back = view == View::Heads ? detail::merge_heads(t) : std::move(t);
         if (in_place && !keep) {
             std::copy_n(back.ptr(), n, s.data(slot));
@@ -425,6 +446,9 @@ struct GpuBlocks {
     // The copies are made side by side; the hooks then run in turn, a store taking its copy as it is.
     void run() {
         ++runs;
+        // An instruction spanning submissions may need all of the previous
+        // run's inputs untouched for retry. Only recycle within one run.
+        available.clear();
         s.run(fp16);
         if (captures.empty()) return;
         std::vector<Capture> done;
@@ -569,6 +593,7 @@ struct GpuBlocks {
         finish();  // earlier captures first, as at()
         Tensor t({H, R, R}, std::vector<float>(s.data(P), s.data(P) + n));
         hook(hooks, name, t);
+        if (t.shape != Shape{H, R, R}) throw std::runtime_error(name + ": hook changed shape");
         std::copy_n(t.ptr(), n, s.data(P));
         s.attention_apply(P, v, z, shape);
     }
@@ -608,20 +633,259 @@ struct GpuBlocks {
 
     // The layer slice remains immutable across FP16 retries. Project,
     // gate, normalize and scale in the same submission as the residual.
+    struct Side {
+        int gate, input, raw;
+    };
+    std::map<int64_t, Side> sides;
+    int dside = -1;
     void side_branch(const detail::BlockProgram& b, int x, int out) {
         const auto width = detail::Executable::get(m).side;
         const auto prefix = layer_prefix(b.layer);
-        const int input = side_slot(m.cfg().n_layers, b.layer);
+        const int input = in_place ? recorder.allocate(R * width) : side_slot(m.cfg().n_layers, b.layer);
         batch->decoder->gather(m, *batch, b.layer, R, s.reserve(input, R * width));
         const int side = at(b.side_input, input, width);
+        const int gate = in_place ? recorder.allocate(R * width) : static_cast<int>(kSideGate);
+        const int raw = in_place ? recorder.allocate(R * d) : static_cast<int>(kSideOut);
         s.reserve(kSideGate, R * width);
-        s.linear(x, kSideGate, R, m.weight(prefix + "per_layer_input_gate.weight"), nullptr);
+        s.linear(x, gate, R, m.weight(prefix + "per_layer_input_gate.weight"), nullptr);
+        if (in_place) {
+            sides[b.layer] = {gate, side, raw};
+            s.copy(gate, kSideGate, R * width);
+        }
         s.glu(kSideGate, side, R * width, GpuAct::GeluTanh);
-        s.reserve(kSideOut, R * d);
-        s.linear(kSideGate, kSideOut, R, m.weight(prefix + "per_layer_projection.weight"), nullptr);
-        const int h = norm(prefix + "post_per_layer_input_norm", b.config, kSideOut, kSideNorm);
+        s.reserve(raw, R * d);
+        s.linear(kSideGate, raw, R, m.weight(prefix + "per_layer_projection.weight"), nullptr);
+        const int h = norm(prefix + "post_per_layer_input_norm", b.config, raw, kSideNorm);
+        s.reserve(out, R * d);
         s.add(x, at(b.side_out, h, d), out, R * d);
         if (b.output_scale != 1.f) s.edit(out, R, d, 1, 0, d, {}, {b.output_scale}, 0);
+    }
+
+    int scaled(int x, int64_t n, float factor) {
+        const int dst = recorder.allocate(n);
+        s.tensor({"scale", {n}, {}, {n}, {}, 0, 0, factor}, x, -1, dst);
+        return dst;
+    }
+
+    int side_backward(const detail::BlockVjp& block, int g) {
+        const auto& b = detail::block_program(m, block.layer);
+        const auto prefix = layer_prefix(block.layer);
+        const auto& a = sides.at(block.layer);
+        const auto width = detail::Executable::get(m).side;
+        const auto n = R * width;
+        const int dy = scaled(g, R * d, b.output_scale);
+        report(b.side_out, dy, d);
+        const int raw = norm_bwd(prefix + "post_per_layer_input_norm", b.config, a.raw, dy, kSideNorm);
+        linear_t(raw, kSideGate, prefix + "per_layer_projection");
+        s.reserve(kDPre, n);
+        s.reserve(kDUp, n);
+        s.glu_backward(kSideGate, a.gate, a.input, kDPre, kDUp, n, GpuAct::GeluTanh);
+        report(b.side_input, kDUp, width);
+        if (dside >= 0)
+            s.tensor({"insert", {R, width}, {}, {R, m.cfg().n_layers * width}, {}, 1, block.side_offset}, kDUp, -1,
+                     dside);
+        linear_t(kDPre, kSideOut, prefix + "per_layer_input_gate");
+        s.add(dy, kSideOut, dy, R * d);
+        return dy;
+    }
+
+    // The token table has no floating input. Only the projection connects
+    // the concatenated side slices back to the embedding.
+    int embedding_backward(int g, const Tensor& embedding) {
+        if (dside < 0) return g;
+        const auto width = detail::Executable::get(m).side;
+        const auto count = R * m.cfg().n_layers, n = count * width;
+        const auto& w = m.weight("per_layer_model_projection.weight");
+        const auto scale = static_cast<float>(1 / std::sqrt(double(d)));
+        const int x = recorder.allocate(R * d), projected = recorder.allocate(n), dx = recorder.allocate(n);
+        std::copy_n(embedding.ptr(), R * d, s.data(x));
+        s.linear(x, projected, R, w, nullptr);
+        s.norm_backward(scaled(projected, n, scale), scaled(dside, n, std::sqrt(.5f)), dx, count,
+                        m.weight("per_layer_projection_norm.weight").f32(), m.cfg().layernorm(), m.cfg().norm_eps);
+        const int dst = recorder.allocate(R * d);
+        s.linear_t(scaled(dx, n, scale), dst, R, w);
+        s.add(g, dst, dst, R * d);
+        return dst;
+    }
+
+    // One tensor step. Fallback materializes just this operation's operands
+    // for ranks outside the device ABI or a host-only prefix.
+    void instruction(Frame& frame, const detail::BlockProgram& b, int id, const detail::Adjoint* rule = nullptr) {
+        const auto& v = b.tensors[id];
+        const auto& op = v.tensor.op;
+        const auto& inputs = rule ? rule->reads : v.inputs;
+        auto& out = frame.values[id];
+        const auto& rows = frame.rows;
+        const bool history = op == "history_k" || op == "history_v";
+        const bool host_history = history && rows.keys() != R && !rows.state.device;
+        const bool supported = !host_history && out.supported() &&
+                               std::ranges::all_of(inputs, [&](int64_t i) { return frame.values[i].supported(); });
+        const int dy = rule ? frame.gradients[id] : -1;
+        auto contribute = [&](size_t i, int slot) {
+            const auto target = rule->targets[i];
+            auto& dx = frame.gradients[target];
+            if (dx < 0) dx = slot;
+            else {
+                // A rank fallback may have supplied dx before this run.
+                // Keep it intact for a half-precision pullback's retry.
+                const auto n = frame.values[target].size();
+                const int sum = fp16 ? recorder.allocate(n) : dx;
+                s.add(dx, slot, sum, n);
+                dx = sum;
+            }
+        };
+        if (!supported) {
+            run();
+            finish();
+            std::vector<Tensor> tensors;
+            for (auto i : inputs) tensors.push_back(frame.values[i].read(s));
+            std::vector<const Tensor*> args;
+            for (const auto& t : tensors) args.push_back(&t);
+            if (rule) {
+                const auto seed = detail::DeviceValue{out.shape, dy}.read(s);
+                auto dx = detail::differentiate(v.tensor, args, seed, m, v.weights);
+                for (size_t i = 0; i < dx.size(); ++i) {
+                    const int slot = recorder.allocate(dx[i].numel());
+                    std::copy_n(dx[i].ptr(), dx[i].numel(), s.data(slot));
+                    contribute(i, slot);
+                }
+            } else {
+                const Tensor t = history ? detail::history(*args[0], rows, b.layer, op == "history_v")
+                                         : detail::evaluate(v.tensor, args, out.shape, m, v.weights, &rows);
+                out.slot = recorder.allocate(out.size());
+                std::copy_n(t.ptr(), t.numel(), s.data(out.slot));
+            }
+            return;
+        }
+        if (rule) {
+            for (int i = 0; i < std::ssize(rule->targets); ++i) {
+                const int dst = recorder.allocate(frame.values[rule->targets[i]].size());
+                recorder.record(v, frame.values, inputs, {out.shape, frame.raw[id]}, rows, dst, dy, i);
+                contribute(i, dst);
+            }
+        } else if (history) {
+            out.slot = temporary(out.size());
+            auto x = frame.values[inputs[0]];
+            if (rows.round_kv) {
+                x.slot = recorder.allocate(x.size());
+                s.copy(frame.values[inputs[0]].slot, x.slot, x.size());
+                s.round_half(x.slot, x.size());
+            }
+            recorder.history(rows, op == "history_v" ? value_slot(b.layer) : key_slot(b.layer), x, out);
+        } else {
+            out.slot = op == "parameter" ? recorder.allocate(out.size()) : temporary(out.size());
+            recorder.record(v, frame.values, inputs, out, rows, out.slot);
+        }
+    }
+
+    void observe(Frame& frame, const detail::BlockProgram& b, int id) {
+        auto& out = frame.values[id];
+        frame.raw[id] = out.slot;
+        const auto& name = b.tensors[id].port;
+        if (name.empty() || !hooks) return;
+        const bool pattern = name == b.hooks[kHookPattern];
+        if (!hooks->matches(name) && (!pattern || hooks->pattern_rows(name).empty())) return;
+        if (!pattern && !hooks->changes(name)) {
+            const int copy = capture_slot(out.size());
+            s.copy(out.slot, copy, out.size());
+            defer(name, copy, out.shape, View::Whole, 0, 0);
+        } else if (!pattern && out.shape.size() == 2 && hooks->device_steps(name)) {
+            // Give an edited value its own lifetime even when the raw value
+            // is needed by an output-based VJP.
+            out.slot = recorder.allocate(out.size());
+            s.copy(frame.raw[id], out.slot, out.size());
+            const bool save = in_place;
+            in_place = true;
+            at(name, out.slot, out.shape[1]);
+            in_place = save;
+        } else {
+            run();
+            finish();
+            auto t = out.read(s);
+            if (pattern) detail::pattern(t, name, frame.rows, hooks);
+            else hook(hooks, name, t);
+            if (t.shape != out.shape) throw std::runtime_error(name + ": hook changed shape");
+            out.slot = recorder.allocate(out.size());
+            std::copy_n(t.ptr(), t.numel(), s.data(out.slot));
+        }
+    }
+
+    void tensor_steps(const detail::BlockProgram& b, Frame& frame, size_t begin, size_t end) {
+        for (size_t i = begin; i < end; ++i) {
+            const int id = b.steps[i].dst;
+            const auto& v = b.tensors[id];
+            auto& out = frame.values[id];
+            out.shape = v.shape;
+            for (auto& extent : out.shape) {
+                if (extent == -1) extent = R;
+                if (extent == -2) extent = frame.rows.keys();
+            }
+            if (v.tensor.op == "attention") {
+                for (int j = 0; j < 3; ++j) {
+                    const auto& x = frame.values[v.inputs[j]];
+                    recorder.swap_axes(x.slot, j == 0 ? qs : j == 1 ? ks : vs, x.shape[0], R, x.shape[2]);
+                }
+            } else {
+                instruction(frame, b, id);
+                observe(frame, b, id);
+            }
+            if (!in_place && frame.run == runs) {
+                for (auto src : v.inputs) {
+                    auto& x = frame.values[src];
+                    // Only recycle results written by this submission. The
+                    // residual, attention scratch and CPU-seeded parameters
+                    // are borrowed. Callbacks and host fallback change runs.
+                    const auto& origin = b.tensors[src];
+                    if (src && x.slot >= 0 && origin.last_use == id && origin.tensor.op != "attention" &&
+                        origin.tensor.op != "parameter") {
+                        available[x.size()].push_back(x.slot);
+                        x.slot = -1;  // a repeated operand is released only once
+                    }
+                }
+            }
+        }
+    }
+
+    void tensor_backward(const detail::BlockVjp& block, const GradSlots& gs, int seed = -1) {
+        const auto& b = detail::block_program(m, block.layer);
+        auto& frame = frames.at(block.layer);
+        auto& gradients = frame.gradients;
+        size_t begin = 0;
+        if (seed >= 0) {
+            gradients.assign(frame.values.size() + 1, -1);
+            gradients[block.steps.front().src] = seed;
+        } else {
+            const auto& rule = block.tensors[block.steps[block.attention].input];
+            for (int i = 0; i < 3; ++i) {
+                const auto id = rule.targets[i];
+                const auto& x = frame.values[id];
+                const int dst = recorder.allocate(x.size());
+                recorder.swap_axes(i == 0 ? kDQ : i == 1 ? kDK : kDV, dst, R, x.shape[0], x.shape[2]);
+                gradients[id] = dst;  // contracted Q, K and V have one use
+            }
+            begin = block.attention + 1;
+        }
+        for (size_t i = begin; i < block.steps.size(); ++i) {
+            const auto& step = block.steps[i];
+            const int id = step.src;
+            if (step.op == detail::Pullback::identity) {
+                gradients[step.dst] = gradients[id];
+                continue;
+            }
+            const auto& v = b.tensors[id];
+            const int dy = gradients[id];
+            if (!v.port.empty() && grad_tensor) grad_tensor(v.port, {frame.values[id].shape, dy});
+            const auto& rule = block.tensors[step.input];
+            if (rule.op == "attention_vjp") {
+                s.reserve(dzs, frame.values[id].size());
+                s.copy(dy, dzs, frame.values[id].size());
+                report(b.hooks[kHookZ], dzs, b.heads * b.width, View::RowsHeads, b.width);
+                return;
+            }
+            instruction(frame, b, id, &rule);
+        }
+        s.reserve(gs.resid_pre, R * d);
+        s.copy(gradients[block.residual], gs.resid_pre, R * d);
     }
 
     // Bind a range of the same instructions used by the CPU to recorder slots.
@@ -669,7 +933,7 @@ struct GpuBlocks {
                     dst = ls.attn_raw;
                     break;
                 case Step::mlp: dst = mlp(b, src, ls); break;
-                case Step::tensor: throw std::logic_error("tensor instructions require host scheduling");
+                case Step::tensor: throw std::logic_error("unexpected tensor in contracted region");
                 case Step::add: {
                     const bool raw = op.point == kHookPoints;
                     const int point = raw ? b.steps[i + 1].point : op.point;
@@ -698,6 +962,16 @@ struct GpuBlocks {
     void before_attention(int64_t layer, LayerSlots& ls) {
         const auto& b = detail::block_program(m, layer);
         ls.x = at(b.hooks[kHookResidPre], ls.x, d);
+        if (!b.tensors.empty()) {
+            auto& frame = frames[layer];
+            frame.run = runs;
+            frame.rows = batch->joined(layer);
+            frame.values.resize(b.tensors.size());
+            frame.raw.resize(b.tensors.size());
+            frame.values[0] = {{R, d}, ls.x};
+            tensor_steps(b, frame, 0, b.has_attention() ? b.attention + 1 : b.steps.size() - 1);
+            return;
+        }
         const int in = record(b, ls, 0, b.attention);
         linear(b, kParamQ, in, qs);
         if (b.source == layer) {
@@ -708,7 +982,24 @@ struct GpuBlocks {
     }
     int after_attention(int64_t layer, const LayerSlots& ls, int z = -1) {
         const auto& b = detail::block_program(m, layer);
-        return record(b, ls, b.attention, b.steps.size(), z < 0 ? zs : z);
+        if (b.tensors.empty()) return record(b, ls, b.attention, b.steps.size(), z < 0 ? zs : z);
+        auto& frame = frames.at(layer);
+        if (b.has_attention()) {
+            auto& context = frame.values[b.steps[b.attention].dst];
+            context.slot = z < 0 ? zs : z;
+            if (in_place && context.slot != zs) {
+                // Edited Z may come from a rotating handover slot. Its
+                // consumers can still need the edited value during reverse.
+                context.slot = recorder.allocate(context.size());
+                s.copy(z, context.slot, context.size());
+            }
+            tensor_steps(b, frame, b.attention + 1, b.steps.size() - 1);
+        }
+        const auto& out = frame.values[b.result];
+        s.reserve(ls.out, R * d);
+        s.copy(out.slot, ls.out, R * d);
+        if (!in_place) frames.erase(layer);
+        return at(b.hooks[kHookResidPost], ls.out, d);
     }
     // Block `layer`'s qk_norm and RoPE of q and k (in slots q, k) on the GPU; returns the slots that
     // hold the results. RoPE needs kMeta and kInvFreq written.
@@ -746,6 +1037,34 @@ struct GpuBlocks {
         }
         return {q, k};
     }
+    // Saved at the post-intervention boundary. A reader binds to its
+    // producer's actual device slots, including any value normalization.
+    struct Qkv {
+        int q, k, v;
+    };
+    std::vector<Qkv> saved;
+    std::map<int64_t, std::pair<int, int>> pending;
+    Qkv save_attention(int64_t l, const AttnLayerSlots& a) {
+        const auto& b = detail::block_program(m, l);
+        const auto H = b.heads, G = b.kv_heads, D = b.width;
+        auto [q, k] = qk(l, a.q0, a.k0);
+        q = at(b.hooks[kHookQ], q, H * D, View::Heads, D);
+        int v = a.v;
+        if (b.source != l) {
+            k = saved[b.source].k;
+            v = saved[b.source].v;
+        } else {
+            if (!b.value_norm.empty()) {
+                v = recorder.allocate(R * G * D);
+                s.norm(a.v, v, R * G, b.value_norm, nullptr, false, b.config.norm_eps);
+            }
+            k = at(b.hooks[kHookK], k, G * D, View::Heads, D);
+            v = at(b.hooks[kHookV], v, G * D, View::Heads, D);
+        }
+        attention(l, q, k, v, 0);
+        return saved[l] = {q, k, v};
+    }
+
     detail::Gpu::Seq::AttnShape attn_shape(int64_t layer, int64_t Tp) const {
         const auto& code = detail::block_program(m, layer);
         const auto& c = code.config;
@@ -859,8 +1178,10 @@ struct GpuBlocks {
     // slots qk() returned. Needs write_rows and write_layer_inputs. With pattern >= 0, the slot of the
     // pattern the forward pass applied (a hook edited it): the backward pass then takes it as it is, with dP
     // (dL/dpattern) into slot dp and scratch of the same size in slot ds.
-    void attention_backward(int64_t layer, const AttnLayerSlots& a, int q, int k, int dz, int pattern = -1,
+    void attention_backward(const detail::BlockVjp& block, const AttnLayerSlots& a, int dz, int pattern = -1,
                             int dp = -1, int ds = -1) {
+        const auto layer = block.layer;
+        const auto [q, k, v] = saved[layer];
         const auto& code = detail::block_program(m, layer);
         const auto& c = code.config;
         const detail::Gpu::Seq::AttnShape shape = attn_shape(layer, 0);
@@ -874,7 +1195,7 @@ struct GpuBlocks {
         s.reserve(dk, R * Hkv * D);
         s.reserve(kDV, R * Hkv * D);
         const int sl = shape.has_slopes ? slopes : static_cast<int>(kMeta);
-        const detail::Gpu::Seq::AttnSlots in{q, k, a.v, a.z, dz, a.lse, kMeta, sl, kBlocks};
+        const detail::Gpu::Seq::AttnSlots in{q, k, v, a.z, dz, a.lse, kMeta, sl, kBlocks};
         if (pattern >= 0) {
             s.reserve(dp, H * R * R);
             s.reserve(ds, H * R * R);
@@ -884,15 +1205,42 @@ struct GpuBlocks {
         }
         const std::string p = layer_prefix(layer) + "attn.";
         report(p + "hook_q", dq, H * D, View::Heads, D);
-        report(p + "hook_k", dk, Hkv * D, View::Heads, D);
-        report(p + "hook_v", kDV, Hkv * D, View::Heads, D);
+        // All readers contribute before the producer reports either hook
+        // or differentiates the shared rotations, norms and projections.
+        const bool writer = block.kv < 0 || block.kv == layer;
+        const auto n = R * Hkv * D;
+        if (!writer || code.shared) {
+            auto it = pending.find(block.kv);
+            if (it == pending.end()) {
+                if (!writer) {
+                    const int a = recorder.allocate(n), b = recorder.allocate(n);
+                    s.copy(dk, a, n);
+                    s.copy(kDV, b, n);
+                    pending.emplace(block.kv, std::pair{a, b});
+                }
+            } else {
+                const auto [a, b] = it->second;
+                s.add(dk, a, writer ? dk : a, n);
+                s.add(kDV, b, writer ? kDV : b, n);
+                if (writer) pending.erase(it);
+            }
+        }
+        if (writer) {
+            report(p + "hook_k", dk, Hkv * D, View::Heads, D);
+            report(p + "hook_v", kDV, Hkv * D, View::Heads, D);
+            if (!code.value_norm.empty()) {
+                const int tmp = recorder.allocate(n);
+                s.norm_backward(a.v, kDV, tmp, R * Hkv, code.value_norm, false, c.norm_eps);
+                s.copy(tmp, kDV, n);
+            }
+        }
         if (rope) {
             const detail::RopeTable t = detail::rope_table(c);
             const int nq = code.qk_norm ? kDQ1 : kDQ, nk = code.qk_norm ? kDK1 : kDK;
             s.reserve(nq, R * H * D);
             s.reserve(nk, R * Hkv * D);
             s.rope(dq, nq, R, H, D, t.rot, inv_freq, kMeta, /*inverse=*/true, t.factor);
-            s.rope(dk, nk, R, Hkv, D, t.rot, inv_freq, kMeta, /*inverse=*/true, t.factor);
+            if (writer) s.rope(dk, nk, R, Hkv, D, t.rot, inv_freq, kMeta, /*inverse=*/true, t.factor);
             dq = nq;
             dk = nk;
         }
@@ -902,7 +1250,7 @@ struct GpuBlocks {
             s.reserve(kDQ, R * H * D);
             s.reserve(kDK, R * Hkv * D);
             s.norm_backward(a.q0, dq, kDQ, R * H, m.weight(p + "q_norm.weight").f32(), layernorm, eps);
-            s.norm_backward(a.k0, dk, kDK, R * Hkv, m.weight(p + "k_norm.weight").f32(), layernorm, eps);
+            if (writer) s.norm_backward(a.k0, dk, kDK, R * Hkv, m.weight(p + "k_norm.weight").f32(), layernorm, eps);
         }
     }
     // --- backward ---
@@ -957,6 +1305,10 @@ struct GpuBlocks {
         const auto layer = block.layer;
         const auto& code = detail::block_program(m, layer);
         const auto p = layer_prefix(layer);
+        if (!code.tensors.empty()) {
+            tensor_backward(block, gs, g_post);
+            return -1;
+        }
         std::array<int, detail::BlockVjp::slots> slots;
         slots.fill(-1);
         slots[0] = g_post;
@@ -989,8 +1341,8 @@ struct GpuBlocks {
                     linear_t(g, dzs, p + "attn.o_proj");
                     report(p + "attn.hook_z", dzs, code.heads * code.width, View::RowsHeads, code.width);
                     return slots[block.residual];
-                case Pullback::tensor:
-                case Pullback::side: throw std::logic_error("instruction requires a CPU pullback");
+                case Pullback::side: g = side_backward(block, g); break;
+                case Pullback::tensor: throw std::logic_error("unexpected tensor in contracted pullback");
             }
             auto& target = slots[step.dst];
             if (target < 0) target = g;
@@ -1009,11 +1361,14 @@ struct GpuBlocks {
         const auto& code = detail::block_program(m, layer);
         const auto& c = code.config;
         const std::string p = layer_prefix(layer);
+        if (!code.tensors.empty()) return tensor_backward(block, gs);
         linear_t(kDQ, kDIn, p + "attn.q_proj");
-        linear_t(kDK, kTmpB, p + "attn.k_proj");
-        s.add(kDIn, kTmpB, kDIn, R * d);
-        linear_t(kDV, kTmpB, p + "attn.v_proj");
-        s.add(kDIn, kTmpB, kDIn, R * d);
+        if (block.kv == layer) {
+            linear_t(kDK, kTmpB, p + "attn.k_proj");
+            s.add(kDIn, kTmpB, kDIn, R * d);
+            linear_t(kDV, kTmpB, p + "attn.v_proj");
+            s.add(kDIn, kTmpB, kDIn, R * d);
+        }
         report(p + "hook_attn_in", kDIn, d);
         const auto& input = block.steps[block.attention + 1];
         const int t = input.op == detail::Pullback::normalize
@@ -1077,6 +1432,9 @@ Tensor TransformerModel::run_rows(int64_t layer, Tensor x, const detail::RowBatc
         // so no run overwrites a slot it read before writing it, and fp16's repeat of a run in fp32 finds its inputs
         // intact; each layer's RoPE frequencies and ALiBi slopes have slots of their own. No waiting for the GPU between layers.
         const bool gpu_attention = detail::batch_attention_on_gpu(*this, batch, layer);
+        auto on_device = [&](int64_t l) { return gpu_attention || detail::attention_on_gpu(*this, batch, l); };
+        bool any_attention = gpu_attention;
+        for (auto l = layer; l < L && !any_attention; ++l) any_attention = on_device(l);
         const bool prefixed = std::ranges::any_of(batch.start, [](int64_t st) { return st > 0; });
         // (Not when a hook function stops the pass: the next run would read what the CPU or the previous run left
         // in the residual and activation slots, and could overwrite it.)
@@ -1087,6 +1445,8 @@ Tensor TransformerModel::run_rows(int64_t layer, Tensor x, const detail::RowBatc
             };
             for (int64_t l = layer; l < L; ++l) {
                 const auto& b = program_->blocks[l];
+                for (const auto& v : b.tensors)
+                    if (!v.port.empty() && stops(v.port, v.port == b.hooks[kHookPattern])) return true;
                 if (program_->side && (stops(b.side_input, false) || stops(b.side_out, false))) return true;
                 for (int point = 0; point < kHookPoints; ++point)
                     if (stops(hook_name(l, point), point == kHookPattern)) return true;
@@ -1105,7 +1465,7 @@ Tensor TransformerModel::run_rows(int64_t layer, Tensor x, const detail::RowBatc
             gb.ks = qkv[l & 1][1];
             gb.vs = qkv[l & 1][2];
         };
-        if (gpu_attention) gb.write_rows(batch, detail::gpu_attention_tiled());
+        if (any_attention || program_->tensor_layers) gb.write_rows(batch, detail::gpu_attention_tiled());
         // What layer l's attention reads besides q, k, v: RoPE frequencies, ALiBi slopes and the earlier
         // positions' keys and values (Hkv, Tp, D). Written between runs. Returns Tp (0: none needed).
         auto attention_inputs = [&](int64_t l) {
@@ -1176,7 +1536,7 @@ Tensor TransformerModel::run_rows(int64_t layer, Tensor x, const detail::RowBatc
         if (joins) std::copy_n(x.ptr(), R * d, s.reserve(kJoin, R * d));
         gb.R = rows_at(layer);
         gb.R_most = R;
-        if (gpu_attention && program_->shared_kv) {
+        if (any_attention && program_->shared_kv) {
             // Reserve to the last reader's extent before recording a single
             // producer. Growing a slot later discards its previous contents.
             // Only a contiguous leading range is live at the producer; later
@@ -1184,7 +1544,7 @@ Tensor TransformerModel::run_rows(int64_t layer, Tensor x, const detail::RowBatc
             std::vector<int64_t> required(cfg_.n_layers);
             for (int64_t l = layer; l < L; ++l) {
                 const auto& b = program_->blocks[l];
-                if (b.shared || b.source != l) required[b.source] = rows_at(l);
+                if ((b.shared || b.source != l) && on_device(l)) required[b.source] = rows_at(l);
             }
             for (int64_t l = 0; l < L; ++l) {
                 if (!required[l]) continue;
@@ -1197,7 +1557,7 @@ Tensor TransformerModel::run_rows(int64_t layer, Tensor x, const detail::RowBatc
                     batch.decoder->restore(*this, batch, l, active, required[l], keys, values, false);
             }
         }
-        if (joins && gpu_attention) {  // avoid growing an input slot across a hook or capture flush
+        if (joins && any_attention) {  // avoid growing an input slot across a hook or capture flush
             int64_t widest = 0, normalized = 0;
             for (int64_t l = layer; l < L; ++l) {
                 const auto& b = program_->blocks[l];
@@ -1230,7 +1590,7 @@ Tensor TransformerModel::run_rows(int64_t layer, Tensor x, const detail::RowBatc
             const int64_t H = code.heads, Hkv = code.kv_heads, D = code.width;
             const int q0 = qkv[l & 1][0], k0 = qkv[l & 1][1], v0 = qkv[l & 1][2];
             int z = kZ;
-            if (gpu_attention) {
+            if (code.has_attention() && on_device(l)) {
                 const size_t active = batch.segments_at(l);
                 gb.select_segments(active);
                 const int64_t Tp = attention_inputs(l);  // the previous run has finished with these slots
@@ -1275,7 +1635,7 @@ Tensor TransformerModel::run_rows(int64_t layer, Tensor x, const detail::RowBatc
                 }
                 if (pattern) gb.pattern_hook(l, q, k, kLse, v, kZ, kPattern);
                 z = gb.at(p + "hook_z", kZ, H * D, GpuBlocks::View::RowsHeads, D);
-            } else {  // attention on the CPU, reading q, k, v and writing z in the GPU's slots
+            } else if (code.has_attention()) {  // CPU attention reads and writes GPU slots
                 float* zp = s.reserve(kZ, R * H * D);
                 gb.finish();  // its hooks run here: earlier captures first, as GpuBlocks::at
                 const bool writer = code.source == l;
@@ -1299,7 +1659,8 @@ Tensor TransformerModel::run_rows(int64_t layer, Tensor x, const detail::RowBatc
             cur = gb.after_attention(l, ls, z);
             // A callback or a full capture bank split the block. Finish its outstanding
             // reads before a later block can grow/reuse scratch needed for fp32 retry.
-            if (single_run && gb.runs != block_run && l + 1 < L && (joins || detail::needs_resume_state(*this)))
+            if (single_run && gb.runs != block_run && l + 1 < L &&
+                (joins || detail::needs_resume_state(*this) || program_->tensor_layers))
                 gb.run();
             block_run = gb.runs;
             if (l + 1 < L && joins && rows_at(l + 1) > gb.R) {  // segments joining at the next layer
@@ -1378,7 +1739,8 @@ std::vector<ActivationCache> TransformerModel::gradients_rows(const Tensor& x0, 
 std::vector<ActivationCache> TransformerModel::gradients_rows(const Tensor& x0, const detail::RowBatch& batch,
                                                    const std::function<Tensor(int64_t, const Tensor&)>& dmetric,
                                                    const NameFilter& filter, const detail::GradientOptions& opt) const {
-    if (program_->cpu_vjp) throw std::invalid_argument("gradients_rows: this program requires token inputs");
+    if (program_->side && !batch.decoder)
+        throw std::invalid_argument("gradients_rows: this program requires token inputs");
     const int64_t L = cfg_.n_layers, d = cfg_.d_model, R = batch.rows(), S = std::ssize(batch.start);
     const int64_t V = cfg_.vocab_size;
     if (!batch.gpu) throw std::logic_error("gradients_rows needs a GPU");
@@ -1388,10 +1750,6 @@ std::vector<ActivationCache> TransformerModel::gradients_rows(const Tensor& x0, 
         if (start != 0) throw std::invalid_argument("gradients_rows: every segment must start at position 0");
     const Hooks* hooks = opt.hooks;
     if (hooks && S != 1) throw std::invalid_argument("gradients_rows: hooks need a single sequence");
-    for (int64_t l = 0; hooks && l < L; ++l)
-        if (!hooks->pattern_rows(layer_prefix(l) + "attn.hook_pattern").empty())
-            throw std::invalid_argument("pattern rows (Hooks::add_pattern_rows) are not available in gradient passes "
-                                        "on the GPU");
     auto wanted = [&](const std::string& n) { return !filter || filter(n); };
 
     detail::Gpu::Seq s(*batch.gpu);
@@ -1400,9 +1758,11 @@ std::vector<ActivationCache> TransformerModel::gradients_rows(const Tensor& x0, 
     // activations, the gradients handed over and edited patterns go past every layer's slots.
     gb.hooks = hooks;
     gb.in_place = true;
+    gb.batch = &batch;
     gb.hand0 = saved_slots(L - 1).out + 1;
     gb.capture0 = gb.hand0 + kHandSlots;
-    int next_slot = gb.capture0 + kCaptureSlots;
+    int& next_slot = gb.next;
+    next_slot = gb.capture0 + kCaptureSlots;
     const PassSlots ps(*this, next_slot);
     auto layer_slots = [&](int64_t l) { return ps.layer(l); };
     auto attn_of = [&](int64_t l) { return ps.attn(l); };
@@ -1417,16 +1777,32 @@ std::vector<ActivationCache> TransformerModel::gradients_rows(const Tensor& x0, 
         if (handed_over(l) || handed_over(l - 1)) return grad_slots(l);  // (l - 1's resid_post is l's resid_pre)
         return ps.scratch_grads(l);
     };
-    const bool gpu_attention = detail::gradient_attention_on_gpu(*this, *batch.gpu);
-    if (gpu_attention) gb.write_rows(batch, detail::gpu_attention_tiled());
-    std::vector<std::pair<int, int>> qk_slots(L);  // with gpu_attention: each layer's q, k after qk()
+    std::vector<bool> on_device(L);
+    for (int64_t l = 0; l < L; ++l) on_device[l] = detail::gradient_attention_on_gpu(*this, *batch.gpu, l);
+    if (std::ranges::find(on_device, true) != on_device.end() || program_->tensor_layers)
+        gb.write_rows(batch, detail::gpu_attention_tiled());
+    gb.saved.resize(L);
     std::vector<int> pattern_slot(L, -1);          // ... and the pattern a hook edited, if one did
-    auto use_attn_slots = [&](int64_t l) { gb.use(attn_of(l)); };
+    auto use_attn_slots = [&](int64_t l) {
+        if (on_device[l]) gb.use(attn_of(l));
+        else gb.use({kQ, kK, kV, kQn, kKn, kQr, kKr, kZ, -1});
+    };
     // Each segment's attention inputs (after qk_norm and RoPE), pattern, and projections before qk_norm.
     struct SegAttn {
-        Tensor q, k, v, pattern, q0, k0;
+        Tensor q, k, v, pattern, q0, k0, v0;
+        detail::KVGrads pending;
     };
-    std::vector<std::vector<SegAttn>> saved(L, std::vector<SegAttn>(S));
+    std::vector<std::vector<SegAttn>> saved(L);
+    std::vector<detail::RowBatch> host;
+    if (program_->shared_kv && std::ranges::find(on_device, false) != on_device.end()) {
+        host.resize(S);
+        for (int64_t i = 0; i < S; ++i) {
+            host[i].add(0, batch.len[i]);
+            host[i].whole = true;
+            host[i].decoder = std::make_shared<detail::DecoderInputs>();
+            host[i].decoder->shared.resize(L);
+        }
+    }
     auto rows = [&](int slot, int64_t seg, int64_t width) {
         Tensor t({batch.len[seg], width});
         const float* src = s.data(slot) + batch.offset[seg] * width;
@@ -1452,29 +1828,35 @@ std::vector<ActivationCache> TransformerModel::gradients_rows(const Tensor& x0, 
         kept.push_back({name, dst, width, static_cast<GpuBlocks::View>(view), D, {}});
     };
 
+    gb.grad_tensor = [&](const std::string& name, const detail::DeviceValue& value) {
+        if (!wanted(name)) return;
+        // SSA cotangents have their own slots and remain live until delivery.
+        kept.push_back({name, value.slot, 0, GpuBlocks::View::Whole, 0, value.shape});
+    };
+    if (program_->side && wanted("hook_embed")) gb.dside = gb.recorder.allocate(R * program_->side * L);
+
     std::copy_n(x0.ptr(), R * d, s.reserve(layer_slots(0).x, R * d));
-    if (gpu_attention) use_attn_slots(0);
+    use_attn_slots(0);
     gb.before_attention(0, layer_slots(0));
-    if (!gpu_attention) gb.run();
+    if (!on_device[0]) gb.run();
     for (int64_t l = 0; l < L; ++l) {
         const auto& code = program_->blocks[l];
         const std::string p = layer_prefix(l) + "attn.";
         const int64_t H = code.heads, Hkv = code.kv_heads, D = code.width;
-        if (gpu_attention) {  // one run per block, attention's inputs and outputs kept per layer
-            const AttnLayerSlots a = attn_of(l);
-            gb.write_layer_inputs(l);
-            auto [q, k] = gb.qk(l, a.q0, a.k0);
-            q = gb.at(p + "hook_q", q, H * D, GpuBlocks::View::Heads, D);
-            k = gb.at(p + "hook_k", k, Hkv * D, GpuBlocks::View::Heads, D);
-            gb.at(p + "hook_v", a.v, Hkv * D, GpuBlocks::View::Heads, D);
-            qk_slots[l] = {q, k};
-            gb.attention(l, q, k, a.v, 0);
-            if (hooks && hooks->matches(p + "hook_pattern")) {  // an edited pattern is kept for the backward pass
-                if (hooks->changes(p + "hook_pattern")) pattern_slot[l] = next_slot++;
-                gb.pattern_hook(l, q, k, a.lse, a.v, a.z, pattern_slot[l]);
+        if (on_device[l]) {
+            int z = -1;
+            if (code.has_attention()) {
+                const AttnLayerSlots a = attn_of(l);
+                gb.write_layer_inputs(l);
+                const auto [q, k, v] = gb.save_attention(l, a);
+                gb.attention_rows(l, q, k, 0, batch);
+                if (hooks && hooks->matches(p + "hook_pattern")) {
+                    if (hooks->changes(p + "hook_pattern")) pattern_slot[l] = next_slot++;
+                    gb.pattern_hook(l, q, k, a.lse, v, a.z, pattern_slot[l]);
+                }
+                // The pullback reads the original z = P v.
+                z = gb.at(p + "hook_z", a.z, H * D, GpuBlocks::View::RowsHeads, D, /*keep=*/true);
             }
-            // An edited z goes to a slot of its own: the backward pass reads z = P v.
-            const int z = gb.at(p + "hook_z", a.z, H * D, GpuBlocks::View::RowsHeads, D, /*keep=*/true);
             gb.after_attention(l, layer_slots(l), z);
             if (l + 1 < L) {
                 use_attn_slots(l + 1);
@@ -1484,16 +1866,19 @@ std::vector<ActivationCache> TransformerModel::gradients_rows(const Tensor& x0, 
             continue;
         }
         float* z = s.reserve(kZ, R * H * D);
+        saved[l].resize(S);
         for (int64_t g = 0; g < S; ++g) {
             SegAttn& a = saved[l][g];
             const int64_t off = batch.offset[g], n = batch.len[g];
             // This segment's rows of the GPU buffers, read in place.
             const float* q2 = s.data(kQ) + off * H * D;
-            const float* k2 = s.data(kK) + off * Hkv * D;
-            const float* v2 = s.data(kV) + off * Hkv * D;
+            const bool writer = code.source == l;
+            const float* k2 = writer ? s.data(kK) + off * Hkv * D : nullptr;
+            const float* v2 = writer ? s.data(kV) + off * Hkv * D : nullptr;
+            if (!code.value_norm.empty()) a.v0 = detail::split_heads(v2, n, Hkv, D);
             if (code.qk_norm) {
                 a.q0 = detail::split_heads(q2, n, H, D);
-                a.k0 = detail::split_heads(k2, n, Hkv, D);
+                if (writer) a.k0 = detail::split_heads(k2, n, Hkv, D);
             }
             Hooks keep;  // the caller's hooks, then captures of what they leave, for the backward pass
             if (hooks) keep.extend(*hooks);
@@ -1502,10 +1887,13 @@ std::vector<ActivationCache> TransformerModel::gradients_rows(const Tensor& x0, 
             keep.add_capture(only(p + "hook_k"), [&](const std::string&, Tensor& t) { a.k = t; });
             keep.add_capture(only(p + "hook_v"), [&](const std::string&, Tensor& t) { a.v = t; });
             keep.add_capture(only(p + "hook_pattern"), [&](const std::string&, Tensor& t) { a.pattern = t; });
-            attend_into(l, q2, k2, v2, n, &keep, nullptr, z + off * H * D);
+            attend_into(l, q2, k2, v2, n, &keep, host.empty() ? nullptr : &host[g], z + off * H * D);
         }
         gb.after_attention(l, layer_slots(l));
-        if (l + 1 < L) gb.before_attention(l + 1, layer_slots(l + 1));
+        if (l + 1 < L) {
+            use_attn_slots(l + 1);
+            gb.before_attention(l + 1, layer_slots(l + 1));
+        }
         gb.run();
     }
 
@@ -1588,32 +1976,33 @@ std::vector<ActivationCache> TransformerModel::gradients_rows(const Tensor& x0, 
     const int dscore = next_slot++;  // scratch of the backward passes from an edited pattern
     // With gpu_attention, dL/dz alternates between two slots by layer: a run reads one layer's and
     // writes the next one's (Gpu::Seq::run may repeat a run).
-    auto dz_slot = [&](int64_t l) { return gpu_attention && (l & 1) ? static_cast<int>(kDZ2) : static_cast<int>(kDZ); };
+    auto dz_slot = [&](int64_t l) { return on_device[l] && (l & 1) ? static_cast<int>(kDZ2) : static_cast<int>(kDZ); };
     gb.dzs = dz_slot(L - 1);
     base[L - 1] = gb.backward_before(program_->reverse.front(), layer_slots(L - 1), gslots(L - 1), g_post(L - 1), rep[L - 1]);
-    if (!gpu_attention) gb.run();
+    if (!on_device[L - 1]) gb.run();
     for (const auto& vjp : program_->reverse) {
         const auto l = vjp.layer;
         const auto& code = program_->blocks[l];
         const std::string p = layer_prefix(l) + "attn.";
         const int64_t H = code.heads, Hkv = code.kv_heads, D = code.width;
-        if (gpu_attention) {
-            const AttnLayerSlots a = attn_of(l);
-            const bool want_pattern = S == 1 && wanted(p + "hook_pattern");  // (a whole sequence's pattern)
-            gb.write_layer_inputs(l);
-            int dp = -1;  // dL/d(hook_pattern), handed over if wanted
-            if (want_pattern || pattern_slot[l] >= 0) {
-                dp = next_slot++;
-                if (want_pattern)
-                    kept.push_back({p + "hook_pattern", dp, 0, GpuBlocks::View::Whole, 0, Shape{H, R, R}});
+        if (on_device[l]) {
+            if (code.has_attention()) {
+                const AttnLayerSlots a = attn_of(l);
+                const bool want_pattern = S == 1 && wanted(p + "hook_pattern");
+                gb.write_layer_inputs(l);
+                int dp = -1;
+                if (want_pattern || pattern_slot[l] >= 0) {
+                    dp = next_slot++;
+                    if (want_pattern)
+                        kept.push_back({p + "hook_pattern", dp, 0, GpuBlocks::View::Whole, 0, Shape{H, R, R}});
+                }
+                if (pattern_slot[l] < 0 && want_pattern) {
+                    s.reserve(dp, H * R * R);
+                    s.attention_dpattern(dz_slot(l), gb.saved[l].v, dp, gb.attn_shape(l, 0));
+                }
+                gb.attention_backward(vjp, a, dz_slot(l), pattern_slot[l], dp, dscore);
+                gb.backward_after(vjp, layer_slots(l), gslots(l), base[l]);
             }
-            if (pattern_slot[l] < 0 && want_pattern) {  // from dz and v; the backward pass needs no pattern
-                s.reserve(dp, H * R * R);
-                s.attention_dpattern(dz_slot(l), a.v, dp, gb.attn_shape(l, 0));
-            }
-            gb.attention_backward(l, a, qk_slots[l].first, qk_slots[l].second, dz_slot(l), pattern_slot[l], dp,
-                                  dscore);
-            gb.backward_after(vjp, layer_slots(l), gslots(l), base[l]);
             if (l > 0) {
                 gb.dzs = dz_slot(l - 1);
                 base[l - 1] =
@@ -1630,19 +2019,24 @@ std::vector<ActivationCache> TransformerModel::gradients_rows(const Tensor& x0, 
             const int64_t off = batch.offset[g], n = batch.len[g];
             // dF/dz of this segment, straight from its GPU buffer.
             Tensor dzg({n, H * D}, std::vector<float>(s.data(kDZ) + off * H * D, s.data(kDZ) + (off + n) * H * D));
-            detail::AttentionGrads ag =
-                detail::attention_backward(*this, l, dzg, a.q, a.k, a.v, a.pattern, code.qk_norm ? &a.q0 : nullptr,
-                                           code.qk_norm ? &a.k0 : nullptr);
+            auto& owner = saved[code.source][g];
+            auto* shared = program_->blocks[code.source].shared ? &owner.pending : nullptr;
+            auto ag = detail::attention_backward(*this, l, dzg, a.q, owner.k, owner.v, a.pattern, &a.q0, &a.k0, &a.v0,
+                                                 shared);
             for (auto [name, t] : {std::pair{"hook_pattern", &ag.pattern}, std::pair{"hook_q", &ag.q},
                                    std::pair{"hook_k", &ag.k}, std::pair{"hook_v", &ag.v}})
-                if (wanted(p + name)) out[g][p + name] = std::move(*t);
+                if (!t->empty() && wanted(p + name)) out[g][p + name] = std::move(*t);
             std::copy_n(ag.q_proj.ptr(), n * H * D, dq + off * H * D);
+            if (code.source != l) continue;
             std::copy_n(ag.k_proj.ptr(), n * Hkv * D, dk + off * Hkv * D);
             std::copy_n(ag.v_proj.ptr(), n * Hkv * D, dv + off * Hkv * D);
         }
         gb.backward_after(vjp, layer_slots(l), gslots(l), base[l]);
-        if (l > 0)
-            base[l - 1] = gb.backward_before(program_->reverse[L - l], layer_slots(l - 1), gslots(l - 1), g_post(l - 1), rep[l - 1]);
+        if (l > 0) {
+            gb.dzs = dz_slot(l - 1);
+            base[l - 1] = gb.backward_before(program_->reverse[L - l], layer_slots(l - 1), gslots(l - 1), g_post(l - 1),
+                                             rep[l - 1]);
+        }
         gb.run();
     }
 
@@ -1658,12 +2052,36 @@ std::vector<ActivationCache> TransformerModel::gradients_rows(const Tensor& x0, 
         put(p + "hook_attn_out", rep[l].attn_out);
         put(p + "hook_mlp_out", rep[l].mlp_out);
     }
-    put("hook_embed", gslots(0).resid_pre);
+    const int embedding = gb.embedding_backward(gslots(0).resid_pre, x0);
+    if (gb.dside >= 0) gb.run();
+    put("hook_embed", embedding);
     if (program_->position) put("hook_pos_embed", gslots(0).resid_pre);
     for (const Kept& k : kept) {
         const float* src = s.data(k.slot);
         for (int64_t g = 0; g < S; ++g) {
             const int64_t off = batch.offset[g], n = batch.len[g];
+            if (k.view == GpuBlocks::View::Whole && S > 1) {
+                // Named tensor observations are rows-first, except for raw
+                // attention (heads, rows, width) and its packed square pattern.
+                const bool pattern = k.name.ends_with(".attn.hook_pattern");
+                const bool heads = pattern || k.name.ends_with(".attn.hook_q") || k.name.ends_with(".attn.hook_k") ||
+                                   k.name.ends_with(".attn.hook_v");
+                auto shape = k.whole;
+                shape[heads ? 1 : 0] = n;
+                if (pattern) shape[2] = n;
+                Tensor t(shape);
+                if (!heads) std::copy_n(src + off * t.numel() / n, t.numel(), t.ptr());
+                else
+                    for (int64_t h = 0; h < shape[0]; ++h) {
+                        if (!pattern)
+                            std::copy_n(src + (h * R + off) * shape[2], n * shape[2], t.ptr() + h * n * shape[2]);
+                        else
+                            for (int64_t r = 0; r < n; ++r)
+                                std::copy_n(src + ((h * R + off + r) * R + off), n, t.ptr() + (h * n + r) * n);
+                    }
+                out[g][k.name] = std::move(t);
+                continue;
+            }
             const float* a = src + off * k.width;
             out[g][k.name] = k.view == GpuBlocks::View::Whole
                                  ? Tensor(k.whole, std::vector<float>(src, src + shape_numel(k.whole)))
@@ -1680,7 +2098,7 @@ bool detail::gradients_on_gpu(const TransformerModel& m, const Tokens& tokens,
                               const NameFilter& filter, ActivationCache* acts, const Hooks* hooks, Tensor& logits,
                               bool last_only) {
     const int64_t T = std::ssize(tokens);
-    detail::Gpu* g = T && !cpu_vjp(m) ? detail::single_pass_gpu(m, 0, T) : nullptr;
+    detail::Gpu* g = T ? detail::single_pass_gpu(m, 0, T) : nullptr;
     if (!g) return false;
     Hooks all;  // the caller's hooks, then (acts) a capture of every activation they leave
     if (hooks) all.extend(*hooks);
@@ -1691,6 +2109,12 @@ bool detail::gradients_on_gpu(const TransformerModel& m, const Tokens& tokens,
     detail::RowBatch rb;
     rb.gpu = g;
     rb.add(0, T);
+    rb.whole = true;
+    if (m.has_per_layer_inputs()) {
+        rb.decoder = std::make_shared<DecoderInputs>();
+        const Segment seg{.len = T, .tokens = &tokens};
+        rb.decoder->prepare(m, rb, x0, {&seg, 1});
+    }
     detail::GradientOptions opt;
     opt.hooks = h;
     opt.all_rows = !last_only;
@@ -1722,11 +2146,15 @@ bool detail::pull_back_on_gpu(const TransformerModel& m, const Tokens& tokens, c
 
     Gpu::Seq s(*gpu);
     GpuBlocks gb{m, s, R, d};
-    int next_slot = saved_slots(L - 1).out + 1;
+    gb.batch = &batch;
+    gb.in_place = true;
+    int& next_slot = gb.next;
+    next_slot = saved_slots(L - 1).out + 1;
     const PassSlots ps(m, next_slot);
     const int inputs = next_slot;  // each layer's RoPE frequencies and ALiBi slopes: no run waits to rewrite them
     next_slot += 2 * static_cast<int>(L);
     const int sums = next_slot;  // each layer's summed gradients
+    next_slot += static_cast<int>(layers.size());
     auto layer_inputs = [&](int64_t l) {
         gb.inv_freq = inputs + 2 * static_cast<int>(l);
         gb.slopes = gb.inv_freq + 1;
@@ -1735,15 +2163,23 @@ bool detail::pull_back_on_gpu(const TransformerModel& m, const Tokens& tokens, c
     float* x0 = s.reserve(ps.layer(0).x, R * d);
     for (int64_t c = 0; c < C; ++c) std::copy_n(e.ptr(), T * d, x0 + c * T * d);
     gb.write_rows(batch, gpu_attention_tiled());
-    std::vector<std::pair<int, int>> qk(static_cast<size_t>(L));
+    if (m.has_per_layer_inputs()) {
+        batch.decoder = std::make_shared<DecoderInputs>();
+        std::vector<Segment> segments(C);
+        for (auto& seg : segments) {
+            seg.len = T;
+            seg.tokens = &tokens;
+        }
+        batch.decoder->prepare(m, batch, Tensor({R, d}, std::vector<float>(x0, x0 + R * d)), segments);
+    }
+    gb.saved.resize(L);
     for (int64_t l = 0; l < L; ++l) {
         const AttnLayerSlots a = ps.attn(l);
         gb.use(a);
         layer_inputs(l);
         gb.write_layer_inputs(l);
         gb.before_attention(l, ps.layer(l));
-        qk[static_cast<size_t>(l)] = gb.qk(l, a.q0, a.k0);
-        gb.attention(l, qk[static_cast<size_t>(l)].first, qk[static_cast<size_t>(l)].second, a.v, 0);
+        if (block_program(m, l).has_attention()) gb.save_attention(l, a);
         gb.after_attention(l, ps.layer(l));
     }
     gb.run();
@@ -1752,7 +2188,10 @@ bool detail::pull_back_on_gpu(const TransformerModel& m, const Tokens& tokens, c
     float* top = s.reserve(kTop, R * d);
     for (size_t i = 0; i < layers.size(); ++i) s.reserve(sums + static_cast<int>(i), C * d);
     std::vector<GpuBlocks::Reported> rep(static_cast<size_t>(L));
+    const int scratch = next_slot;
     for (int64_t n0 = 0; n0 < N; n0 += C) {
+        next_slot = scratch;
+        gb.pending.clear();
         const int64_t n = std::min(C, N - n0);
         std::fill_n(top, R * d, 0.f);
         for (int64_t c = 0; c < n; ++c)
@@ -1767,8 +2206,8 @@ bool detail::pull_back_on_gpu(const TransformerModel& m, const Tokens& tokens, c
             gb.dzs = l & 1 ? kDZ2 : kDZ;
             layer_inputs(l);
             const int base = gb.backward_before(vjp, ps.layer(l), gs, g, rep[static_cast<size_t>(l)]);
-            const auto [q, k] = qk[static_cast<size_t>(l)];
-            gb.attention_backward(l, ps.attn(l), q, k, gb.dzs);
+            if (!block_program(m, l).has_attention()) continue;
+            gb.attention_backward(vjp, ps.attn(l), gb.dzs);
             gb.backward_after(vjp, ps.layer(l), gs, base);
         }
         gb.run();

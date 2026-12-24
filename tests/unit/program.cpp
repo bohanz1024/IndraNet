@@ -31,7 +31,7 @@ void test_tensor_program(const std::string& path) {
     CHECK_THROWS(detail::verify_program(p, cfg, false));
 }
 
-void test_shared_program(const std::string& path) {
+TransformerModel test_shared_program(const std::string& path) {
     auto p = fixture_program("shared", 2048);
     const auto cfg = ModelConfig::from_json(p.config);
     CHECK(p.state[2] == p.state[0]);
@@ -73,7 +73,7 @@ void test_shared_program(const std::string& path) {
     const auto model = TransformerModel::load(path);
     std::remove(path.c_str());
     CHECK(model.kv_source(2) == 0 && model.has_per_layer_inputs());
-    test_gradients(model);
+    return model;
 }
 
 }  // namespace
@@ -166,6 +166,98 @@ void test_program() {
     edit.add_intervention(key, Intervention::scale(0.5f));
     check_close(edited, native.forward(prompt, &edit));
     check_close(loaded.forward(prompt), want);
-    test_shared_program(path);
+    test_gradients(test_shared_program(path));
     test_tensor_program(path);
+}
+
+void test_gpu_program() {
+    const auto path = std::format("/tmp/tfi_gpu_program_{}", ::getpid());
+    const auto shared = test_shared_program(path);
+    if (!shared.gpu()) return;
+    const auto before = device();
+    struct Restore {
+        Device old;
+        ~Restore() { set_device(old); }
+    } restore{before};
+    auto compare = [&](const TransformerModel& m, const std::string& site) {
+        const Tokens tokens{3, 7, 1, 9, 8, 5};
+        const int64_t d = m.cfg().d_model;
+        Tensor u({3, d});
+        for (int i = 0; i < u.numel(); ++i) u.data[i] = std::cos(float(i));
+        const auto seed = [](const Tensor& logits) {
+            Tensor dy(logits.shape);
+            dy.data[dy.numel() - 2] = 1.f;
+            return dy;
+        };
+        Hooks hooks;
+        hooks.add(site, [](const std::string&, Tensor& t) { t.data.front() += 0.5f; });
+        set_device(Device::Cpu);
+        ActivationCache want_grad, want_act;
+        const auto want = m.run_with_gradients(tokens, seed, want_grad, nullptr, &want_act, &hooks);
+        std::vector<Tensor> expected(1, Tensor(u.shape)), got(1, Tensor(u.shape));
+        m.pull_back(tokens, u, 1, 5, {0}, expected, {});
+        const auto last = m.forward(tokens, nullptr, true);
+        set_device(Device::Gpu);
+        ActivationCache grad, act;
+        check_close(m.run_with_gradients(tokens, seed, grad, nullptr, &act, &hooks), want);
+        check_close(m.forward(tokens, &hooks), want);
+        for (const auto& name : m.hook_names()) {
+            check_close(grad.at(name), want_grad.at(name));
+            check_close(act.at(name), want_act.at(name));
+        }
+        m.pull_back(tokens, u, 1, 5, {0}, got, {});
+        check_close(got[0], expected[0]);
+        KVCache cache;
+        m.forward_cached({3, 7, 1}, cache);
+        check_close(m.forward_cached({9, 8, 5}, cache, nullptr, true), last);
+        // A pullback bypasses the readout. Injecting a submission failure
+        // proves that the block program itself reached the device.
+        detail::set_gpu_fail_chunks(1);
+        CHECK_THROWS(m.pull_back(tokens, u, 1, 5, {0}, got, {}));
+        detail::set_gpu_fail_chunks(0);
+    };
+    compare(shared, "blocks.0.attn.hook_v");
+    {
+        const auto p = fixture_program("retry_inputs", 2048);
+        const Tensor table({50, 8}, .25f), offset({8}, .5f), projection({8, 8}, .125f);
+        save_safetensors(path,
+                         {{"embed.weight", "F32", table.shape, table.ptr()},
+                          {"offset", "F32", offset.shape, offset.ptr()},
+                          {"projection", "F32", projection.shape, projection.ptr()}},
+                         {{"tfi_program", detail::program_json(p)}});
+        const auto m = TransformerModel::load(path, WeightFormat::fp16);
+        std::remove(path.c_str());
+        const Tokens t{3, 6, 8, 9, 8, 2, 4, 7};
+        set_device(Device::Cpu);
+        const auto want = m.forward(t);
+        set_device(Device::Gpu);
+        const HalfWatch watch(m);
+        check_close(m.forward(t), want);
+        CHECK(watch.counts().fell_back > 0);
+    }
+    for (const std::string name : {"branched", "mixed_attention"}) {
+        auto p = fixture_program(name, 2048);
+        Tensor table({50, 8});
+        for (int i = 0; i < table.numel(); ++i) table.data[i] = 0.2f * std::sin(float(i));
+        save_safetensors(path, {{"embed.weight", "F32", table.shape, table.ptr()}},
+                         {{"tfi_program", detail::program_json(p)}});
+        const auto m = TransformerModel::load(path);
+        std::remove(path.c_str());
+        CHECK(!detail::block_program(m, 0).has_attention());
+        CHECK(detail::block_program(m, 1).has_attention() == (name == "mixed_attention"));
+        compare(m, name == "branched" ? "output" : "blocks.0.attn.hook_pattern");
+        if (name == "mixed_attention") {
+            Hooks rows;
+            ActivationCache captured, reference;
+            rows.add_pattern_rows(nullptr, {1, 3}, [&](const auto& key, Tensor& t) { captured[key] = t; });
+            const Tokens tokens{2, 3, 4, 5};
+            set_device(Device::Cpu);
+            m.forward(tokens, &rows);
+            captured.swap(reference);
+            set_device(Device::Gpu);
+            m.forward(tokens, &rows);
+            CHECK(reference.size() == 2);
+            for (const auto& [key, t] : reference) check_close(captured.at(key), t);
+        }
+    }
 }

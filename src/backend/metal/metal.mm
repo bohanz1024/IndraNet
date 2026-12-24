@@ -184,6 +184,126 @@ kernel void copy_k(device const float* x [[buffer(0)]], device float* y [[buffer
     if (i < n) y[i] = x[i];
 }
 
+kernel void widen_k(device const half* x [[buffer(0)]], device float* y [[buffer(1)]], constant uint& skip [[buffer(2)]],
+                    uint i [[thread_position_in_grid]]) {
+    y[i] = float(x[i + skip]);
+}
+
+// Matches Gpu::Seq::TensorStep::Layout. One thread per destination, including
+// reverse broadcasts: a thread sums just the axes absent from that operand.
+enum TensorCode : uint { TAdd, TSub, TMul, TDiv, TScale, TSoftcap, TSigmoid, TTranspose, TSlice, TInsert,
+                         TMask, TSum, TMean, TSoftmax, TMatmul };
+struct TensorArgs {
+    TensorCode op;
+    uint grad, rank, repeats, inner, width, start;
+    float number;
+    uint dims[8], xs[8], ys[8];
+};
+static uint3 tensor_indices(constant TensorArgs& a, uint index, uint repeat) {
+    if (!a.rank) return uint3(index);
+    uint3 at = 0;
+    uint stride = 1;
+    for (uint j = a.rank; j-- > 0;) {
+        const bool reduce = (a.grad == 1 && !a.xs[j]) || (a.grad == 2 && !a.ys[j]);
+        const uint c = (reduce ? repeat : index) % a.dims[j];
+        if (reduce) repeat /= a.dims[j];
+        else index /= a.dims[j];
+        at += c * uint3(a.xs[j], a.ys[j], stride);
+        stride *= a.dims[j];
+    }
+    return at;
+}
+
+kernel void tensor_k(device const float* x [[buffer(0)]], device const float* y [[buffer(1)]],
+                     device const float* dy [[buffer(2)]], device float* dst [[buffer(3)]],
+                     constant TensorArgs& a [[buffer(4)]], uint i [[thread_position_in_grid]]) {
+    if (a.op <= TDiv) {
+        float result = 0.f;
+        for (uint r = 0; r < a.repeats; ++r) {
+            const uint3 at = tensor_indices(a, i, r);
+            const float u = x[at.x], v = y[at.y];
+            if (!a.grad) {
+                dst[i] = a.op == TAdd ? u + v : a.op == TSub ? u - v : a.op == TMul ? u * v : u / v;
+                return;
+            }
+            const float d = dy[at.z];
+            const bool left = a.grad == 1;
+            if (a.op == TDiv) result += left ? d / v : (-d / v) * (u / v);
+            else if (a.op == TMul) result += d * (left ? v : u);
+            else result += a.op == TSub && !left ? -d : d;
+        }
+        dst[i] = result;
+    } else if (a.op == TTranspose) {
+        uint target = 0, index = i;
+        for (uint j = a.rank; j-- > 0;) {
+            target += (index % a.dims[j]) * a.xs[j];
+            index /= a.dims[j];
+        }
+        if (a.grad) dst[i] = dy[target];
+        else dst[target] = x[i];
+    } else if (a.op == TSlice || a.op == TInsert) {
+        if (a.grad) {
+            const uint pos = i % a.inner - a.start;
+            dst[i] = pos < a.width ? dy[i / a.inner * a.width + pos] : 0.f;
+        } else {
+            const uint offset = i / a.width * a.inner + a.start + i % a.width;
+            if (a.op == TInsert) dst[offset] = x[i];
+            else dst[i] = x[offset];
+        }
+    } else if (a.op == TMask) {
+        const uint row = i / a.inner % a.width, key = i % a.inner;
+        const bool live = key >= as_type<uint>(y[2 * row]) && key < as_type<uint>(y[2 * row + 1]);
+        dst[i] = live ? (a.grad ? dy[i] : x[i]) : (a.grad ? 0.f : -INFINITY);
+    } else if (a.op == TScale) dst[i] = (a.grad ? dy[i] : x[i]) * a.number;
+    else if (a.op == TSoftcap) {
+        const float t = x[i] / a.number;
+        dst[i] = a.grad ? dy[i] * (1.f - t * t) : a.number * vtanh(t);
+    } else if (a.op == TSigmoid)
+        dst[i] = a.grad ? dy[i] * x[i] * (1.f - x[i]) : 1.f / (1.f + vexp(-x[i]));
+}
+
+// One SIMD group per reduction, even for a strided axis. For the softmax
+// pullback x contains probabilities saved before any intervention.
+kernel void tensor_reduce_k(device const float* x [[buffer(0)]], device const float* dy [[buffer(2)]],
+                            device float* dst [[buffer(3)]], constant TensorArgs& a [[buffer(4)]],
+                            uint row [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
+                            uint lanes [[threads_per_simdgroup]]) {
+    const uint base = row / a.inner * a.width * a.inner + row % a.inner;
+    float total = 0.f;
+    if (a.op != TSoftmax) {
+        const float factor = a.op == TMean ? 1.f / float(a.width) : 1.f;
+        if (a.grad) {
+            for (uint j = lane; j < a.width; j += lanes) dst[base + j * a.inner] = dy[row] * factor;
+        } else {
+            for (uint j = lane; j < a.width; j += lanes) total += x[base + j * a.inner];
+            total = simd_sum(total);
+            if (lane == 0) dst[row] = total * factor;
+        }
+    } else if (a.grad) {
+        for (uint j = lane; j < a.width; j += lanes) {
+            const uint i = base + j * a.inner;
+            total += dy[i] * x[i];
+        }
+        const float dot = simd_sum(total);
+        for (uint j = lane; j < a.width; j += lanes) {
+            const uint i = base + j * a.inner;
+            dst[i] = x[i] * (dy[i] - dot);
+        }
+    } else {
+        float mx = -INFINITY;
+        for (uint j = lane; j < a.width; j += lanes) mx = max(mx, x[base + j * a.inner]);
+        mx = simd_max(mx);
+        for (uint j = lane; j < a.width; j += lanes) {
+            const uint i = base + j * a.inner;
+            const float value = vexp(x[i] - mx);
+            dst[i] = value;
+            total += value;
+        }
+        total = simd_sum(total);
+        for (uint j = lane; j < a.width; j += lanes) dst[base + j * a.inner] /= total;
+    }
+}
+
 // One dispatch for a sparse row selection. Copy bits, including signed zeros.
 kernel void gather_k(device const uint* x [[buffer(0)]], device uint* y [[buffer(1)]],
                      device const uint* rows [[buffer(2)]], constant uint& width [[buffer(3)]],
@@ -1590,6 +1710,7 @@ struct MetalImpl {
     // ... with earlier positions' keys and values in fp16 (a KV cache kept in fp16), and the rounding to it
     id<MTLComputePipelineState> kv_append_k_h, attn_k_h, attn_split_k_h, round_half_k;
     id<MTLComputePipelineState> segment_sum_k, edit_k, project_gather_k, project_apply_k;
+    id<MTLComputePipelineState> tensor_k, tensor_reduce_k, widen_k;
     id<MTLComputePipelineState> act_k, glu_k, add_k, copy_k, gather_k, bias_k, half_k, norm_k, norm_bwd_k, act_bwd_k, glu_bwd_k,
         block_sumsq_k, row_argmax_k, rope_k, rope_pass_k, attn_k, attn_mask_k, attn_mask_k_h, attn_rows_k,
         attn_rows_k_h, attn_delta_k,
@@ -1687,6 +1808,9 @@ struct MetalImpl {
                 glu_k = make("glu_k");
                 add_k = make("add_k");
                 copy_k = make("copy_k");
+                widen_k = make("widen_k");
+                tensor_k = make("tensor_k");
+                tensor_reduce_k = make("tensor_reduce_k");
                 gather_k = make("gather_k");
                 segment_sum_k = make("segment_sum_k");
                 edit_k = make("edit_k");
@@ -1960,19 +2084,20 @@ struct MetalSeq final : Gpu::SeqBackend {
     // thread: each pass has its own Seq, and making kernels costs more than a token's
     // pass. (MPS kernels are not shared across threads; each holds its device, so a device's address can't
     // be reused while its kernels are kept.)
-    MPSMatrixMultiplication* mm(int64_t m, int64_t n, int64_t k, bool trans_w = true) {
-        thread_local std::map<std::tuple<const void*, int64_t, int64_t, int64_t, bool>, MPSMatrixMultiplication*> made;
-        const auto key = std::make_tuple((__bridge const void*)g.device, m, n, k, trans_w);
+    MPSMatrixMultiplication* mm(int64_t m, int64_t n, int64_t k, bool trans_w = true, bool trans_x = false,
+                                bool accumulate = false) {
+        auto key = std::make_tuple((__bridge const void*)g.device, m, n, k, trans_w, trans_x, accumulate);
+        thread_local std::map<decltype(key), MPSMatrixMultiplication*> made;
         auto it = made.find(key);
         if (it != made.end()) return it->second;
         MPSMatrixMultiplication* p = [[MPSMatrixMultiplication alloc] initWithDevice:g.device
-                                                                       transposeLeft:NO
+                                                                       transposeLeft:trans_x ? YES : NO
                                                                       transposeRight:trans_w ? YES : NO
                                                                           resultRows:m
                                                                        resultColumns:n
                                                                      interiorColumns:k
                                                                                alpha:1.0
-                                                                                beta:0.0];
+                                                                                beta:accumulate ? 1.0 : 0.0];
         made.emplace(key, p);
         return p;
     }
@@ -2888,16 +3013,93 @@ struct MetalSeq final : Gpu::SeqBackend {
     }
 
     void encode_op(const S::Copy& o, bool) {
-        need(o.x, o.x_offset + o.n);
+        const int64_t end = o.x_offset + o.n;
+        need(o.x, o.widen ? end / 2 + end % 2 : end);
         need(o.y, o.y_offset + o.n);
         if (o.n == 0) return;
-        const uint32_t cnt = u32(o.n);
+        const uint32_t arg = o.widen ? u32(o.x_offset % 2) : u32(o.n);
+        const NSUInteger offset = o.widen ? o.x_offset / 2 : o.x_offset;
+        auto pipeline = o.widen ? g.widen_k : g.copy_k;
         id<MTLComputeCommandEncoder> e = compute();
-        [e setComputePipelineState:g.copy_k];
-        [e setBuffer:slot(o.x).buf offset:static_cast<NSUInteger>(o.x_offset) * sizeof(float) atIndex:0];
+        [e setComputePipelineState:pipeline];
+        [e setBuffer:slot(o.x).buf offset:offset * sizeof(float) atIndex:0];
         [e setBuffer:slot(o.y).buf offset:static_cast<NSUInteger>(o.y_offset) * sizeof(float) atIndex:1];
-        [e setBytes:&cnt length:sizeof cnt atIndex:2];
-        dispatch(g.copy_k, o.n);
+        [e setBytes:&arg length:sizeof arg atIndex:2];
+        dispatch(pipeline, o.n);
+    }
+
+    // Batch the contiguous suffix of the broadcast dimensions. For a repeated
+    // operand the first product overwrites its gradient and later ones add to it.
+    void tensor_product(const S::TensorStep& o) {
+        const auto& a = o.layout;
+        const NSUInteger m = a.dims[a.rank], n = a.dims[a.rank + 1], k = a.inner;
+        NSUInteger batch = 1;
+        for (int j = int(a.rank) - 1; j >= 0; --j) {
+            if (a.dims[j] > 1 && (!a.xs[j] || !a.ys[j])) break;
+            batch *= a.dims[j];
+        }
+        end_compute();
+        auto matrix = [&](int slot_id, NSUInteger index, NSUInteger rows, NSUInteger cols) {
+            const NSUInteger bytes = rows * cols * sizeof(float);
+            auto d = [MPSMatrixDescriptor matrixDescriptorWithRows:rows
+                                                           columns:cols
+                                                          matrices:batch
+                                                          rowBytes:cols * sizeof(float)
+                                                       matrixBytes:bytes
+                                                          dataType:MPSDataTypeFloat32];
+            return [[MPSMatrix alloc] initWithBuffer:slot(slot_id).buf offset:index * bytes descriptor:d];
+        };
+        for (NSUInteger b = 0; b < o.count / (m * n); b += batch) {
+            NSUInteger ix = 0, iy = 0, index = b;
+            bool accumulate = false;
+            for (int j = int(a.rank) - 1; j >= 0; --j) {
+                const auto pos = index % a.dims[j];
+                index /= a.dims[j];
+                ix += pos * a.xs[j];
+                iy += pos * a.ys[j];
+                if (pos && ((a.grad == 1 && !a.xs[j]) || (a.grad == 2 && !a.ys[j]))) accumulate = true;
+            }
+            if (a.grad == 1) {
+                [mm(m, k, n, true, false, accumulate) encodeToCommandBuffer:cmd
+                                                                 leftMatrix:matrix(o.dy, b, m, n)
+                                                                rightMatrix:matrix(o.y, iy, k, n)
+                                                               resultMatrix:matrix(o.dst, ix, m, k)];
+            } else if (a.grad == 2) {
+                [mm(k, n, m, false, true, accumulate) encodeToCommandBuffer:cmd
+                                                                 leftMatrix:matrix(o.x, ix, m, k)
+                                                                rightMatrix:matrix(o.dy, b, m, n)
+                                                               resultMatrix:matrix(o.dst, iy, k, n)];
+            } else {
+                [mm(m, n, k, false) encodeToCommandBuffer:cmd
+                                               leftMatrix:matrix(o.x, ix, m, k)
+                                              rightMatrix:matrix(o.y, iy, k, n)
+                                             resultMatrix:matrix(o.dst, b, m, n)];
+            }
+        }
+    }
+
+    void encode_op(const S::TensorStep& o, bool) {
+        using T = S::TensorStep;
+        const auto& a = o.layout;
+        static_assert(sizeof(T::Layout) == 128 && TensorKernel::max_rank == 8);
+        need(o.x, o.nx);
+        if (o.y >= 0) need(o.y, o.ny);
+        if (o.dy >= 0) need(o.dy, o.count);
+        need(o.dst, o.output_size());
+        if (a.op == T::Matmul) return tensor_product(o);
+        const bool reduce = a.op == T::Sum || a.op == T::Mean || a.op == T::Softmax;
+        auto pipeline = reduce ? g.tensor_reduce_k : g.tensor_k;
+        id<MTLComputeCommandEncoder> e = compute();
+        [e setComputePipelineState:pipeline];
+        [e setBuffer:slot(o.x).buf offset:0 atIndex:0];
+        if (!reduce) [e setBuffer:slot(o.y >= 0 ? o.y : o.x).buf offset:0 atIndex:1];
+        [e setBuffer:slot(o.dy >= 0 ? o.dy : o.x).buf offset:0 atIndex:2];
+        [e setBuffer:slot(o.dst).buf offset:0 atIndex:3];
+        [e setBytes:&a length:sizeof a atIndex:4];
+        if (reduce) {
+            [e dispatchThreadgroups:MTLSizeMake(o.nx / a.width, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(pipeline.threadExecutionWidth, 1, 1)];
+        } else dispatch(pipeline, a.op == T::Insert ? o.nx : o.output_size());
     }
 
     void encode(const Op& op, bool fp16) {

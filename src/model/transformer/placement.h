@@ -86,12 +86,13 @@ bool gpu_attention_fits(const TransformerModel& m, int64_t layer);
 bool linear_on_gpu(const TransformerModel& m, const RowBatch* batch, const Tensor& x);
 bool unembed_on_gpu(const TransformerModel& m, const RowBatch* batch, const Tensor& normed, int64_t full_rows);
 bool blocks_on_gpu(const TransformerModel& m, const RowBatch& batch, int64_t R, int64_t layer = 0);
+bool attention_on_gpu(const TransformerModel& m, const RowBatch& batch, int64_t layer);
 bool batch_attention_on_gpu(const TransformerModel& m, const RowBatch& batch, int64_t layer);
 // Gradient passes on the GPU (TransformerModel::gradients_rows): whether attention and its backward pass run there too.
-// In GPU-only mode, and in both mode where every layer's run on the neural accelerators: then faster than the
+// In GPU-only mode, for extended attention, and when this region runs on neural accelerators, faster than the
 // CPU's backward pass (M5 Pro, 0.9B model, attribution patching with 4 steps: 3.0 s against 5.0 at 1024 tokens,
 // 8.3 against 23.4 at 2048) and no pattern is kept per segment.
-bool gradient_attention_on_gpu(const TransformerModel& m, Gpu& gpu);
+bool gradient_attention_on_gpu(const TransformerModel& m, Gpu& gpu, int64_t layer);
 // Whether GPU attention uses the tiled kernels (set_gpu_attention_tiled).
 bool gpu_attention_tiled();
 

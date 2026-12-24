@@ -139,7 +139,7 @@ void run_job(const TransformerModel& m, const Job& job, const std::function<void
                     observed = Forward::observed(m, prefix, first);
                 });
                 for (const Segment& s : passes)
-                    if (s.start > observed->positions())
+                    if (observed->positions() && s.start > observed->positions())
                         throw std::invalid_argument("run_job: prefix exceeds baseline");
                 rows.state.device = observed;
             } else if (prefixed) {
@@ -249,8 +249,14 @@ std::vector<ActivationCache> run_gradient_job(const TransformerModel& m, Gradien
                 Forward request{m, passes, Output::none};
                 request.layout();
                 request.rows.gpu = plan.gpu;
-                auto batch = m.gradients_rows(request.input(nullptr), request.rows,
-                                              [&](int64_t, const Tensor& logits) { return dlogits(logits); }, filter);
+                const auto input = request.input(nullptr);
+                if (m.has_per_layer_inputs()) {
+                    for (auto& pass : passes) pass.tokens = &x;
+                    request.rows.decoder = std::make_shared<DecoderInputs>();
+                    request.rows.decoder->prepare(m, request.rows, input, passes);
+                }
+                auto batch = m.gradients_rows(
+                    input, request.rows, [&](int64_t, const Tensor& logits) { return dlogits(logits); }, filter);
                 for (size_t s = 0; s < b.items.size(); ++s) grads[b.items[s]] = std::move(batch[s]);
             }
         } else {

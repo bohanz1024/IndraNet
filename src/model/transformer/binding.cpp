@@ -22,7 +22,8 @@ int hook_point(const std::string& port) {
 }
 
 void bind_tensors(detail::Executable& exe, const DecoderProgram& p, BlockProgram& b, int64_t entry, int64_t end) {
-    exe.composed = exe.cpu_vjp = true;
+    ++exe.tensor_layers;
+    b.attention = end - entry - 1;
     b.heads = b.config.n_heads;
     b.window = b.config.sliding_window.value_or(0);
     exe.hooks.push_back(b.hooks[kHookResidPre]);
@@ -33,7 +34,10 @@ void bind_tensors(detail::Executable& exe, const DecoderProgram& p, BlockProgram
         v.last_use -= entry;
         if (!i) continue;
         for (auto& src : v.inputs) src -= entry;
+        if (v.tensor.op == "normalize" && v.weights.empty())
+            exe.scales.try_emplace(v.shape.back(), Shape{v.shape.back()}, 1.f);
         if (v.tensor.op == "attention") {
+            b.attention = b.steps.size();
             // The contracted attention kernel owns these points, including
             // post-hook keys/values and the observed attention pattern.
             for (int point : {kHookQ, kHookK, kHookV, kHookPattern, kHookZ}) {
@@ -170,11 +174,17 @@ void bind_reverse(detail::Executable& exe, const DecoderProgram& p) {
     for (const auto& rule : p.reverse.steps) {
         const auto& v = p.values[rule.id];
         if (v.op == "tensor") {
-            // The verified pullback uses the forward operand order for
-            // both reads and targets, including repeated edges. Its name
-            // is a user observation, never a native operation role.
-            const int src = static_cast<int>(rule.id - p.entries[v.layer]);
-            exe.reverse.back().steps.push_back({Pullback::tensor, src, -1, kHookPoints});
+            // Localize both edge lists separately. Repeated destinations
+            // are distinct contributions even when their operands alias.
+            auto& block = exe.reverse.back();
+            const auto entry = p.entries[v.layer];
+            auto& local = block.tensors.emplace_back(rule);
+            local.id -= entry;
+            for (auto& id : local.reads) id -= entry;
+            for (auto& id : local.targets) id -= entry;
+            if (rule.op == "attention_vjp") block.attention = block.steps.size();
+            block.steps.push_back({Pullback::tensor, static_cast<int>(local.id), -1, kHookPoints, -1,
+                                   static_cast<int>(block.tensors.size() - 1)});
             continue;
         }
         if (v.layer < 0) {
@@ -248,8 +258,6 @@ bool detail::needs_resume_state(const TransformerModel& m) {
     return exe.side || exe.shared_kv;
 }
 
-bool detail::cpu_vjp(const TransformerModel& m) { return Executable::get(m).cpu_vjp; }
-
 TransformerModel::TransformerModel(const detail::DecoderProgram& p, ModelConfig cfg,
                                    std::map<std::string, Weight> weights, WeightFormat format)
     : cfg_(std::move(cfg)), format_(format), w_(std::move(weights)) {
@@ -260,8 +268,6 @@ TransformerModel::TransformerModel(const detail::DecoderProgram& p, ModelConfig 
         const auto* w = weight_or_null(name);
         return w ? &w->shape : nullptr;
     });
-    for (const auto& [name, w] : w_)
-        if (w.dim() == 2 && name.starts_with("blocks.")) block_weights_ += static_cast<double>(w.numel());
 
     auto exe = std::make_shared<detail::Executable>();
     exe->side = p.layout.side;
@@ -286,12 +292,15 @@ TransformerModel::TransformerModel(const detail::DecoderProgram& p, ModelConfig 
         b.pairs = p.layout.layers[i].pairs;
         if (p.layout.layers[i].value_norm) b.value_norm = Tensor({b.config.head_dim()}, 1.f);
         if (b.source != i) exe->shared_kv = exe->blocks[b.source].shared = true;
-        if (exe->side || b.source != i || b.pairs || !b.value_norm.empty()) exe->cpu_vjp = true;
         if (exe->side) b.output_scale = weight(detail::layer_prefix(i) + "layer_scalar").f32().data.front();
         bind_block(*exe, p, i);
     }
-    exe->hooks.emplace_back("hook_final");
     bind_reverse(*exe, p);
+    for (const auto& [name, w] : w_)
+        if (w.dim() == 2 &&
+            (name.starts_with("blocks.") || (exe->tensor_layers && name != exe->embedding && name != exe->unembedding)))
+            block_weights_ += static_cast<double>(w.numel());
+    exe->hooks.emplace_back("hook_final");
     program_ = std::move(exe);
 }
 

@@ -434,7 +434,7 @@ void Forward::prepare_state(Hooks& hooks) {
         }
     }
     // Even a discarded suffix must attend to K/V at the cache's precision.
-    if ((needs_resume_state(m) || Executable::get(m).composed) && !fresh) rows.gpu = single_pass_gpu(m, 0, rows.rows());
+    if ((needs_resume_state(m) || Executable::get(m).tensor_layers) && !fresh) rows.gpu = single_pass_gpu(m, 0, rows.rows());
     if (rows.fp16) add_kv_rounding(hooks, L);
     if (rows.state.update == StateUpdate::discard) return;
     k.resize(L);

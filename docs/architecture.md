@@ -205,25 +205,35 @@ infers the result of each instruction from its inputs with the same
 [shape rules](../src/model/program/tensor.cpp) as the frontend. It checks
 that a reshape preserves token boundaries, a cross-token product uses
 causally masked probabilities, and the state matches its declared writer.
-A block can have many live values, so binding allocates slots by local
-value index. The same forward and reverse loops dispatch the
-[tensor operations](../src/model/transformer/tensor_ops.cpp). Backward
-saves the intermediate values in the current pass, separately from user
-captures and persistent K/V. Repeated operands receive one contribution
-per use.
+Binding translates forward operands, reverse reads and gradient destinations
+to block-local indices. Each occurrence of a repeated operand contributes
+to the same gradient slot. Recorded passes keep intermediate values separate
+from user captures and persistent K/V. An intervention changes the value
+seen by consumers. Derivatives that use the original result of a softmax,
+sigmoid or softcap keep that result separately.
 
-The CPU executes these steps directly. The Metal recorder maps them to
-device buffers and can record a parallel MLP before attention. Attention
-and MLP regions retain their optimized kernels. The [backward pass](../src/model/transformer/grad.cpp)
-accumulates shared K/V derivatives before reversing the producer projection.
-The per-layer branch also contributes to the embedding gradient. The
-program computes activation derivatives for analysis. Shared K/V,
-proportional rotation, unscaled V normalization and per-layer inputs
-currently select CPU backward. Programs with primitive tensor instructions
-also use CPU backward and host scheduling for the forward pass. Their
-projections can use Metal through the usual placement policy. Fully
-contracted programs retain resident Metal execution where supported.
-Changing a hook or prompt never selects a different model implementation.
+The [CPU kernels](../src/model/transformer/tensor_ops.cpp) and
+[Metal recorder](../src/model/transformer/gpu_tensor.cpp) consume these
+dependencies alongside contracted attention and MLP regions. During Metal
+inference a slot can be reused after its last read within a submission.
+A callback or an instruction beyond the Metal indexing limits can flush
+the submission. The recorder transfers the required values and continues
+recording the next instructions. The general Metal indexing kernels accept
+up to eight axes and signed 32-bit element counts. Contracted attention
+has its own head-width and accelerator checks. An explicit causal mask
+uses a separate allowed key interval for each packed query, including its
+prefix and sliding window.
+
+The [CPU backward pass](../src/model/transformer/grad.cpp) and
+[GPU backward pass](../src/model/transformer/gpu_lowering.cpp) accumulate
+K/V contributions from every shared reader before reporting the producer's
+gradient and reversing rotation, normalization and projection. Proportional
+rotation uses the forward frequency table for its transpose. An unweighted
+V norm retains the original V projection. The side branch scales the residual
+gradient by the layer scalar and adds the contribution through its gate
+and normalized projection.
+The side slices also contribute to the embedding gradient through their
+input projection. These are activation derivatives for analysis.
 
 ### Per-layer inputs and shared attention state
 
@@ -563,13 +573,17 @@ weights per block has a threshold of 100 rows. Placement also depends on the pas
 - Patching and ablation count the work of eligible batches toward GPU startup.
   For decoders with shared K/V or per-layer inputs, eligible batches keep
   attention on Metal. A head size outside the backend's limits or a live
-  host cache keeps attention on the CPU. Ordinary decoders can overlap
-  CPU attention with GPU projections in other batches. For a separate
+  host continuation keeps that attention region on the CPU in mixed mode.
+  Ordinary decoders can overlap CPU attention with GPU projections in
+  other batches. For a separate
   batched unembedding, `placement.gpu_unembed_rows_fp32` normally keeps float32
   work on the CPU. GPU-only mode bypasses this threshold.
 - `run_with_gradients` uses single-pass placement. Attribution steps have their
   own batch plan, counting a forward and backward pass as three forward passes
   for startup. Jacobian lens pullbacks count rows across all directions.
+  They reuse a saved forward pass for successive batches of directions.
+  In mixed mode they use the CPU when any fused attention head exceeds
+  the Metal width limit. GPU-only mode reports the unsupported width.
 
 `gpu_lowering.cpp` records blocks and their backward passes as `Gpu::Seq`
 operations using the same weights and config as the CPU. The

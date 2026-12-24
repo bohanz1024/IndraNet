@@ -104,16 +104,38 @@ def test_text_only(checkpoint, tfi):
     # Cached FP16 execution rounds K/V, including the current rows.
     full = tfi.KVCache()
     reference = model.forward_cached(TOKENS, full)
-    # Splitting the products can move a value across one FP16 rounding boundary.
+    # A one-step FP16 change in an earlier layer can move a small downstream
+    # key by multiple steps (3.05e-5 at layer 3 on x86-64-v3).
     np.testing.assert_allclose(suffix, reference[5:], rtol=np.finfo(np.float16).eps, atol=1e-4)
     np.testing.assert_array_equal(suffix.argmax(axis=1), reference[5:].argmax(axis=1))
     for i in range(6):
-        for part, whole in ((kv.keys, full.keys), (kv.values, full.values)):
-            np.testing.assert_allclose(part(i), whole(i), rtol=np.finfo(np.float16).eps, atol=1e-6)
+        for kind, part, whole in (("keys", kv.keys, full.keys), ("values", kv.values, full.values)):
+            np.testing.assert_allclose(part(i), whole(i), rtol=np.finfo(np.float16).eps, atol=3.1e-5,
+                                       err_msg=f"layer {i} {kind}")
     edited, hooks = model.run_with_cache(TOKENS, hooks={"blocks.2.attn.hook_v": lambda v, name: v * 0},
                                          names=["blocks.4.attn.hook_z"])
     np.testing.assert_array_equal(hooks["blocks.4.attn.hook_z"], 0)
     assert not np.allclose(edited, out)
+
+
+@pytest.mark.parametrize("chunks", [(TOKENS,), (TOKENS[:5], TOKENS[5:])], ids=["whole", "split"])
+def test_fp16_kv_storage(checkpoint, tfi, chunks):
+    model = tfi.TransformerModel.load(str(checkpoint), fp16=True)
+    kv = tfi.KVCache()
+    expected = {}
+
+    # Round each run's own activations independently of the cache implementation.
+    def record(x, name):
+        expected.setdefault(name, []).append(x.astype(np.float16))
+
+    captures = {n: record for n in model.hook_names() if n.endswith((".attn.hook_k", ".attn.hook_v"))}
+    for chunk in chunks:
+        model.forward_cached(chunk, kv, captures=captures)
+    for i in range(6):
+        for kind, read in (("k", kv.keys), ("v", kv.values)):
+            name = f"blocks.{model.kv_source(i)}.attn.hook_{kind}"
+            want = np.concatenate(expected[name], axis=1)
+            np.testing.assert_array_equal(read(i), want, err_msg=f"layer {i} {name}")
 
 
 @pytest.fixture(params=["cpu", "gpu"])

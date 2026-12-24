@@ -407,7 +407,7 @@ void test_gpu_attention_long() {
 }
 
 // The tiled attention kernels straight through Gpu::Seq, against attention in double: one segment after Tp earlier
-// positions (float32 or fp16, as a KV cache keeps them), head sizes 24 to 128, a window, ALiBi and a softcap,
+// positions (float32 or fp16, as a KV cache keeps them), head sizes 24 to 512, a window, ALiBi and a softcap,
 // blocks of 32, 64 and 128 rows; with the neural accelerators' kernel (where the GPU has them) and without. fp32
 // runs within float rounding; fp16 runs (half-precision products) within fp16's; and an fp16 run with a query
 // outside fp16's range is repeated in fp32, giving the fp32 run's result.
@@ -425,7 +425,9 @@ void test_gpu_attention_tiled() {
     for (const Case& c : {Case{24, 4, 2, 20, 0, 0.f, false, false}, Case{128, 2, 1, 37, 50, 4.f, true, true},
                           Case{128, 4, 4, 0, 0, 0.f, false, false}, Case{24, 2, 2, 70, 40, 0.f, true, true},
                           Case{64, 4, 2, 45, 0, 0.f, false, false}, Case{32, 2, 1, 33, 20, 3.f, true, true},
-                          Case{96, 2, 2, 51, 70, 0.f, false, false}}) {
+                          Case{96, 2, 2, 51, 70, 0.f, false, false}, Case{256, 4, 1, 37, 50, 0.f, false, true},
+                          Case{512, 4, 1, 23, 0, 0.f, false, false}, Case{256, 4, 1, 0, 51, 0.f, false, false},
+                          Case{512, 4, 1, 0, 0, 0.f, false, false}}) {
         const int64_t T = 150, H = c.H, Hkv = c.Hkv, D = c.D, Tp = c.Tp, rep = H / Hkv;
         std::mt19937 rng(static_cast<unsigned>(D + Tp));
         std::normal_distribution<float> nd;
@@ -495,6 +497,8 @@ void test_gpu_attention_tiled() {
             s.run(fp16);
             return std::vector<float>(s.data(3), s.data(3) + T * H * D);
         };
+        using Seq = detail::Gpu::Seq;
+        const auto before = Seq::wide_counts();
         for (bool tensor : {true, false}) {  // the neural accelerators' kernel where available, and the tiled one
             detail::set_gpu_attention_tensor(tensor);
             for (int64_t block_rows : {32, 64, 128})
@@ -502,12 +506,49 @@ void test_gpu_attention_tiled() {
                     const std::vector<float> z = run(block_rows, fp16);
                     double err = 0;
                     for (size_t i = 0; i < z.size(); ++i) err = std::max(err, std::fabs(z[i] - want[i]));
-                    CHECK(err < (fp16 ? 4e-3 : 2e-6));
+                    // Wider products accumulate up to four times as many terms.
+                    CHECK(std::ranges::all_of(z, [](float x) { return std::isfinite(x); }));
+                    CHECK(err < (D > 128 ? 4e-6 : fp16 ? 4e-3 : 2e-6));
                 }
             // fp16 with a query of 1e5: repeated in fp32, so exactly the fp32 run (whose own query is that 1e5).
             CHECK(run(64, true, 1e5f) == run(64, false, 1e5f));
         }
         detail::set_gpu_attention_tensor(true);
+        if (!Seq::wide_head(D)) continue;
+        if (gpu->caps().matrix && gpu->caps().local_bytes >= 32768)
+            CHECK(Seq::wide_counts().tiled > before.tiled);
+        if (Tp) continue;
+        // Gradients use FP32 products even with half weights. Compare the
+        // complete forward/backward pair to the original per-row dispatch.
+        std::ranges::copy(q, s.reserve(0, std::ssize(q)));
+        s.reserve(9, T * H);
+        auto* dz = s.reserve(10, T * H * D);
+        for (int64_t i = 0; i < T * H * D; ++i) dz[i] = nd(rng);
+        s.reserve(11, T * H);
+        s.reserve(12, T * H * D);
+        for (int slot : {13, 14}) s.reserve(slot, T * Hkv * D);
+        auto gradient = [&](bool tiled) {
+            // The final forward checks above left blocks of 64 rows in slot 8.
+            const Seq::AttnShape a{T, H, Hkv, D, 0, c.window, scale, c.cap, c.alibi,
+                                   tiled ? (T + 63) / 64 : 0, false, 64};
+            s.attention(0, 1, 2, 3, 1, 2, 6, 7, a, 8, 9);
+            s.attention_backward({0, 1, 2, 3, 10, 9, 6, 7, 8}, 11, 12, 13, 14, a);
+            s.run(false);
+            std::vector<float> out;
+            for (int slot : {12, 13, 14})
+                out.insert(out.end(), s.data(slot), s.data(slot) + T * (slot == 12 ? H : Hkv) * D);
+            return out;
+        };
+        const auto reference = gradient(false), got = gradient(true);
+        double err = 0;
+        for (size_t i = 0; i < got.size(); ++i) err = std::max(err, std::fabs(double(got[i]) - reference[i]));
+        CHECK(std::ranges::all_of(got, [](float x) { return std::isfinite(x); }));
+        CHECK(err < 2e-5);
+        if (gpu->caps().tensor) {
+            const auto after = Seq::wide_counts();
+            CHECK(after.forward - before.forward > after.tiled - before.tiled);
+            CHECK(after.backward > before.backward);
+        }
     }
 }
 

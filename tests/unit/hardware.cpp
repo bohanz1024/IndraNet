@@ -138,4 +138,21 @@ void test_hardware() {
         if (field == 5) other.blocks = 0;
         CHECK(attention_variant(p, other, false, false) == AttentionVariant::automatic);
     }
+
+    // Packed decodes can have many rows but only one per segment.
+    using Seq = Gpu::Seq;
+    CHECK(!Seq::attention_blocks(256, 31, false));
+    CHECK(Seq::attention_blocks(256, 32, false));
+    CHECK(!Seq::attention_blocks(256, 64, true));
+    CHECK(Seq::attention_blocks(256, 128, true));
+    CHECK(Seq::attention_blocks(512, 32, true));
+    CHECK(!Seq::attention_blocks(512, 1, false));
+    p.attention.push_back({256, 1024, 8, 2, true, 3, 8, 6, 0, 0, 512});
+    shape = {513, 8, 2, 256, 0, 512, 1.f, 0, false, 9, false, 64, true};
+    CHECK(attention_variant(p, shape, true, false) == AttentionVariant::row);
+    shape.rows = 512;
+    CHECK(attention_variant(p, shape, true, false) == AttentionVariant::automatic);
+    shape.rows = 1024;
+    shape.window = 0;
+    CHECK(attention_variant(p, shape, true, false) == AttentionVariant::automatic);
 }

@@ -397,16 +397,21 @@ class TransformerModel {
     // there. Later positions stay stored but stale. Replay them in order from that block or
     // earlier, or truncate before continuing. Returns that position's logits, (1, vocab).
     // Hooks see blocks layer.. and hook_final. On the GPU under forward_cached's rules for one token.
-    Tensor rerun_cached(int64_t layer, int64_t pos, Tensor resid, KVCache& cache, const Hooks* hooks = nullptr) const;
+    // The optional state covers a pass beginning at state_start, including this position.
+    Tensor rerun_cached(int64_t layer, int64_t pos, Tensor resid, KVCache& cache, const Hooks* hooks = nullptr,
+                        const ActivationCache* state = nullptr, int64_t state_start = 0) const;
     // Internal, for speculative decoding: position `pos`'s logits, (1, vocab), from `final_out` (1, d_model),
     // what hook_final put out there, the blocks' work at pos standing: the unembedding (and final softcap)
     // only, on the GPU if the cache's copy there holds pos (the pass that computed it ran there).
     Tensor rerun_final(int64_t pos, const Tensor& final_out, const KVCache& cache) const;
-    // Run only blocks layer..n_layers-1 (then the final norm and unembedding), starting from
-    // `resid`, the (T, d_model) input to block `layer`: what hook_resid_pre of that block sees.
-    // With a cached blocks.<layer>.hook_resid_pre this reproduces forward() exactly while skipping
-    // the earlier layers.
-    Tensor forward_from(int64_t layer, Tensor resid, const Hooks* hooks = nullptr) const;
+    // Capture these points with run_with_cache to restart at layer. The first
+    // is the residual, followed by any per-layer inputs and skipped K/V owners.
+    std::vector<std::string> restart_names(int64_t layer) const;
+    // Run blocks layer..n_layers-1 and readout from resid (T, d_model).
+    // Additional dependencies come from state, read only. Captures are
+    // post-hook, so pass only edits that should run on the restored values.
+    Tensor forward_from(int64_t layer, Tensor resid, const Hooks* hooks = nullptr,
+                        const ActivationCache* state = nullptr) const;
     // Internal, for attribution patching (needs batch.gpu): forward and backward passes of
     // several whole sequences stacked together (every segment starts at position 0), from
     // `x0`, the (rows, d_model) input to block 0, on the GPU: attention too in GPU-only mode, or where it and

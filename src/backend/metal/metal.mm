@@ -981,8 +981,8 @@ kernel void attn_bwd_dkv_k(device const float* q [[buffer(0)]], device const flo
 }
 
 
-// Tiled causal attention on the matrix units (flash attention), for head sizes that are multiples of 8 up to
-// 128: one threadgroup of kAttnSG simdgroups per block of up to 8 kAttnSG consecutive query rows of one segment,
+// Tiled causal attention on the matrix units (flash attention) supports multiples of 8 up to 128 and widths
+// 256 and 512. One threadgroup of kAttnSG simdgroups per block of up to 8 kAttnSG consecutive query rows of one segment,
 // for one head; simdgroup i takes rows 8i..8i+7, its queries held in registers. Each tile of AK keys and values
 // is loaded once into threadgroup memory for all the block's rows, and the scores (Q K^T) and outputs (P V) are
 // 8x8 matrix products, with the softmax kept online (a running max and sum per row). A simdgroup skips the
@@ -998,12 +998,13 @@ kernel void attn_bwd_dkv_k(device const float* q [[buffer(0)]], device const flo
 // differing in bits 0 and 3: row reductions are shuffles by 1 and 8.
 constant uint kAttnD [[function_constant(0)]];   // head size
 constant uint kAttnSG [[function_constant(1)]];  // simdgroups per block
-#define AD 128
 #define ATTN_MMA_PARAMS(PT) device const float* q [[buffer(0)]], device const float* k [[buffer(1)]], device const float* v [[buffer(2)]], device float* z [[buffer(3)]], device const PT* pk [[buffer(4)]], device const PT* pv [[buffer(5)]], device const uint* blk [[buffer(6)]], device const float* slopes [[buffer(7)]], constant AttnArgs& a [[buffer(8)]], device float* lse [[buffer(9)]], device const uint* kbase [[buffer(10)]], device atomic_uint* flag [[buffer(11)]], device half* zh [[buffer(12)]], uint tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
-template <typename PT, typename MT>
+template <typename PT, typename MT, uint AD>
 kernel void attn_mma_kt(ATTN_MMA_PARAMS(PT)) {
     constexpr bool kHalf = sizeof(MT) == 2;
-    constexpr uint AK = kHalf ? 32 : 16;  // keys per tile: 16 KB of threadgroup memory either way
+    // Keep each complete K/V tile in threadgroup memory. At 512 FP32
+    // columns the smallest matrix product tile (8 keys) needs 32 KiB.
+    constexpr uint AK = AD == 512 ? 8 : (kHalf ? 4096 : 2048) / AD;
     threadgroup MT Ks[AK * AD], Vs[AK * AD];
     const uint D = kAttnD, nd = D / 8, D4 = D / 4, NT = 32 * kAttnSG;
     const uint b = tgid / a.H, h = tgid % a.H, g = h / (a.H / a.Hkv);
@@ -1119,10 +1120,14 @@ kernel void attn_mma_kt(ATTN_MMA_PARAMS(PT)) {
     }
     if (a.has_lse != 0 && fn == 0) lse[ulong(off + qi) * a.H + h] = m + log(l);
 }
-template [[host_name("attn_mma_k")]] kernel void attn_mma_kt<float, float>(ATTN_MMA_PARAMS(float));
-template [[host_name("attn_mma_k_h")]] kernel void attn_mma_kt<half, float>(ATTN_MMA_PARAMS(half));
-template [[host_name("attn_mma_hk")]] kernel void attn_mma_kt<float, half>(ATTN_MMA_PARAMS(float));
-template [[host_name("attn_mma_hk_h")]] kernel void attn_mma_kt<half, half>(ATTN_MMA_PARAMS(half));
+#define MMA_WIDTH(AD) \
+template [[host_name("attn_mma_k_" #AD)]] kernel void attn_mma_kt<float, float, AD>(ATTN_MMA_PARAMS(float)); \
+template [[host_name("attn_mma_k_h_" #AD)]] kernel void attn_mma_kt<half, float, AD>(ATTN_MMA_PARAMS(half));
+MMA_WIDTH(128)
+MMA_WIDTH(256)
+MMA_WIDTH(512)
+template [[host_name("attn_mma_hk_128")]] kernel void attn_mma_kt<float, half, 128>(ATTN_MMA_PARAMS(float));
+template [[host_name("attn_mma_hk_h_128")]] kernel void attn_mma_kt<half, half, 128>(ATTN_MMA_PARAMS(half));
 
 // One threadgroup per block: the sum of squares of a bm x bn block of a matrix with row stride ld.
 struct BlockArgs { uint ld, bm, bn, nbc; };
@@ -1272,6 +1277,10 @@ const char* const kTensorKernelSource = R"(
 using namespace mpp::tensor_ops;
 struct AttnArgs { uint H, Hkv, D, Tp, window, has_slopes, has_lse, has_kbase; float scale, cap; uint half_out, skip_f32; };
 constant constexpr int SQ = 16, BK = 32;
+// Bound each cooperative output tile to 128 FP32 columns. Wider heads
+// distribute disjoint columns over groups, each using the full head
+// for the score reduction. Narrow heads still use one group.
+constant constexpr int OD = TD > 128 ? 128 : TD, COLS = TD / OD;
 template <typename T>
 using dtensor = tensor<device T, dextents<int32_t, 2>, tensor_inline>;
 
@@ -1284,8 +1293,8 @@ kernel void attn_tensor_kt(device MT* q [[buffer(0)]], device MT* k [[buffer(1)]
                            device atomic_uint* flag [[buffer(12)]], uint tgid [[threadgroup_position_in_grid]],
                            uint sg [[simdgroup_index_in_threadgroup]]) {
     using ext = dextents<int32_t, 2>;
-    const int D = TD;
-    const uint b = tgid / a.H, h = tgid % a.H, g = h / (a.H / a.Hkv);
+    const int D = TD, col = int(tgid % COLS) * OD;
+    const uint b = tgid / (a.H * COLS), h = (tgid / COLS) % a.H, g = h / (a.H / a.Hkv);
     const uint off = blk[4 * b], nq = blk[4 * b + 1], start = blk[4 * b + 2], seg = blk[4 * b + 3];
     if (sg * SQ >= nq) return;
     const uint r0 = off + sg * SQ, nr = min(uint(SQ), nq - sg * SQ);  // this simdgroup's rows
@@ -1301,7 +1310,7 @@ kernel void attn_tensor_kt(device MT* q [[buffer(0)]], device MT* k [[buffer(1)]
     auto nK = dtensor<MT>(k + (ulong(seg) * a.Hkv + g) * D, ext(D, int(off + nq - seg)), array<int32_t, 2>{1, int(a.Hkv * D)});
     auto nV = dtensor<MT>(v + (ulong(seg) * a.Hkv + g) * D, ext(D, int(off + nq - seg)), array<int32_t, 2>{1, int(a.Hkv * D)});
     constexpr auto d1 = matmul2d_descriptor(SQ, BK, TD, false, true);   // S = Q K^T
-    constexpr auto d2 = matmul2d_descriptor(SQ, TD, BK, false, false);  // O += P V
+    constexpr auto d2 = matmul2d_descriptor(SQ, OD, BK, false, false);  // O += P V
     matmul2d<d1, execution_simdgroup> op1;
     matmul2d<d2, execution_simdgroup> op2;
     auto sK = nK.slice(0, 0);
@@ -1319,7 +1328,7 @@ kernel void attn_tensor_kt(device MT* q [[buffer(0)]], device MT* k [[buffer(1)]
         const bool pre = j0 < start;
         const uint jend = pre ? min(start, last + 1) : last + 1;  // this part's keys end here
         sK = pre ? pK.slice(0, int(j0)) : nK.slice(0, int(j0 - start));
-        sV = pre ? pV.slice(0, int(j0)) : nV.slice(0, int(j0 - start));
+        sV = pre ? pV.slice(col, int(j0)) : nV.slice(col, int(j0 - start));
         auto S = op1.template get_destination_cooperative_tensor<decltype(tQ), decltype(sK), float>();
         for (int i = 0; i < S.get_capacity(); ++i) S[i] = 0.f;
         op1.run(tQ, sK, S);
@@ -1375,14 +1384,14 @@ kernel void attn_tensor_kt(device MT* q [[buffer(0)]], device MT* k [[buffer(1)]
         *it /= *f;
     }
     if (a.skip_f32 == 0)
-        O.store(dtensor<float>(z + (ulong(r0) * a.H + h) * D, ext(D, int(nr)), array<int32_t, 2>{1, int(a.H * D)}));
+        O.store(dtensor<float>(z + (ulong(r0) * a.H + h) * D + col, ext(OD, int(nr)), array<int32_t, 2>{1, int(a.H * D)}));
     if (a.half_out != 0)
         for (int i = 0; i < O.get_capacity(); ++i) {
             if (!O.is_valid_element(i)) continue;
             const auto at = O.get_multidimensional_index(i);  // (column, row), as the store's extents
-            if (at[1] < int(nr)) put_half(zh, (ulong(r0 + at[1]) * a.H + h) * D + at[0], O[i], flag);
+            if (at[1] < int(nr)) put_half(zh, (ulong(r0 + at[1]) * a.H + h) * D + col + at[0], O[i], flag);
         }
-    if (a.has_lse != 0)
+    if (a.has_lse != 0 && col == 0)
         for (int i = 0; i < l.get_capacity(); ++i) {
             if (!l.is_valid_element(i)) continue;
             const uint rr = l.get_multidimensional_index(i)[0];
@@ -1390,7 +1399,9 @@ kernel void attn_tensor_kt(device MT* q [[buffer(0)]], device MT* k [[buffer(1)]
         }
 }
 template [[host_name("attn_tensor_k")]] kernel void attn_tensor_kt<float>(device float*, device float*, device float*, device float*, device float*, device float*, device const uint*, device const float*, constant AttnArgs&, device float*, device const uint*, device half*, device atomic_uint*, uint, uint);
+#if TD <= 128
 template [[host_name("attn_tensor_hk")]] kernel void attn_tensor_kt<half>(device half*, device half*, device half*, device float*, device half*, device half*, device const uint*, device const float*, constant AttnArgs&, device float*, device const uint*, device half*, device atomic_uint*, uint, uint);
+#endif
 
 // Attention's backward pass on the neural accelerators, as attn_bwd_dq_k and attn_bwd_dkv_k (the scores recomputed
 // from q, k and the forward pass's lse; delta = dz . z from attn_delta_k), float products, for attn_tensor_kt's
@@ -1426,8 +1437,8 @@ kernel void attn_bwd_dq_tk(device float* q [[buffer(0)]], device float* k [[buff
                            constant AttnArgs& a [[buffer(8)]], device float* dq [[buffer(9)]],
                            uint tgid [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]]) {
     using ext = dextents<int32_t, 2>;
-    const int D = TD;
-    const uint b = tgid / a.H, h = tgid % a.H, g = h / (a.H / a.Hkv);
+    const int D = TD, col = int(tgid % COLS) * OD;
+    const uint b = tgid / (a.H * COLS), h = (tgid / COLS) % a.H, g = h / (a.H / a.Hkv);
     const uint off = blk[4 * b], nq = blk[4 * b + 1], seg = blk[4 * b + 3];
     if (sg * SQ >= nq) return;
     const uint r0 = off + sg * SQ, nr = min(uint(SQ), nq - sg * SQ);  // this simdgroup's rows
@@ -1441,7 +1452,7 @@ kernel void attn_bwd_dq_tk(device float* q [[buffer(0)]], device float* k [[buff
     auto tK = dtensor<float>(k + (ulong(seg) * a.Hkv + g) * D, ext(D, int(last + 1)), ks);
     auto tV = dtensor<float>(v + (ulong(seg) * a.Hkv + g) * D, ext(D, int(last + 1)), ks);
     constexpr auto d1 = matmul2d_descriptor(SQ, BK, TD, false, true);   // S = Q K^T, dP = dZ V^T
-    constexpr auto d2 = matmul2d_descriptor(SQ, TD, BK, false, false);  // dQ += dS K
+    constexpr auto d2 = matmul2d_descriptor(SQ, OD, BK, false, false);  // dQ += dS K
     matmul2d<d1, execution_simdgroup> op1;
     matmul2d<d2, execution_simdgroup> op2;
     auto sK = tK.slice(0, 0);
@@ -1471,10 +1482,11 @@ kernel void attn_bwd_dq_tk(device float* q [[buffer(0)]], device float* k [[buff
         auto dS = op2.template get_left_input_cooperative_tensor<float, float, float>(S);
         auto t = op2.template get_destination_cooperative_tensor<SIn, decltype(sK), float>();
         for (int i = 0; i < t.get_capacity(); ++i) t[i] = 0.f;
-        op2.run(dS, sK, t);
+        auto K = tK.slice(col, int(j0));
+        op2.run(dS, K, t);
         for (int i = 0; i < acc.get_capacity(); ++i) acc[i] += t[i];
     }
-    acc.store(dtensor<float>(dq + (ulong(r0) * a.H + h) * D, ext(D, int(nr)), qs));
+    acc.store(dtensor<float>(dq + (ulong(r0) * a.H + h) * D + col, ext(OD, int(nr)), qs));
 }
 
 kernel void attn_bwd_dkv_tk(device float* q [[buffer(0)]], device float* k [[buffer(1)]],
@@ -1485,8 +1497,8 @@ kernel void attn_bwd_dkv_tk(device float* q [[buffer(0)]], device float* k [[buf
                             device float* dv [[buffer(10)]], device const uint* meta [[buffer(11)]],
                             uint tgid [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]]) {
     using ext = dextents<int32_t, 2>;
-    const int D = TD;
-    const uint b = tgid / a.Hkv, g = tgid % a.Hkv, rep = a.H / a.Hkv;
+    const int D = TD, col = int(tgid % COLS) * OD;
+    const uint b = tgid / (a.Hkv * COLS), g = (tgid / COLS) % a.Hkv, rep = a.H / a.Hkv;
     const uint off = blk[4 * b], nq = blk[4 * b + 1], seg = blk[4 * b + 3];
     if (sg * SQ >= nq) return;
     const uint r0 = off + sg * SQ, nr = min(uint(SQ), nq - sg * SQ);  // this simdgroup's key rows
@@ -1497,7 +1509,7 @@ kernel void attn_bwd_dkv_tk(device float* q [[buffer(0)]], device float* k [[buf
     auto tK = dtensor<float>(k + (ulong(r0) * a.Hkv + g) * D, ext(D, int(nr)), ks);
     auto tV = dtensor<float>(v + (ulong(r0) * a.Hkv + g) * D, ext(D, int(nr)), ks);
     constexpr auto d1 = matmul2d_descriptor(SQ, BK, TD, false, true);   // S^T = K Q^T, dP^T = V dZ^T
-    constexpr auto d2 = matmul2d_descriptor(SQ, TD, BK, false, false);  // dV += P^T dZ, dK += dS^T Q
+    constexpr auto d2 = matmul2d_descriptor(SQ, OD, BK, false, false);  // dV += P^T dZ, dK += dS^T Q
     matmul2d<d1, execution_simdgroup> op1;
     matmul2d<d2, execution_simdgroup> op2;
     auto tQ = dtensor<float>(q + ulong(seg) * a.H * D, ext(D, int(hi)), qs);
@@ -1533,16 +1545,18 @@ kernel void attn_bwd_dkv_tk(device float* q [[buffer(0)]], device float* k [[buf
             auto Pt = op2.template get_left_input_cooperative_tensor<float, float, float>(S);
             auto t = op2.template get_destination_cooperative_tensor<SIn, decltype(sQ), float>();
             for (int i = 0; i < t.get_capacity(); ++i) t[i] = 0.f;
-            op2.run(Pt, sG, t);
+            auto G = tG.slice(col, int(i0));
+            op2.run(Pt, G, t);
             for (int i = 0; i < aV.get_capacity(); ++i) aV[i] += t[i];
             auto dSt = op2.template get_left_input_cooperative_tensor<float, float, float>(P);
             for (int i = 0; i < t.get_capacity(); ++i) t[i] = 0.f;
-            op2.run(dSt, sQ, t);
+            auto Q = tQ.slice(col, int(i0));
+            op2.run(dSt, Q, t);
             for (int i = 0; i < aK.get_capacity(); ++i) aK[i] += t[i];
         }
     }
-    aK.store(dtensor<float>(dk + (ulong(r0) * a.Hkv + g) * D, ext(D, int(nr)), ks));
-    aV.store(dtensor<float>(dv + (ulong(r0) * a.Hkv + g) * D, ext(D, int(nr)), ks));
+    aK.store(dtensor<float>(dk + (ulong(r0) * a.Hkv + g) * D + col, ext(OD, int(nr)), ks));
+    aV.store(dtensor<float>(dv + (ulong(r0) * a.Hkv + g) * D + col, ext(OD, int(nr)), ks));
 }
 )";
 // kKernelSource up to here holds the math helpers (vexp, vtanh, ...) that kTensorKernelSource uses too.
@@ -1732,14 +1746,17 @@ struct MetalImpl {
                 const uint32_t d = static_cast<uint32_t>(D), sg = static_cast<uint32_t>(block_rows / 8);
                 [cv setConstantValue:&d type:MTLDataTypeUInt atIndex:0];
                 [cv setConstantValue:&sg type:MTLDataTypeUInt atIndex:1];
-                const char* name = half_math ? (half_prefix ? "attn_mma_hk_h" : "attn_mma_hk")
+                const char* base = half_math ? (half_prefix ? "attn_mma_hk_h" : "attn_mma_hk")
                                              : (half_prefix ? "attn_mma_k_h" : "attn_mma_k");
+                const auto name = std::format("{}_{}", base, std::max<int64_t>(128, D));
                 NSError* err = nil;
-                id<MTLFunction> f = [lib newFunctionWithName:@(name) constantValues:cv error:&err];
+                id<MTLFunction> f = [lib newFunctionWithName:@(name.c_str()) constantValues:cv error:&err];
                 p = f ? [device newComputePipelineStateWithFunction:f error:&err] : nil;
-                if (!p) throw std::runtime_error(std::string("GPU: could not load kernel ") + name);
-                if (p.maxTotalThreadsPerThreadgroup < static_cast<NSUInteger>(4 * block_rows))
-                    throw std::runtime_error(std::format("GPU: the attention kernel needs {} threads", 4 * block_rows));
+                if (!p || p.maxTotalThreadsPerThreadgroup < static_cast<NSUInteger>(4 * block_rows) ||
+                    p.staticThreadgroupMemoryLength > device.maxThreadgroupMemoryLength) {
+                    if (D <= 128) throw std::runtime_error("GPU: could not load kernel " + name);
+                    p = nil;
+                }
             }
         }
         attn_mma[key] = p;
@@ -1760,7 +1777,7 @@ struct MetalImpl {
     }
     // [0] forward with float products, [1] half, [2] backward dq, [3] backward dk, dv.
     id<MTLComputePipelineState> attn_tensor_pipeline(int64_t D, int which) {
-        if (D != 32 && D != 64 && D != 96 && D != 128) return nil;
+        if (D != 32 && D != 64 && D != 96 && D != 128 && !Gpu::Seq::wide_head(D)) return nil;
         std::scoped_lock lock(attn_tensor_mutex);
         auto it = attn_tensor.find(D);
         if (it == attn_tensor.end()) {
@@ -2527,14 +2544,16 @@ struct MetalSeq final : Gpu::SeqBackend {
         const auto p = profile();
         const auto choice = p && o.lse < 0 && gpu_attention_tensor_on()
                                 ? attention_variant(*p, A, fp16, false) : AttentionVariant::automatic;
-        const bool tiled = A.blocks > 0 && A.D <= 128 && A.D % 8 == 0 && choice != AttentionVariant::row;
+        const bool wide = S::wide_head(A.D);
+        bool tiled = A.blocks > 0 && (A.D <= 128 || wide) && A.D % 8 == 0 && choice != AttentionVariant::row;
         if (tiled) need(o.blk, 4 * A.blocks);
         if (tiled && (A.block_rows < 8 || A.block_rows > 128 || A.block_rows % 8))
             throw std::invalid_argument(std::format(
                 "Gpu::Seq: attention blocks hold 8 to 128 rows, a multiple of 8 (got {})", A.block_rows));
-        // fp16 runs take half-precision products, unless lse is wanted (gradients, the pattern): it must
-        // match the scores those recompute in float.
-        const bool half_math = fp16 && o.lse < 0;
+        // Wide heads retain the original per-row kernel's FP32 score and
+        // probability products even with half weights. LSE consumers also
+        // recompute scores in float. The next linear can still read half z.
+        const bool half_math = fp16 && o.lse < 0 && !wide;
         // The neural accelerators where available: in fp16 runs on fp16 copies of q, k, v and the earlier
         // positions' keys and values (made here, flagging values outside fp16's range); otherwise on the
         // float32 values, unless those keys and values are fp16 (the tiled kernel then).
@@ -2544,6 +2563,7 @@ struct MetalSeq final : Gpu::SeqBackend {
                 ? g.attn_tensor_kernel(A.D, half_math)
                 : nil;
         if (tensor_k) {
+            if (wide) count_wide(false);
             const int64_t nq = A.rows * A.H * A.D, nkv = A.rows * A.Hkv * A.D, np = A.Hkv * A.Tp * A.D;
             const bool copy_prefix = half_math && !A.half_prefix && A.Tp > 0;
             id<MTLComputeCommandEncoder> e = compute();
@@ -2600,13 +2620,20 @@ struct MetalSeq final : Gpu::SeqBackend {
             [e setBuffer:zh offset:0 atIndex:11];
             [e setBuffer:flag offset:0 atIndex:12];
             const NSUInteger threads = NSUInteger(2 * A.block_rows);  // a simdgroup per 16 rows
-            [e dispatchThreadgroups:MTLSizeMake(NSUInteger(u32(A.blocks * A.H)), 1, 1)
+            const auto cols = wide ? A.D / 128 : 1;
+            [e dispatchThreadgroups:MTLSizeMake(NSUInteger(u32(A.blocks * A.H * cols)), 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
             return;
         }
+        // Without a compatible tensor pipeline the wide SIMD implementation
+        // needs a measured win over the row kernel. The calibration sweep
+        // disables tensor dispatch explicitly to measure this alternative.
+        if (wide && gpu_attention_tensor_on() && choice != AttentionVariant::tiled) tiled = false;
+        auto mma = tiled ? g.attn_mma_kernel(A.D, A.block_rows, half_math, A.half_prefix) : nil;
+        tiled = mma != nil;
+        if (wide && tiled) count_wide(false, true);
         id<MTLComputeCommandEncoder> e = compute();
-        [e setComputePipelineState:tiled ? g.attn_mma_kernel(A.D, A.block_rows, half_math, A.half_prefix)
-                                         : (A.half_prefix ? g.attn_k_h : g.attn_k)];
+        [e setComputePipelineState:tiled ? mma : (A.half_prefix ? g.attn_k_h : g.attn_k)];
         [e setBuffer:slot(o.q).buf offset:0 atIndex:0];
         [e setBuffer:slot(o.k).buf offset:0 atIndex:1];
         [e setBuffer:slot(o.v).buf offset:0 atIndex:2];
@@ -2755,6 +2782,7 @@ struct MetalSeq final : Gpu::SeqBackend {
                                        ? g.attn_tensor_bwd(A.D)
                                        : Pipes{};
         if (dq_k && dkv_k) {
+            if (S::wide_head(A.D)) count_wide(true);
             need(o.in.blk, 4 * A.blocks);
             const NSUInteger threads = NSUInteger(2 * A.block_rows);  // a simdgroup per 16 rows
             for (int pass = 0; pass < 2; ++pass) {
@@ -2776,7 +2804,8 @@ struct MetalSeq final : Gpu::SeqBackend {
                     [e setBuffer:slot(o.dv).buf offset:0 atIndex:10];
                     [e setBuffer:slot(o.in.meta).buf offset:0 atIndex:11];
                 }
-                const NSUInteger groups = NSUInteger(u32(A.blocks * (pass == 0 ? A.H : A.Hkv)));
+                const auto cols = S::wide_head(A.D) ? A.D / 128 : 1;
+                const NSUInteger groups = NSUInteger(u32(A.blocks * (pass == 0 ? A.H : A.Hkv) * cols));
                 [e dispatchThreadgroups:MTLSizeMake(groups, 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
             }

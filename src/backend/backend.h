@@ -178,10 +178,11 @@ class Gpu::Seq {
     // segment's first row and its segment's number of rows. Keys and values before the segment's start come from pk, pv
     // (Hkv, Tp, D), the rest from the segment's own rows. Scores are scaled, then softcapped (cap > 0), then ALiBi'd
     // (slopes: one per head, if has_slopes), within `window` keys if window > 0. Float32.
-    // With `blocks` > 0 and D a multiple of 8 up to 128, slot `blk` divides the rows into that many
+    // With `blocks` > 0 and D a multiple of 8 up to 128, or 256 or 512, slot `blk` divides the rows into that many
     // blocks of up to block_rows consecutive rows of one segment (4 uint32 each: first row, rows,
     // segment start position, segment's first row), and each block's keys are read once for all its
-    // rows, on the matrix units (faster). In an fp16 run without lse, those products take fp16 inputs
+    // rows, on the matrix units (faster). Wide heads retain FP32 products. At D <= 128 in an fp16
+    // run without lse, those products take fp16 inputs
     // (queries, keys, values and attention weights rounded to fp16, accumulated in float), like the fp16
     // multiplies; a value outside fp16's range repeats the run in fp32.
     struct AttnShape {
@@ -259,6 +260,17 @@ class Gpu::Seq {
         int64_t dispatches = 0, chunks = 0;
     };
     static SplitCounts split_counts();
+    // Wide-head accelerated dispatches. Forward includes the SIMD-tiled subset.
+    struct WideCounts {
+        int64_t forward = 0, backward = 0, tiled = 0;
+    };
+    static WideCounts wide_counts();
+    static bool wide_head(int64_t width) { return width == 256 || width == 512; }
+    // Below the measured crossover keep row kernels, including packed
+    // short decodes whose combined row count may be large.
+    static bool attention_blocks(int64_t width, int64_t rows_per_segment, bool backward) {
+        return !wide_head(width) || rows_per_segment >= (backward && width == 256 ? 128 : 32);
+    }
     // In fp16 runs, an operation whose output a half-precision multiply reads next (a norm, an activation or
     // GLU, attention's z) writes that fp16 copy itself, flagging values fp16 can't hold as half_k would; and
     // writes no float32 values when nothing else reads them before the slot is overwritten in the same run

@@ -216,6 +216,11 @@ def test_shared_kv_without_side_inputs(tfi, compiler, tmp_path, metal_device_ava
         np.testing.assert_allclose(model.forward_from(0, model.embed(clean)), logits, atol=1e-5)
         with pytest.raises(ValueError, match="skipped shared K/V producer"):
             model.forward_from(4, donor["blocks.3.hook_resid_post"])
+        assert set(model.restart_names(4)) == {"blocks.4.hook_resid_pre", "blocks.1.attn.hook_k", "blocks.1.attn.hook_v"}
+        for start in (1, 2, 3, 4, 5):
+            names = model.restart_names(start)
+            replay = model.forward_from(start, donor[names[0]], state={n: donor[n] for n in names[1:]})
+            np.testing.assert_allclose(replay, logits, atol=1e-5)
         kv = tfi.KVCache()
         model.forward_cached(clean[:3], kv)
         np.testing.assert_allclose(model.forward_cached(clean[3:], kv), logits[3:], atol=1e-5)

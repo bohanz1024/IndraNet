@@ -5,6 +5,8 @@
 
 namespace tfi::detail {
 
+void round_kv(std::span<float> data);
+
 struct GpuKV {
     std::shared_ptr<Gpu> gpu;
     struct Layer {

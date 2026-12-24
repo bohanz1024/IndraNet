@@ -19,6 +19,7 @@ namespace {
 std::atomic<bool> g_attn_tensor{true};
 std::atomic<bool> g_half_outputs{true};
 std::atomic<int64_t> g_split_dispatches{0}, g_split_chunks{0};  // Gpu::Seq::split_counts
+std::atomic<int64_t> g_wide_forward{0}, g_wide_backward{0}, g_wide_tiled{0};
 std::atomic<int64_t> g_half_written{0}, g_f32_skipped{0};       // Gpu::Seq::half_output_counts
 }  // namespace
 
@@ -39,15 +40,17 @@ bool gpu_half_outputs_on() { return g_half_outputs.load(); }
 // the backend. A timing can suppress a variant, never enable one.
 AttentionVariant attention_variant(const Calibration& p, const Gpu::Seq::AttnShape& a, bool half, bool backward) {
     using enum AttentionVariant;
-    if (!a.single_sequence || !a.blocks || a.Tp || a.window || a.cap || a.has_slopes || a.half_prefix ||
-        a.D > 128 || a.D % 8 || a.block_rows % 16) return automatic;
-    const auto* t = p.sample(a.D, a.rows, a.H, a.Hkv, half);
+    if (!a.single_sequence || !a.blocks || a.Tp || a.cap || a.has_slopes || a.half_prefix ||
+        (a.D > 128 && !Gpu::Seq::wide_head(a.D)) || a.D % 8 || a.block_rows % 16) return automatic;
+    const auto* t = p.sample(a.D, a.rows, a.H, a.Hkv, half, a.window);
     if (!t || Gpu::Seq::attn_block_rows(t->rows) != a.block_rows) return automatic;
     if (backward) {
         if (!t->backward_us || !t->tensor_backward_us) return automatic;
         return t->backward_us < .95 * t->tensor_backward_us ? row : tensor;
     }
     const auto baseline = t->tensor_us ? t->tensor_us : t->tiled_us;
+    if (Gpu::Seq::wide_head(a.D) && !t->tensor_us)
+        return t->tiled_us && t->tiled_us < .95 * t->row_us ? tiled : automatic;
     if (t->row_us && t->row_us < .95 * baseline && (!t->tiled_us || t->row_us < t->tiled_us)) return row;
     if (t->tiled_us && t->tiled_us < .95 * baseline) return tiled;
     return automatic;
@@ -56,6 +59,13 @@ AttentionVariant attention_variant(const Calibration& p, const Gpu::Seq::AttnSha
 void count_split(int64_t chunks) {
     ++g_split_dispatches;
     g_split_chunks += chunks;
+}
+void count_wide(bool backward, bool tiled) {
+    ++(backward ? g_wide_backward : g_wide_forward);
+    if (tiled) ++g_wide_tiled;
+}
+Gpu::Seq::WideCounts Gpu::Seq::wide_counts() {
+    return {g_wide_forward.load(), g_wide_backward.load(), g_wide_tiled.load()};
 }
 void count_half_output(bool f32_skipped) {
     ++g_half_written;

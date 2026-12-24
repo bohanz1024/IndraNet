@@ -33,6 +33,7 @@ struct DecoderInputs {
     Tensor side;  // (token rows, layers * side width)
     std::vector<std::pair<Tensor, Tensor>> shared;
     const ActivationCache* baseline = nullptr;
+    int64_t baseline_start = 0;  // absolute position of the baseline's first row
 
     void prepare(const TransformerModel& m, const RowBatch& rows, const Tensor& x, std::span<const Segment> segments);
     void extend(const TransformerModel& m, const RowBatch& rows, int64_t source);
@@ -82,6 +83,7 @@ struct Forward {
     std::span<const int64_t> room{};
     std::vector<Tensor> k{}, v{};
     const ActivationCache* baseline = nullptr;
+    int64_t baseline_start = 0;
 
     void use(KVCache& cache, StateUpdate update);
     void use(KVBatch& batch, StateUpdate update);
@@ -103,7 +105,8 @@ struct Forward {
 };
 
 Tensor single_pass(const TransformerModel& m, Segment s, const Hooks* hooks, bool last_only, KVCache* cache = nullptr,
-                   NameFilter capture = {}, TensorTape* tape = nullptr);
+                   NameFilter capture = {}, TensorTape* tape = nullptr, const ActivationCache* state = nullptr,
+                   int64_t state_start = 0);
 
 // Single-sequence placement with no logits. A negative position retains all rows.
 ActivationCache capture_sequence(const TransformerModel& m, const Tokens& tokens,

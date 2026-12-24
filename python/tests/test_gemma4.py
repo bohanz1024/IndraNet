@@ -185,6 +185,70 @@ def test_embedded_compile(checkpoint, compiled_decoder, tfi):
         assert not np.allclose(edited, expected)
 
 
+def test_restart(compiled_decoder):
+    m = compiled_decoder
+    source, side = "blocks.2.attn.hook_v", "blocks.5.hook_per_layer_input"
+    names = m.restart_names(4)
+    assert names[0] == "blocks.4.hook_resid_pre"
+    assert set(names[1:]) == {f"blocks.{i}.attn.hook_{k}" for i in (2, 3) for k in ("k", "v")} | {
+        "blocks.4.hook_per_layer_input", side}
+    edits = {source: lambda x, n: x * .25, side: lambda x, n: x + .5}
+    expected, state = m.run_with_cache(TOKENS, names=names, hooks=edits)
+    kept = {n: x.copy() for n, x in state.items()}
+    x = state[names[0]]
+    np.testing.assert_allclose(m.forward_from(4, x, state=state), expected, atol=1e-5)
+    replace = {side: lambda x, n: x * 0}
+    np.testing.assert_allclose(m.forward_from(4, x, state, hooks=replace),
+                               m.forward(TOKENS, hooks={**edits, **replace}), atol=1e-5)
+    for name in names:
+        np.testing.assert_array_equal(state[name], kept[name])
+    for key in (side, source):
+        for bad in (None, state[key][..., :-1], state[key][:-1]):
+            incomplete = dict(state)
+            if bad is None:
+                del incomplete[key]
+            else:
+                incomplete[key] = np.ascontiguousarray(bad)
+            with pytest.raises(ValueError, match=key):
+                m.forward_from(4, x, incomplete, hooks={names[0]: lambda x, n: pytest.fail("ran before validation")})
+
+
+@pytest.mark.parametrize("half", [False, True])
+def test_speculative_restart(checkpoint, compiled_decoder, tfi, half):
+    m = tfi.TransformerModel.load(str(checkpoint), fp16=True) if half else compiled_decoder
+    residual, side = "blocks.4.hook_resid_pre", "blocks.5.hook_per_layer_input"
+
+    def generate(k, changes):
+        calls, stats = [], {}
+
+        def edit(x, name):
+            step = len(calls) // 2 + 1
+            calls.append((name, x.copy()))
+            if name == side:
+                # On repair this hook must see the input before the predicted edit.
+                x += .0625
+            elif step in changes:
+                x += .01
+
+        hooks = {residual: edit, side: edit}
+        result = tfi.generate(m, TOKENS, max_new_tokens=10, hooks=hooks, speculate=k, draft=m if k else None, stats=stats)
+        return result, calls, stats
+
+    for changes in ({7}, {3, 6, 7, 9}):
+        expected, calls, _ = generate(0, changes)
+        got, replay, stats = generate(3, changes)
+        if changes == {7}:
+            # After warmup the first proposal needs repair. A full token
+            # replay would discard the two later proposals in this pass.
+            assert stats["drafted"] == stats["accepted"] == stats["reruns"] == 3
+        else:
+            assert stats["drafted"] == stats["reruns"] == 0
+        assert got == expected
+        assert [n for n, _ in replay] == [n for n, _ in calls]
+        for (_, x), (_, y) in zip(replay, calls):
+            np.testing.assert_allclose(x, y, atol=.025 if half else 1e-5)
+
+
 def test_decoder_gradients(compiled_decoder, tfi):
     model = compiled_decoder
     logits = model.forward(TOKENS)

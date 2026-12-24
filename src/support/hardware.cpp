@@ -149,10 +149,12 @@ double Rates::at(int64_t rows) const {
 }
 
 const AttentionTiming* Calibration::sample(int64_t width, int64_t rows, int64_t heads, int64_t kv_heads,
-                                             bool half) const {
+                                            bool half, int64_t window) const {
     const AttentionTiming* best = nullptr;
     for (const auto& t : attention) {
-        if (width != t.width || heads != t.heads || kv_heads != t.kv_heads || half != t.half) continue;
+        if (width != t.width || heads != t.heads || kv_heads != t.kv_heads || half != t.half || window != t.window)
+            continue;
+        if (window && (rows > window) != (t.rows > window)) continue;
         if (rows < t.rows / 2 || rows > 2 * t.rows) continue;
         if (!best || std::abs(rows - t.rows) < std::abs(rows - best->rows)) best = &t;
     }
@@ -175,9 +177,9 @@ std::string profile_json(const Calibration& p) {
     for (const auto& t : p.attention) {
         if (&t != p.attention.data()) text += ',';
         text += std::format("\n    {{\"width\": {}, \"rows\": {}, \"heads\": {}, \"kv_heads\": {}, "
-                            "\"half\": {}, \"row_us\": {}, \"tiled_us\": {}, "
+                            "\"half\": {}, \"window\": {}, \"row_us\": {}, \"tiled_us\": {}, "
                             "\"tensor_us\": {}, \"backward_us\": {}, \"tensor_backward_us\": {}}}",
-                            t.width, t.rows, t.heads, t.kv_heads, t.half, t.row_us, t.tiled_us, t.tensor_us,
+                            t.width, t.rows, t.heads, t.kv_heads, t.half, t.window, t.row_us, t.tiled_us, t.tensor_us,
                             t.backward_us, t.tensor_backward_us);
     }
     return text + "\n  ]}\n}\n";
@@ -223,7 +225,7 @@ Profile read_profile(const std::string& path, std::string* status) {
             p->dispatch_us = metric(g, "dispatch_us");
             p->commit = count(g, "commit", 1, 256);
             p->streams = count(g, "streams", 1, std::min<int64_t>(64, cpu_caps().logical));
-            std::set<std::tuple<int64_t, int64_t, int64_t, int64_t, bool>> seen;
+            std::set<std::tuple<int64_t, int64_t, int64_t, int64_t, bool, int64_t>> seen;
             const auto& samples = g.at("attention");
             if (!samples.is_array() || samples.array.empty()) throw std::invalid_argument("missing attention data");
             for (const auto& obj : samples.array) {
@@ -234,7 +236,9 @@ Profile read_profile(const std::string& path, std::string* status) {
                 t.kv_heads = count(obj, "kv_heads", 1, t.heads);
                 if (t.heads % t.kv_heads) throw std::invalid_argument("invalid head grouping");
                 t.half = obj.at("half").as_bool();
-                if (!seen.emplace(t.width, t.rows, t.heads, t.kv_heads, t.half).second)
+                // Earlier profiles only measured unwindowed attention.
+                if (obj.find("window")) t.window = count(obj, "window", 0, INT32_MAX);
+                if (!seen.emplace(t.width, t.rows, t.heads, t.kv_heads, t.half, t.window).second)
                     throw std::invalid_argument("duplicate sample");
                 t.row_us = metric(obj, "row_us");
                 t.tiled_us = metric(obj, "tiled_us", 0);

@@ -1065,10 +1065,12 @@ struct GpuBlocks {
         return saved[l] = {q, k, v};
     }
 
-    detail::Gpu::Seq::AttnShape attn_shape(int64_t layer, int64_t Tp) const {
+    detail::Gpu::Seq::AttnShape attn_shape(int64_t layer, int64_t Tp, bool backward = false) const {
         const auto& code = detail::block_program(m, layer);
         const auto& c = code.config;
         const int64_t D = code.width;
+        const auto segments = batch ? static_cast<int64_t>(batch->segments_at(layer)) : 1;
+        const bool tiled = segments && detail::Gpu::Seq::attention_blocks(D, R / segments, backward);
         return {R,
                 code.heads,
                 code.kv_heads,
@@ -1078,10 +1080,10 @@ struct GpuBlocks {
                 static_cast<float>(c.attn_scale ? *c.attn_scale : 1.0 / std::sqrt(double(D))),
                 c.attn_logit_softcap ? static_cast<float>(*c.attn_logit_softcap) : 0.f,
                 c.alibi(),
-                blocks,
+                tiled ? blocks : 0,
                 half_prefix && Tp > 0,
                 block_rows,
-                batch && batch->segments_at(layer) == 1};
+                batch && segments == 1};
     }
     // Block `layer`'s attention on the GPU, into zs; with Tp > 0, positions before each segment's
     // start read kPK / kPV (Hkv, Tp, D). Needs write_rows and write_layer_inputs.
@@ -1185,7 +1187,7 @@ struct GpuBlocks {
         const auto [q, k, v] = saved[layer];
         const auto& code = detail::block_program(m, layer);
         const auto& c = code.config;
-        const detail::Gpu::Seq::AttnShape shape = attn_shape(layer, 0);
+        const detail::Gpu::Seq::AttnShape shape = attn_shape(layer, 0, true);
         const int64_t H = shape.H, Hkv = shape.Hkv, D = shape.D;
         const bool rope = code.rotary;
         // Each step writes the next slot; the last writes kDQ / kDK.
@@ -1434,7 +1436,7 @@ Tensor TransformerModel::run_rows(int64_t layer, Tensor x, const detail::RowBatc
         // intact; each layer's RoPE frequencies and ALiBi slopes have slots of their own. No waiting for the GPU between layers.
         const bool gpu_attention = detail::batch_attention_on_gpu(*this, batch, layer);
         auto on_device = [&](int64_t l) { return gpu_attention || detail::attention_on_gpu(*this, batch, l); };
-        bool any_attention = gpu_attention;
+        bool any_attention = gpu_attention && layer < L;
         for (auto l = layer; l < L && !any_attention; ++l) any_attention = on_device(l);
         const bool prefixed = std::ranges::any_of(batch.start, [](int64_t st) { return st > 0; });
         // (Not when a hook function stops the pass: the next run would read what the CPU or the previous run left
@@ -1456,6 +1458,7 @@ Tensor TransformerModel::run_rows(int64_t layer, Tensor x, const detail::RowBatc
         };
         const bool whole_run = !batch.fused && batch.whole && gpu_attention && !prefixed && !stops_pass();
         const bool single_run = batch.fused || whole_run;
+        if (layer == L && !single_run) return x;
         const bool joins = !batch.join.empty();
         if (joins && batch.whole) throw std::logic_error("run_rows: a whole sequence cannot join another segment");
         // q, k, v alternate between two sets of slots by layer, so that a run never overwrites the
@@ -1581,10 +1584,13 @@ Tensor TransformerModel::run_rows(int64_t layer, Tensor x, const detail::RowBatc
         };
         int64_t block_run = gb.runs;
         int cur = kResid0;
-        LayerSlots ls = inference_slots(program_->blocks[layer], layer, cur, out_slot(cur));
-        use_qkv(layer);
-        gb.before_attention(layer, ls);
-        if (!gpu_attention) gb.run();
+        LayerSlots ls{};
+        if (layer < L) {
+            ls = inference_slots(program_->blocks[layer], layer, cur, out_slot(cur));
+            use_qkv(layer);
+            gb.before_attention(layer, ls);
+            if (!gpu_attention) gb.run();
+        }
         for (int64_t l = layer; l < L; ++l) {
             const auto& code = program_->blocks[l];
             const std::string p = layer_prefix(l) + "attn.";
@@ -1745,6 +1751,7 @@ std::vector<ActivationCache> TransformerModel::gradients_rows(const Tensor& x0, 
     const int64_t L = cfg_.n_layers, d = cfg_.d_model, R = batch.rows(), S = std::ssize(batch.start);
     const int64_t V = cfg_.vocab_size;
     if (!batch.gpu) throw std::logic_error("gradients_rows needs a GPU");
+    if (!S) throw std::invalid_argument("gradients_rows: no segments");
     if (x0.dim() != 2 || x0.shape[0] != R || x0.shape[1] != d)
         throw std::invalid_argument("gradients_rows: input must be (rows, d_model), got " + shape_str(x0.shape));
     for (int64_t start : batch.start)
@@ -1779,7 +1786,7 @@ std::vector<ActivationCache> TransformerModel::gradients_rows(const Tensor& x0, 
         return ps.scratch_grads(l);
     };
     std::vector<bool> on_device(L);
-    for (int64_t l = 0; l < L; ++l) on_device[l] = detail::gradient_attention_on_gpu(*this, *batch.gpu, l);
+    for (int64_t l = 0; l < L; ++l) on_device[l] = detail::gradient_attention_on_gpu(*this, *batch.gpu, l, R / S);
     if (std::ranges::find(on_device, true) != on_device.end() || program_->tensor_layers)
         gb.write_rows(batch, detail::gpu_attention_tiled());
     gb.saved.resize(L);

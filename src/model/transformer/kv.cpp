@@ -15,12 +15,12 @@
 
 namespace tfi {
 
-namespace {
 // Keys or values rounded to fp16 values in place, clamped to fp16's finite range: what a KV cache kept in
 // fp16 holds (as the GPU's round_half does).
-void round_to_half_(Tensor& t) {
-    for (float& v : t.data) v = detail::half_to_float(detail::float_to_half(std::clamp(v, -65504.f, 65504.f)));
+void detail::round_kv(std::span<float> data) {
+    for (float& v : data) v = detail::half_to_float(detail::float_to_half(std::clamp(v, -65504.f, 65504.f)));
 }
+namespace {
 // Which layer's keys or values a hook point name is ("blocks.<l>.attn.hook_k" / "hook_v"), read from the
 // name without building strings (every pass of a cached step asks at each hook point); layer -1: neither.
 struct KVHook {
@@ -39,7 +39,7 @@ void add_kv_rounding(Hooks& h, int64_t layers) {
             const int64_t l = kv_hook(n).layer;
             return l >= 0 && l < layers;
         },
-        [](const std::string&, Tensor& a) { round_to_half_(a); });
+        [](const std::string&, Tensor& a) { detail::round_kv(a.data); });
 }
 
 // Slots keep layer indexing stable even for stateless blocks and shared readers.

@@ -175,6 +175,7 @@ a residual stream. Two suffixes then share one prefix. Only the second suffix
 has an ablated attention head.
 
 ```cpp
+#include <algorithm>
 #include <iostream>
 #include "tfi/analysis.h"
 #include "tfi/batch.h"
@@ -188,9 +189,10 @@ int main() {
     TransformerModel m = TransformerModel::load("tiny.safetensors");
     Tokens clean{5, 17, 3, 5, 17}, corrupt{5, 17, 8, 5, 17};
     ActivationCache acts;
-    auto keep = [](const std::string& name) { return name == "blocks.1.hook_resid_pre"; };
+    const auto inputs = m.restart_names(1);
+    auto keep = [&](const std::string& name) { return std::ranges::find(inputs, name) != inputs.end(); };
     Tensor logits = m.run_with_cache(clean, acts, keep);
-    Tensor replay = m.forward_from(1, acts.at("blocks.1.hook_resid_pre"));
+    Tensor replay = m.forward_from(1, acts.at(inputs.front()), nullptr, &acts);
     std::cout << logits.size(0) << " rows, " << replay.size(1) << " logits per row\n";
 
     KVCache kv;
@@ -288,13 +290,14 @@ import tfi
 m = tfi.TransformerModel.load("tiny.safetensors")
 clean = [5, 17, 3, 5, 17]
 corrupt = [5, 17, 8, 5, 17]
-site = "blocks.1.hook_resid_pre"
+inputs = m.restart_names(1)
+site = inputs[0]
 z = "blocks.0.attn.hook_z"
 pattern = "blocks.0.attn.hook_pattern"
-logits, acts = m.run_with_cache(clean, names=[site, z, pattern])
+logits, acts = m.run_with_cache(clean, names=[*inputs, z, pattern])
 assert logits.shape == (len(clean), m.vocab_size)
 assert acts[pattern].shape == (m.layer_heads[0], len(clean), len(clean))
-replay = m.forward_from(1, acts[site])
+replay = m.forward_from(1, acts[site], state=acts)
 np.testing.assert_allclose(replay, logits, rtol=1e-4, atol=1e-5)
 ```
 
@@ -302,7 +305,8 @@ np.testing.assert_allclose(replay, logits, rtol=1e-4, atol=1e-5)
 |---|---|
 | `m.forward(tokens, last_only=False)` | Float32 logits shaped `(T, V)`. With `last_only=True` only the last row is unembedded, giving `(1, V)`. |
 | `m.run_with_cache(tokens, names=None)` | `(logits, activations)`. Omit `names` to capture every point, pass a list to select names or `[]` to capture none. `last_only` changes only the logits. |
-| `m.forward_from(layer, resid)` | Replay from a `(T, d_model)` block input at position zero. Layer `m.n_layers` runs final normalization and readout only. |
+| `m.restart_names(layer)` | Capture names for replay. The first names the input residual, followed by any required per-layer inputs and shared keys and values. |
+| `m.forward_from(layer, resid, state=None, hooks=None)` | Replay from a `(T, d_model)` block input at position zero. Layer `m.n_layers` runs final normalization and readout only. |
 | `m.embed(tokens)`, `m.final_norm(resid)`, `m.logits_from_final(normed)` | Embedding, final normalization and unembedding with any final logit softcap. |
 | `m.forward_cached(tokens, cache)` | Append to a `tfi.KVCache`. Only new rows produce logits and run hooks. |
 | `m.weight_names()`, `m.weight(name)` | List available weights or read one as a float32 array. |
@@ -313,6 +317,20 @@ float32 arrays for residuals and projection bases. Captured arrays own their
 buffers. After release, the engine can reuse them within the
 `memory.capture_pool_bytes` limit. Native passes release the GIL and Python
 callbacks reacquire it.
+
+For a restart, capture all rows for `m.restart_names(layer)` in one pass.
+If only the residual is listed, `m.forward_from(layer, resid)` suffices.
+Otherwise pass the activation dictionary as `state`. The model reads the
+remaining blocks' token-dependent inputs and any shared K/V from skipped
+blocks. It checks the required names and shapes before running hooks.
+The dictionary stays unchanged, so you can replace the residual and reuse
+the same state. Use captures from the same model and sequence unless you
+intend to substitute donor activations.
+
+Captures include the original edits. Hooks at the restart boundary and
+later blocks run on the restored values. Omit an edit already present in
+the captured residual or per-layer input unless you want it applied twice.
+Hooks on skipped K/V producers do not run again.
 
 ## Hook shapes
 
@@ -326,6 +344,7 @@ counts, `D` is its head width and `K` includes any earlier keys.
 | `hook_embed`, `hook_pos_embed`, `hook_final` | `(T, d_model)` | Model-level embeddings, positional embeddings when present, and final normalized rows |
 | `hook_resid_pre`, `hook_resid_mid`, `hook_resid_post` | `(T, d_model)` | Block input, intermediate residual and block output |
 | `hook_attn_in`, `hook_attn_out`, `hook_mlp_in`, `hook_mlp_out` | `(T, d_model)` | Sublayer inputs and outputs. MLP hooks require an MLP. |
+| `hook_per_layer_input` | `(T, side_width)` | Token-dependent side input in models that use one |
 | `attn.hook_q` | `(H, T, D)` | Queries after any QK normalization and RoPE |
 | `attn.hook_k`, `attn.hook_v` | `(Hkv, T, D)` | Keys after any QK normalization and RoPE, and values |
 | `attn.hook_pattern` | `(H, T, K)` | Query weights over keys |

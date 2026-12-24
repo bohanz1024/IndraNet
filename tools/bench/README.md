@@ -77,8 +77,12 @@ The optional GPU section records startup, a synchronized submission and
 incremental dispatch in microseconds. It measures concurrency and submission
 intervals. An alternative interval must improve the geometric mean across
 1-, 32- and 256-row products in both precisions by at least 5%, with no
-case more than 5% slower. Attention timings include shape, precision and
-microseconds for each measured variant. Zero means the variant was skipped.
+case more than 5% slower. Attention timings include shape, precision,
+`window` and microseconds for each measured variant. Zero time means the
+variant was skipped. An absent or zero window means global attention.
+At width 256 the full run also measures a 512-token sliding window
+on both short and clipped sequences. Widths 256 and 512 keep FP32
+attention products in both model precisions.
 
 `--profile` reports why a file was ignored. Profiles expire after 90 days.
 Recalibrate after changing devices, OS versions, backend or CPU math library.

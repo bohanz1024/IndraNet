@@ -47,7 +47,9 @@
   compare all logits with one and two output buffers, and check callback
   counts after preparation, submission and readout failures. Attention tests
   cover long sequences, tiled and split-key
-  kernels, and neural accelerators where available. `run_with_gradients` checks
+  kernels, and neural accelerators where available. Widths 256 and 512
+  check forward values against a double-precision reference and gradients
+  against the row kernels. `run_with_gradients` checks
   every reported activation and gradient with and without editing hooks.
 - **Cache and generation tests** ([analysis.cpp](../tests/unit/analysis.cpp)) compare
   batched suffixes against whole prompts and check shared prefix reads, selected capture
@@ -163,7 +165,9 @@ row mixing. The [native program tests](../tests/unit/program.cpp) also
 exercise the lowered tensor instructions.
 A decoder sharing K/V without side inputs checks head
 patching against whole-prompt edits. The [Gemma tests](../python/tests/test_gemma4.py)
-exercise per-layer inputs with and without K/V sharing. They compare joined
+exercise per-layer inputs with and without K/V sharing. They replay
+residuals with captured inputs, reject malformed state and compare
+speculative hook repairs with ordinary decoding. They compare joined
 Metal passes and multiple batches against CPU patch effects, check
 activation gradients, integrated attribution and Jacobian columns by finite
 differences and compare

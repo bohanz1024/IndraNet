@@ -42,6 +42,7 @@ struct AttentionTiming {
     // A zero means this variant wasn't measured on this device.
     double row_us = 0, tiled_us = 0, tensor_us = 0;
     double backward_us = 0, tensor_backward_us = 0;
+    int64_t window = 0;
 };
 
 struct Calibration {
@@ -53,7 +54,8 @@ struct Calibration {
     int64_t commit = 0, streams = 0;
     std::vector<AttentionTiming> attention;
     bool has_gpu() const { return gpu_gbps > 0; }
-    const AttentionTiming* sample(int64_t width, int64_t rows, int64_t heads, int64_t kv_heads, bool half) const;
+    const AttentionTiming* sample(int64_t width, int64_t rows, int64_t heads, int64_t kv_heads, bool half,
+                                  int64_t window) const;
     // Limit scratch without rejecting a single large request.
     int64_t memory_budget = 0;
 };

@@ -48,6 +48,7 @@ AttentionVariant attention_variant(const Calibration& p, const Gpu::Seq::AttnSha
 
 // The counters behind Seq::split_counts and Seq::half_output_counts.
 void count_split(int64_t chunks);
+void count_wide(bool backward, bool tiled = false);
 void count_half_output(bool f32_skipped);
 
 // The backends built into the library, each made by its own file; null when it has no device.

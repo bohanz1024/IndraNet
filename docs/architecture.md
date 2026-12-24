@@ -265,12 +265,11 @@ joins and submissions. The CPU uses the same row selection with heads
 first. Per-layer inputs follow the active segments and final-row pruning.
 Earlier positions cannot affect the predictor after the last K/V write.
 
-A residual restart needs a baseline if it skips a required producer or
-needs token-dependent inputs. The decoder gradient pass keeps the required
-producer activations even when a Jacobian stops above that layer.
-On a speculative hook mismatch, generation replays
-the token with its confirmed edits. Ordinary decoders retain their partial
-restart and backward paths.
+`restart_names(layer)` lists the residual first, then the remaining
+per-layer inputs and each skipped K/V producer still in use. A restart
+validates these tensors before hooks or cache updates. Ordinary blocks
+need only the residual. The gradient pass keeps the required producer
+activations even when a Jacobian stops above that layer.
 
 ### How hooks survive projection grouping
 
@@ -345,6 +344,12 @@ at that block or earlier, or truncate the tail. Until then, an append or a token
 suffix that would read the whole cache is rejected. A planned residual pass can
 still read any shorter prefix within `valid_`.
 Generation controls replay, truncation, sampling and the `PromptCache` lifecycle.
+Speculative verification records the inputs needed at possible restart
+boundaries for this pass. Per-layer inputs are saved before predicted
+edits so the resumed block can run its hooks once. A skipped producer's
+K/V are saved after edits and rounded to the cache precision on reuse.
+Repair starts no later than the earliest stale block. Missing inputs,
+changed hook routing or a trace require whole-token replay.
 A change confined to `hook_final` uses `rerun_final` to unembed one row and
 leaves every cache entry valid.
 
@@ -636,12 +641,21 @@ after the corrupted baseline. Multiple steps can stack in a batch and
 use the usual calibrated batch plan.
 
 CPU attention uses measured causal block and FP16 prefix tile sizes and a
-direct-query cutoff. Metal compares timings only for ordinary single-sequence
-causal attention with the same precision, head counts, head width and block
-size, and a row count within a factor of two. A measured alternative needs a
-5% advantage. The backend retains the existing eligibility checks. Prefixes,
-packed batches, windows, position slopes, score caps and unmatched shapes
-keep the established kernel choice, including long-prefix split-key dispatch.
+direct-query cutoff. Metal compares timings for single-sequence causal
+attention with matching precision, head counts, head width, block size
+and window, and a row count within a factor of two. Both sequences must
+exceed the window or both must fit. A measured alternative needs a 5%
+advantage. Prefixes, packed batches, position slopes, score caps and
+unmatched shapes keep the default choice, including split-key dispatch.
+
+For head widths 256 and 512 the Metal tensor kernels divide output columns
+into groups of 128. Each group evaluates full-width scores and writes its
+share of the output or gradients. Attention products stay in FP32 even
+with FP16 weights. The next projection can still consume half output.
+Forward uses these kernels from 32 rows per active segment on average.
+Backward needs 128 rows at width 256 and 32 at width 512. Shorter runs
+keep the original dispatch. A measured SIMD tile can win on forward
+passes. Half-precision prefixes retain the row or split-key path.
 
 ### Hooks on the GPU
 

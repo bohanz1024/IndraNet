@@ -129,13 +129,22 @@ The runtime predicts edits from prior calls. It can recognize a row left
 alone, a fixed overwrite, scaling, an offset or a repeating pattern. Once
 the model accepts a proposal, the real hook runs on its recorded activation.
 If the output matches, the runtime keeps the row. Unpredictable edits early
-in the model can limit how many tokens the runtime proposes.
+in the model can limit how many tokens the runtime proposes. Models with
+per-layer inputs or shared K/V also wait for reliable predictions of
+late edits. Once speculation starts, an occasional miss can still be
+repaired from the affected block.
 
 | When a prediction is wrong | What the runtime recomputes |
 |---|---|
 | A block input is available | Replay from the earliest affected block, then repair later accepted rows in order. An edit to `hook_resid_post` can supply the next block's input. |
 | Only `hook_final` differs | Recompute that row's logits. Later rows do not depend on the final readout. |
 | Tracing is on, hooks have moved to other points, or a required input is unavailable | Replay the whole token and discard the remaining proposals. Traces need a consistent set of activations from one pass. |
+
+For models with per-layer inputs or shared K/V, the checking pass keeps
+the additional inputs needed at possible restart blocks. A resumed block
+receives its original per-layer input. If it reads K/V from a skipped
+block, those values already include that block's edits. This keeps each
+confirmed token's hook calls in order without repeating earlier blocks.
 
 A prediction that leaves a row alone or overwrites values must match the hook's output exactly, so an
 edit of any size counts. A predicted scale or offset is compared up to rounding (a relative difference of

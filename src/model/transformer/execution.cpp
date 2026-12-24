@@ -7,6 +7,7 @@
 #include <stdexcept>
 
 #include "core/buffers.h"
+#include "model/transformer/binding.h"
 #include "model/transformer/kv.h"
 #include "model/transformer/impl.h"
 #include "model/transformer/placement.h"
@@ -14,6 +15,41 @@
 namespace tfi {
 
 namespace detail {
+
+namespace {
+// Inputs crossing the restart boundary in addition to the explicit residual.
+// A shared source may have several readers on the far side of the boundary.
+void restart_inputs(const TransformerModel& m, int64_t layer, auto&& visit) {
+    if (!needs_resume_state(m)) return;
+    const auto& program = Executable::get(m);
+    std::vector<bool> seen(layer);
+    for (int64_t l = layer; l < m.cfg().n_layers; ++l) {
+        const auto& b = program.blocks[l];
+        if (program.side) visit(b.side_input, 0, program.side);
+        if (b.source >= layer || seen[b.source]) continue;
+        seen[b.source] = true;
+        const auto& owner = program.blocks[b.source];
+        for (int k : {names::kHookK, names::kHookV}) visit(owner.hooks[k], owner.kv_heads, owner.width);
+    }
+}
+
+void check_restart(const TransformerModel& m, const Segment& s, const ActivationCache* state, int64_t start,
+                   bool cached) {
+    if (start < 0 || start > s.start) throw std::invalid_argument("restart: invalid state start");
+    int64_t count = cached ? 0 : s.len;
+    restart_inputs(m, s.layer, [&](const std::string& name, int64_t heads, int64_t width) {
+        if (!state || !state->contains(name))
+            throw std::invalid_argument(std::format("restart: missing {} '{}' in state",
+                heads ? "skipped shared K/V producer" : "per-layer input", name));
+        const Tensor& t = state->at(name);
+        if (!count && t.dim() == (heads ? 3 : 2)) count = t.shape[heads ? 1 : 0];
+        const Shape expected = heads ? Shape{heads, count, width} : Shape{count, width};
+        if (count <= s.start - start || t.shape != expected || t.numel() != shape_numel(expected))
+            throw std::invalid_argument(std::format("restart: state '{}' expected {} covering position {}, got {}",
+                name, shape_str(expected), s.start, shape_str(t.shape)));
+    });
+}
+}  // namespace
 
 void Forward::layout() {
     const bool single = kind == Kind::sequence;
@@ -111,11 +147,15 @@ Tensor Forward::input(const Hooks* hooks) const {
 Tensor Forward::run() {
     layout();
     const Segment& first = segments.front();
+    if (kind == Kind::sequence && !first.tokens && needs_resume_state(m))
+        check_restart(m, first, baseline, baseline_start, storage != nullptr);
     Hooks hooks;
     const Hooks* active = &hooks;
     if (kind == Kind::sequence && !storage) {
         rows.whole = true;
-        if (first.layer < m.cfg().n_layers) rows.gpu = single_pass_gpu(m, first.layer, first.len, rows.tape != nullptr);
+        // Restarting at the readout still uses the original pass's precision.
+        const auto placement_layer = first.layer == m.cfg().n_layers ? 0 : first.layer;
+        rows.gpu = single_pass_gpu(m, placement_layer, first.len, rows.tape != nullptr);
     }
     if (kind == Kind::sequence && !first.capture_rows) {
         // Plain forward uses the caller's hooks in place. Full captures use the store
@@ -194,6 +234,7 @@ Tensor Forward::run() {
     if (needs_resume_state(m) && first.layer < m.cfg().n_layers) {
         rows.decoder = std::make_shared<DecoderInputs>();
         rows.decoder->baseline = baseline;
+        rows.decoder->baseline_start = baseline_start;
         rows.decoder->prepare(m, rows, x, segments);
     }
     if (rows.state.device && rows.state.update == StateUpdate::overwrite) {
@@ -283,13 +324,15 @@ Tensor Forward::blocks(const TransformerModel& m, int64_t layer, Tensor x, const
 }
 
 Tensor single_pass(const TransformerModel& m, Segment s, const Hooks* hooks, bool last_only, KVCache* cache,
-                   NameFilter capture, TensorTape* tape) {
+                   NameFilter capture, TensorTape* tape, const ActivationCache* state, int64_t state_start) {
     if (last_only) s.pick = {s.len - 1};
     Forward request{m, {&s, 1}, Output::logits};
     request.kind = Forward::Kind::sequence;
     request.shared = hooks;
     request.rows.tape = tape;
     request.capture = std::move(capture);
+    request.baseline = state;
+    request.baseline_start = state_start;
     if (cache) request.use(*cache, s.tokens ? StateUpdate::append : StateUpdate::overwrite);
     return request.run();
 }
@@ -318,10 +361,19 @@ ActivationCache detail::capture_sequence(const TransformerModel& m, const Tokens
     return cache;
 }
 
-Tensor TransformerModel::forward_from(int64_t layer, Tensor x, const Hooks* hooks) const {
-    if (x.dim() != 2 || x.shape[1] != cfg_.d_model)
+std::vector<std::string> TransformerModel::restart_names(int64_t layer) const {
+    if (layer < 0 || layer > cfg_.n_layers) throw std::out_of_range("restart_names: layer out of range");
+    std::vector<std::string> names{layer == cfg_.n_layers
+        ? detail::layer_prefix(layer - 1) + "hook_resid_post" : detail::layer_prefix(layer) + "hook_resid_pre"};
+    detail::restart_inputs(*this, layer, [&](const auto& name, int64_t, int64_t) { names.push_back(name); });
+    return names;
+}
+
+Tensor TransformerModel::forward_from(int64_t layer, Tensor x, const Hooks* hooks, const ActivationCache* state) const {
+    if (x.dim() != 2 || x.shape[1] != cfg_.d_model || x.numel() != shape_numel(x.shape))
         throw std::invalid_argument("forward_from: residual must be (T, d_model), got " + shape_str(x.shape));
-    return single_pass(*this, {.len = x.shape[0], .own = std::move(x), .layer = layer}, hooks, false);
+    return single_pass(*this, {.len = x.shape[0], .own = std::move(x), .layer = layer}, hooks, false,
+                       nullptr, {}, nullptr, state);
 }
 
 Tensor TransformerModel::forward_cached(const Tokens& tokens, KVCache& cache, const Hooks* hooks,
@@ -330,11 +382,13 @@ Tensor TransformerModel::forward_cached(const Tokens& tokens, KVCache& cache, co
 }
 
 Tensor TransformerModel::rerun_cached(int64_t layer, int64_t pos, Tensor resid, KVCache& cache,
-                                      const Hooks* hooks) const {
+                                      const Hooks* hooks, const ActivationCache* state, int64_t state_start) const {
     if (layer < 0 || layer >= cfg_.n_layers)
         throw std::invalid_argument(std::format("rerun_cached: layer {} is not in 0..{}", layer, cfg_.n_layers - 1));
-    if (resid.shape != Shape{1, cfg_.d_model}) throw std::invalid_argument("rerun_cached: resid must be (1, d_model)");
-    return single_pass(*this, {.start = pos, .len = 1, .own = std::move(resid), .layer = layer}, hooks, false, &cache);
+    if (resid.shape != Shape{1, cfg_.d_model} || resid.numel() != cfg_.d_model)
+        throw std::invalid_argument("rerun_cached: resid must be (1, d_model)");
+    return single_pass(*this, {.start = pos, .len = 1, .own = std::move(resid), .layer = layer}, hooks, false,
+                       &cache, {}, nullptr, state, state_start);
 }
 
 Tensor TransformerModel::rerun_final(int64_t pos, const Tensor& final_out, const KVCache& cache) const {

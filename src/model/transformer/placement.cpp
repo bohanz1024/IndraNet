@@ -261,13 +261,14 @@ bool batch_attention_on_gpu(const TransformerModel& m, const RowBatch& batch, in
     return true;
 }
 
-bool gradient_attention_on_gpu(const TransformerModel& m, Gpu& gpu, int64_t layer) {
+bool gradient_attention_on_gpu(const TransformerModel& m, Gpu& gpu, int64_t layer, int64_t rows_per_segment) {
     const auto& b = block_program(m, layer);
     if (!b.has_attention() || gpu_only()) return true;
     if (b.width > Gpu::kMaxHeadDim) return false;
     return g_gpu_attention.load() || b.shared || b.source != layer || b.pairs || !b.value_norm.empty() ||
            !b.tensors.empty() || !b.side_input.empty() ||
-           (g_attn_tiled.load() && gpu_attention_backward_accelerated(gpu, b.width));
+           (g_attn_tiled.load() && Gpu::Seq::attention_blocks(b.width, rows_per_segment, true) &&
+            gpu_attention_backward_accelerated(gpu, b.width));
 }
 
 bool gradients_go_to_gpu(const TransformerModel& m, int64_t T) { return T > 0 && single_pass_gpu(m, 0, T, true) != nullptr; }

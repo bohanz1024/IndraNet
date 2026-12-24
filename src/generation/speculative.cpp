@@ -6,6 +6,7 @@
 #include <map>
 #include <numeric>
 #include <optional>
+#include <set>
 #include <stdexcept>
 
 #include "generation/sampling.h"
@@ -241,9 +242,9 @@ struct Speculative::Impl {
     PassKind kind = PassKind::Plain;
     // Recomputing a token from a block needs its input to the block (hook_resid_pre): from the point there if
     // the caller's hooks are on it, else recorded from each speculative pass.
-    bool resume = false;                    // tokens are computed again from a block rather than from the start
-    std::map<std::string, int64_t> record;  // hook_resid_pre name -> block
-    std::map<int64_t, Tensor> recorded;     // block -> this pass's hook_resid_pre
+    bool resume = false;
+    std::set<std::string> record;
+    ActivationCache recorded;  // this speculative pass only, with row zero at pos
     int64_t n_layers = 0;
 
     const int64_t K;
@@ -285,18 +286,22 @@ struct Speculative::Impl {
         n_layers = model.cfg().n_layers;
         names = model.hook_names();
         for (size_t i = 0; i < names.size(); ++i) index_of[names[i]] = i;
-        // Traces need all activations. Replaying the token also restores
-        // side inputs and any shared K/V producers a restart would skip.
-        resume = !rec && !needs_resume_state(model);
+        resume = !rec;  // traces need every activation
+        // A resumed block runs its own hooks. Keep side inputs before
+        // predicted edits, and skipped producers' K/V after their edits.
+        if (resume && model.has_per_layer_inputs())
+            routed.add_store([this](const std::string& n) {
+                return kind == PassKind::Speculative && n.ends_with(".hook_per_layer_input") && record.contains(n);
+            }, recorded);
         routed.add_filter([this](const std::string& n) { return index_of.contains(n) && cur.changes(n); },
                           [this](const std::string& n, Tensor& a) { at_point(n, a); });
         routed.add_capture(
             [this](const std::string& n) { return index_of.contains(n) && !cur.changes(n) && cur.matches(n); },
             [this](const std::string& n, Tensor& a) { at_point(n, a); });
-        routed.add_capture([this](const std::string& n) { return record.contains(n); },
-                           [this](const std::string& n, Tensor& a) {
-                               if (kind == PassKind::Speculative) recorded[record.at(n)] = a;
-                           });
+        if (resume)
+            routed.add_store([this](const std::string& n) {
+                return kind == PassKind::Speculative && record.contains(n) && !n.ends_with(".hook_per_layer_input");
+            }, recorded);
         if (rec) rec->attach(routed);
     }
 
@@ -380,6 +385,7 @@ struct Speculative::Impl {
         recorded.clear();
         seen.assign(names.size(), 0);
         kind = in.size() > 1 ? PassKind::Speculative : PassKind::Plain;
+        if (resume && kind == PassKind::Speculative) plan_recording();
         L = model.forward_cached(in, cache, pass_hooks(std::ssize(in)), /*last_only=*/false);
         ++stats.steps;
         proposed = std::ssize(proposals);
@@ -392,15 +398,21 @@ struct Speculative::Impl {
         for (auto& [name, point] : points) point.expected = 0;
         for (size_t i = 0; i < names.size(); ++i)
             if (const char md = mode(names[i])) point(i).expected = md;
+    }
+
+    void plan_recording() {
         record.clear();
-        if (!resume) return;
+        std::vector<bool> planned(n_layers);
         for (const auto& [name, point] : points) {
             if (!point.expected) continue;
             for (int64_t b : {point.block, point.resume}) {
-                if (b < 0) continue;
-                const std::string n = std::format("blocks.{}.hook_resid_pre", b);
-                const auto p = points.find(n);
-                if (p == points.end() || !p->second.expected) record[n] = b;
+                if (b < 0 || b >= n_layers || planned[b]) continue;
+                planned[b] = true;
+                const auto inputs = model.restart_names(b);
+                const auto p = points.find(inputs.front());
+                // A routed residual already keeps the input to its hook.
+                const bool have_input = p != points.end() && p->second.expected;
+                record.insert(inputs.begin() + have_input, inputs.end());
             }
         }
     }
@@ -416,10 +428,11 @@ struct Speculative::Impl {
         }
         if (limit > 0) k = std::min(k, limit - 1 - pos);
         if (draft && draft_limit > 0) k = std::min(k, draft_limit + 1 - std::ssize(ctx));
-        // An edit that can't be predicted yet still allows proposals if a token it gets wrong is computed again
-        // from the upper half of the blocks only.
+        // Only a late residual-only repair is cheap enough to speculate
+        // before the edit predictor has earned confidence.
+        const bool cheap_resume = resume && !needs_resume_state(model);
         for (const auto& [name, point] : points)
-            if (k > 0 && point.expected == 2 && !(resume && 2 * point.resume >= n_layers))
+            if (k > 0 && point.expected == 2 && !(cheap_resume && 2 * point.resume >= n_layers))
                 k = std::min(k, point.predictor.confident(static_cast<size_t>(k) + 1) - 1);
         if (k <= 0) return;
         if (draft) {
@@ -540,9 +553,15 @@ struct Speculative::Impl {
             x = input_to(b);
         }
         if (!resume || b < 0 || x.numel() == 0) return recompute_row();
+        if (needs_resume_state(model)) {
+            // Filters can have changed between planning and execution.
+            const auto inputs = model.restart_names(b);
+            for (size_t i = 1; i < inputs.size(); ++i)
+                if (!recorded.contains(inputs[i])) return recompute_row();
+        }
         ++stats.reruns;
         kind = PassKind::Rerun;
-        const Tensor lg = model.rerun_cached(b, pos + row, std::move(x), cache, pass_hooks(1));
+        const Tensor lg = model.rerun_cached(b, pos + row, std::move(x), cache, pass_hooks(1), &recorded, pos);
         std::copy_n(lg.ptr(), lg.numel(), L.ptr() + row * L.shape[1]);
         stale_from = std::min(stale_from, b);
     }
@@ -562,7 +581,7 @@ struct Speculative::Impl {
         if (p != points.end() && seen[p->second.index])
             return static_cast<size_t>(row) <= p->second.in.size() ? p->second.in[static_cast<size_t>(row) - 1]
                                                                    : Tensor();
-        const auto it = recorded.find(b);
+        const auto it = recorded.find(n);
         if (it == recorded.end() || it->second.dim() != 2 || it->second.shape[0] <= row) return {};
         const int64_t d = it->second.shape[1];
         return Tensor({1, d}, std::vector<float>(it->second.ptr() + row * d, it->second.ptr() + (row + 1) * d));

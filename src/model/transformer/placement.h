@@ -112,7 +112,7 @@ bool batch_attention_on_gpu(const TransformerModel& m, const RowBatch& batch, in
 // In GPU-only mode, for extended attention, and when this region runs on neural accelerators, faster than the
 // CPU's backward pass (M5 Pro, 0.9B model, attribution patching with 4 steps: 3.0 s against 5.0 at 1024 tokens,
 // 8.3 against 23.4 at 2048) and no pattern is kept per segment.
-bool gradient_attention_on_gpu(const TransformerModel& m, Gpu& gpu, int64_t layer);
+bool gradient_attention_on_gpu(const TransformerModel& m, Gpu& gpu, int64_t layer, int64_t rows_per_segment);
 // Whether GPU attention uses the tiled kernels (set_gpu_attention_tiled).
 bool gpu_attention_tiled();
 
@@ -139,8 +139,8 @@ void set_gpu_resident(bool on);
 // elsewhere the CPU's attention, overlapping the GPU's work on other batches, is faster than the GPU
 // kernels (tiled: 0.83-0.94x at 128 tokens, 0.59-0.86x at 512).
 void set_gpu_attention(bool on);
-// For tests (with a GPU backend): false computes GPU attention with the per-row kernel instead of the tiled one
-// (head sizes that are multiples of 8 up to 128; other heads always use the per-row kernel).
+// For tests, disable tiled GPU attention. Eligible widths are multiples of 8
+// through 128 and, for sufficiently long segments, 256 and 512.
 void set_gpu_attention_tiled(bool on);
 
 }  // namespace detail

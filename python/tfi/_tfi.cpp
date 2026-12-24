@@ -797,17 +797,36 @@ NB_MODULE(_tfi, mod) {
                 return to_numpy(std::move(t));
             },
             "tokens"_a, "The input to block 0, (T, d_model).")
+        .def("restart_names", &TransformerModel::restart_names, "layer"_a,
+             "Capture these names with run_with_cache. The first is the input residual for forward_from.")
         .def(
             "forward_from",
-            [](const TransformerModel& m, int64_t layer, const FloatIn& resid) {
+            [](const TransformerModel& m, int64_t layer, const FloatIn& resid, std::optional<nb::dict> state,
+               std::optional<nb::dict> hooks) {
                 Tensor r = from_numpy(resid), logits;
+                HookContext ctx{m};
+                std::optional<Hooks> h = python_hooks(ctx, hooks, std::nullopt);
+                ActivationCache deps;
+                if (state) {
+                    const auto names = m.restart_names(layer);
+                    for (size_t i = 1; i < names.size(); ++i) {
+                        const auto key = nb::str(names[i].c_str());
+                        if (!state->contains(key)) continue;
+                        FloatIn a;
+                        if (!nb::try_cast((*state)[key], a))
+                            throw std::invalid_argument("forward_from: expected a float array for " + names[i]);
+                        deps[names[i]] = from_numpy(a);
+                    }
+                }
                 {
                     nb::gil_scoped_release release;
-                    logits = m.forward_from(layer, std::move(r));
+                    logits = m.forward_from(layer, std::move(r), h ? &*h : nullptr, state ? &deps : nullptr);
                 }
                 return to_numpy(std::move(logits));
             },
-            "layer"_a, "resid"_a, "Run blocks layer.. from their input resid (T, d_model); returns the logits.")
+            "layer"_a, "resid"_a, "state"_a = nb::none(), "hooks"_a = nb::none(),
+            "Run from resid (T, d_model) at layer. Supply the run_with_cache dictionary as state for per-layer "
+            "inputs and skipped shared K/V. Captures already include edits. Hooks run on the restored values.")
         .def(
             "final_norm",
             [](const TransformerModel& m, const FloatIn& resid) {

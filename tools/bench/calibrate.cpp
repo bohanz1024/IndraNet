@@ -127,7 +127,8 @@ void measure_cpu(Calibration& p, Samples time, const Weight& w32, const Weight& 
     p.cpu_attention_gmac = double(rows) * (rows + 1) * D / (1000 * causal(p.causal_block));
 }
 
-AttentionTiming measure_attention(Gpu& gpu, Samples time, int64_t d, int64_t rows, int64_t H, bool half) {
+AttentionTiming measure_attention(Gpu& gpu, Samples time, int64_t d, int64_t rows, int64_t H, bool half,
+                                  int64_t window = 0) {
     using Seq = Gpu::Seq;
     Seq s(gpu);
     const int64_t G = H / 4;
@@ -148,7 +149,7 @@ AttentionTiming measure_attention(Gpu& gpu, Samples time, int64_t d, int64_t row
         tiles[4 * i + 1] = std::min(block, rows - i * block);
         tiles[4 * i + 2] = tiles[4 * i + 3] = 0;
     }
-    Seq::AttnShape shape{rows, H, G, d, 0, 0, float(1. / std::sqrt(double(d))), 0, false, 0, false, block};
+    Seq::AttnShape shape{rows, H, G, d, 0, window, float(1. / std::sqrt(double(d))), 0, false, 0, false, block};
     auto measure = [&](bool tiled, bool tensor, bool reverse = false) {
         set_gpu_attention_tensor(tensor);
         shape.blocks = tiled ? count : 0;
@@ -167,8 +168,15 @@ AttentionTiming measure_attention(Gpu& gpu, Samples time, int64_t d, int64_t row
         }) / times;
     };
     AttentionTiming t{d, rows, H, G, half};
+    t.window = window;
     t.row_us = measure(false, false);
-    if (gpu.caps().matrix && d <= 128 && d % 8 == 0) t.tiled_us = measure(true, false);
+    if (gpu.caps().matrix && (d <= 128 || Seq::wide_head(d)) && d % 8 == 0) {
+        // A wide tile can exceed a particular GPU's threadgroup limits.
+        // Do not label a fallback to the row kernel as a tile measurement.
+        const auto before = Seq::wide_counts().tiled;
+        const auto us = measure(true, false);
+        if (d <= 128 || Seq::wide_counts().tiled > before) t.tiled_us = us;
+    }
     if (gpu.caps().tensor && gpu.attention_tensor_available(d)) t.tensor_us = measure(true, true);
     if (!half) {
         t.backward_us = measure(false, false, true);
@@ -245,11 +253,13 @@ void measure_gpu(Calibration& p, Samples time, const Weight& w32, const Weight& 
         });
     });
     for (const auto d : {32, 64, 96, 128, 256, 512}) {
-        if (time.quick && d != 64 && d != 128) continue;
-        for (const auto rows : {32, 128, 512}) {
-            if (time.quick && rows == 512) continue;
+        if (time.quick && d != 64 && d != 128 && !Gpu::Seq::wide_head(d)) continue;
+        for (const auto rows : {32, 128, 512, 1024}) {
+            if (time.quick && rows > 128) continue;
+            if (rows == 1024 && d != 256) continue;
             for (bool half : {false, true}) {
-                p.attention.push_back(measure_attention(*gpu, time, d, rows, 8, half));
+                if (rows <= 512) p.attention.push_back(measure_attention(*gpu, time, d, rows, 8, half));
+                if (d == 256) p.attention.push_back(measure_attention(*gpu, time, d, rows, 8, half, 512));
                 if (d == 128) p.attention.push_back(measure_attention(*gpu, time, d, rows, 32, half));
             }
         }

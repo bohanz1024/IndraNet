@@ -7,6 +7,7 @@
 #include <numbers>
 
 #include "model/transformer/binding.h"
+#include "model/transformer/kv.h"
 
 namespace tfi::detail {
 
@@ -74,16 +75,21 @@ void DecoderInputs::restore(const TransformerModel& m, const RowBatch& rows, int
             throw std::invalid_argument("invalid baseline K/V shape");
         for (size_t s = 0; s < rows.start.size() && rows.offset[s] < total; ++s) {
             if (rows.offset[s] < active) continue;
-            if (rows.start[s] > src.shape[1] - rows.len[s])
+            const auto offset = rows.start[s] - baseline_start;
+            if (offset < 0 || offset > src.shape[1] - rows.len[s])
                 throw std::invalid_argument("baseline K/V does not cover the resumed positions");
             for (int64_t h = 0; h < H; ++h) {
-                const float* from = src.ptr() + (h * src.shape[1] + rows.start[s]) * D;
+                const float* from = src.ptr() + (h * src.shape[1] + offset) * D;
                 if (heads_first) std::copy_n(from, rows.len[s] * D, dst + (h * total + rows.offset[s]) * D);
                 else
                     for (int64_t r = 0; r < rows.len[s]; ++r)
                         std::copy_n(from + r * D, D, dst + ((rows.offset[s] + r) * H + h) * D);
             }
         }
+        // A cached repair restores post-hook observations. The original
+        // cached pass rounded them after the hooks, before any reader.
+        if (rows.fp16 && rows.state.update == StateUpdate::overwrite)
+            round_kv({dst, static_cast<size_t>(H * total * D)});
     };
     copy(keys, baseline->at(b.hooks[names::kHookK]));
     copy(values, baseline->at(b.hooks[names::kHookV]));
@@ -118,13 +124,14 @@ void DecoderInputs::gather(const TransformerModel& m, const RowBatch& rows, int6
     for (size_t s = 0; s < segments; ++s) {
         // Last-row pruning selects one predictor per segment after attention.
         const auto offset = keep ? rows.len[s] - 1 : 0;
+        const auto start = rows.start[s] - baseline_start;
         if (rows.offset[s] >= tokens &&
-            (!saved || saved->dim() != 2 || saved->shape[1] != width || rows.start[s] > saved->shape[0] - rows.len[s]))
+            (!saved || saved->dim() != 2 || saved->shape[1] != width || start < 0 || start > saved->shape[0] - rows.len[s]))
             throw std::invalid_argument("invalid per-layer input baseline");
         for (int64_t i = offset; i < rows.len[s]; ++i) {
             const int64_t id = rows.offset[s] + i;
             const float* src = id < tokens ? side.ptr() + id * side.shape[1] + layer * width
-                                           : saved->ptr() + (rows.start[s] + i) * width;
+                                           : saved->ptr() + (start + i) * width;
             std::copy_n(src, width, into + r++ * width);
         }
     }

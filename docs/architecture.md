@@ -123,14 +123,22 @@ outputs and state updates. A branch or scan has nested graphs with explicit
 arguments. There are no Python callbacks in the saved program.
 
 ```text
-mdl.decoder(checkpoint) → v1 decoder → optional MLIR schedule → TransformerModel
-@mdl.model              → v2 graph   → optional MLIR schedule → GraphModel
+config       → mdl.decoder(checkpoint) → v1 decoder → optional MLIR schedule → TransformerModel
+tfi_program  → mdl.decoder(checkpoint) → v2 graph   → optional MLIR schedule → GraphModel
+@mdl.model                            → v2 graph   → optional MLIR schedule → GraphModel
 
 GraphModel.forward(inputs, state, hooks)
   → bind dimensions → run operations and selected regions → outputs, next state
 GraphModel.gradients(inputs, seeds, state, hooks)
   → record the forward pass → reverse executed regions → named gradients
 ```
+
+The [Gemma 4 E4B text importer](../python/indranet_hf/gemma4.py) builds a
+version 2 graph at conversion time. It uses parameter declarations to select
+text weights, then stores the graph alongside them as `tfi_program`.
+`GraphModel.load` can bind the file directly. Local and global attention,
+per-layer embeddings and cross-layer reuse of K/V are graph operations and
+dependencies. The runtime has no model-specific Gemma branch.
 
 The [verifier](../src/model/graph/program.cpp) checks types, dominance,
 symbolic shape equations, regions and state before binding. The same code

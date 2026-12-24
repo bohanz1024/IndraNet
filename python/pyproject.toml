@@ -14,7 +14,7 @@ dependencies = ["torch>=2.1", "numpy"]
 
 [project.optional-dependencies]
 dev = ["pytest", "transformers", "nanobind"]   # transformers: the converter's golden tests; nanobind: the tfi bindings' build
-hf = ["huggingface_hub"]           # indranet_hf downloading from the Hub (local folders need only numpy)
+hf = ["huggingface_hub"]           # download checkpoints from the Hub
 
 [tool.setuptools.packages.find]
 include = ["indranet*"]

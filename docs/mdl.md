@@ -10,10 +10,11 @@ code nor LLVM.
 
 | Goal | Definition | Bound model |
 |---|---|---|
-| Run a supported decoder with generation, KV caches, lens or patching | `mdl.decoder(checkpoint)` | `tfi.TransformerModel` |
+| Run a specialized decoder with generation, KV caches, lens or patching | `mdl.decoder(checkpoint)` with a v1 config | `tfi.TransformerModel` |
+| Load a checkpoint containing a graph, including Gemma 4 E4B text | `mdl.decoder(checkpoint)` with an embedded v2 program | `tfi.GraphModel` |
 | Compose tensor operations, pass explicit state and inspect results or gradients | `@mdl.model` | `tfi.GraphModel` |
 
-Both definitions produce a `Program`. Its `text` is portable JSON. Use `save`
+Each definition produces a `Program`. Its `text` is portable JSON. Use `save`
 to write it, `bind` to attach weights, or `compile` to produce an offline
 schedule. A model built with `@mdl.model` remains a general graph even if it
 implements the same equations as a supported decoder.
@@ -42,7 +43,7 @@ def recurrence(width):
 program = recurrence(4)
 model = program.bind(weights={"transition": np.eye(4, dtype=np.float32)})
 data = {"x": np.full((3, 4), 0.2, dtype=np.float32)}
-initial = {"h": np.zeros(4, dtype=np.float32)}
+initial = model.initial_state()
 out, state, cache = model.forward(data, initial, names=["history"])
 continued, _, _ = model.forward(data, state)
 edited, _, _ = model.forward(data, initial, hooks={"history": lambda x, name: x * 0})
@@ -55,6 +56,10 @@ model outputs. The second holds the next state. Reuse it to continue, keep an
 earlier state to branch, or discard it. The third contains captured values.
 The original state stays unchanged. The edit above changes the whole stacked
 history after the scan, including the value read by `last`.
+
+`model.initial_state()` returns fresh zeros for fixed shapes and sets dynamic
+axes to length zero. Use it for empty histories. Supply your own state when
+a dynamic axis represents a nonempty batch or the initial values are learned.
 
 ## Writing a definition
 
@@ -98,7 +103,7 @@ history after the scan, including the value read by `last`.
 |---|---|
 | `+`, `-`, `*`, `/`, unary `-`, `constant`, `scale` | Elementwise arithmetic with trailing-axis broadcasting and scalar floats |
 | `@`, `matmul`, `linear(x, w, bias=None)`, `embedding(ids, w)` | Matrix products with broadcast batch axes, affine projections using `[out, in]` weights, row lookup |
-| `normalize(x, w, bias=None, norm="rmsnorm", eps=1e-5)` | Last-axis RMSNorm or `"layernorm"`. Only LayerNorm accepts a bias |
+| `normalize(x, weight=None, bias=None, norm="rmsnorm", eps=1e-5)` | Last-axis RMSNorm with optional scale. LayerNorm requires a scale and accepts a bias |
 | `activate(x, mode)`, `softcap(x, cap)` | `relu`, `relu2`, `silu`, `sigmoid`, `tanh`, `gelu`, `gelu_tanh`, or a scaled tanh cap |
 | `identity`, `reshape(x, shape)`, `transpose(x, axes)` | Reshape preserves the product of the static dimensions and the symbolic factors |
 | `slice(x, axis, start, stop)`, `concat(*xs, axis=0)`, `last(x)` | Half-open slice with fixed nonnegative bounds, join along one axis, final element along axis zero |
@@ -131,8 +136,7 @@ export_model(DecoderLM(cfg), "example.safetensors")
 program = decoder(19, 8, 2, 16, 2)
 program.save("example.json")
 model = program.bind("example.safetensors")
-empty = {f"blocks.{i}.attn.{key}": np.empty((2, 0, 4), np.float32)
-         for i in range(2) for key in "kv"}
+empty = model.initial_state()
 tokens = {"tokens": np.array([3, 1, 7], np.int64), "positions": np.arange(3, dtype=np.int64)}
 out, prefix, cache = model.forward(tokens, empty, names=["blocks.0.attn.hook_pattern"])
 print(out["logits"].shape, prefix["blocks.0.attn.k"].shape)
@@ -141,6 +145,45 @@ print(out["logits"].shape, prefix["blocks.0.attn.k"].shape)
 For the same checkpoint, `mdl.decoder("example.safetensors").bind("example.safetensors")`
 returns the optimized transformer. Use it for decoder-specific analysis,
 generation, batched suffixes and partial recomputation.
+
+## Gemma 4 E4B text
+
+[Convert the checkpoint](../python/indranet_hf/README.md#gemma-4-e4b-text)
+first. This example uses the E4B-IT single-turn template with thinking disabled.
+It captures a residual and continues the sequence by passing only new tokens.
+
+```python
+import numpy as np
+import tfi
+
+path = "gemma-4-e4b-it-text-fp16.safetensors"
+model = tfi.GraphModel.load(path, fp16=True)
+tokenizer = tfi.Tokenizer.from_json(tfi.read_metadata(path)["tokenizer"])
+prompt = "<bos><|turn>user\nWhat is the capital of France? Answer in one word.<turn|>\n<|turn>model\n"
+ids = tokenizer.encode(prompt, add_special_tokens=False)
+state, start, answer = model.initial_state(), 0, []
+for step in range(16):
+    args = {"tokens": np.array(ids, np.int64), "positions": np.arange(start, start + len(ids), dtype=np.int64)}
+    out, state, captures = model.forward(args, state, names=["blocks.23.hook_resid_post"])
+    start += len(ids)
+    token = int(out["logits"][-1].argmax())
+    if token in (1, 106, 50):
+        break
+    answer.append(token)
+    ids = [token]
+print(tokenizer.decode(answer))
+```
+
+The [definition](../python/indranet_hf/gemma4.py) uses zero-based layer
+indices. Layers 0–23 write K/V state shaped `[kv_heads, past, head_dim]`.
+Layers 24–41 read the last producer of the same attention type, layer 22
+for sliding attention or 23 for global attention. Edit `attn.hook_k` or
+`attn.hook_v` at the producer to affect all consumers. Every layer exposes
+`attn.hook_pattern`, `attn.hook_z`, residual, MLP and per-layer input/output
+sites. Call `model.hook_names()` to list them. The sliding mask limits visibility
+to 512 positions. The explicit state still retains the full history and the
+graph materializes attention scores, so large prompts can require substantial
+memory.
 
 ## Offline compilation and deployment
 
@@ -169,11 +212,7 @@ int main() {
     auto model = tfi::GraphModel::load("example.safetensors", "example.tfi");
     tfi::GraphInputs inputs{{"tokens", tfi::IntTensor{{3}, {3, 1, 7}}},
                             {"positions", tfi::IntTensor{{3}, {0, 1, 2}}}};
-    tfi::ActivationCache state;
-    for (int layer = 0; layer < 2; ++layer)
-        for (auto key : {"k", "v"})
-            state.emplace("blocks." + std::to_string(layer) + ".attn." + key, tfi::Tensor({2, 0, 4}));
-    auto result = model.forward(inputs, state);
+    auto result = model.forward(inputs, model.initial_state());
     return result.outputs.at("logits").size(-1) == 19 ? 0 : 1;
 }
 ```

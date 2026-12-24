@@ -108,12 +108,21 @@ is either `-1` or the first index of adjacent projections of the same input.
 The compiler and model both verify these fields. The native loader selects
 a legal schedule when the graph omits one.
 
+A checkpoint may contain a version 2 graph in its `tfi_program` metadata
+field in place of a version 1 `config`. Both `tfi_compile` and
+`GraphModel.load` use the embedded program by default, with an explicit
+program file taking precedence. `mdl.decoder` also reads and checks the
+embedded parameter schema. The checkpoint must specify only one model
+definition.
+
 ## Converting Hugging Face checkpoints
 
 Check the converter's [supported model types](../python/indranet_hf/README.md#supported-models)
 against `model_type` in the checkpoint's `config.json`. Local conversion
 needs NumPy with `python/` on the import path. Hub downloads also need
-`huggingface_hub`. From the repository root, the following commands use a local folder.
+`huggingface_hub`. [Gemma 4 E4B text](mdl.md#gemma-4-e4b-text) requires the
+compiled `tfi` bindings for conversion and loads with `GraphModel`. For
+specialized decoders, run the following commands from the repository root.
 
 ```bash
 PYTHONPATH=python python -m indranet_hf path/to/checkpoint --config-only

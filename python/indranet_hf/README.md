@@ -1,9 +1,9 @@
 # indranet_hf: Hugging Face checkpoints for the engine
 
-Converts a Hugging Face checkpoint into an IndraNet model file that `indra` and the C++ API load. It
-is independent of the `indranet` package and of PyTorch: it needs only numpy, plus `huggingface_hub`
-if you want it to download from the Hub. From the repository root, set
-`export PYTHONPATH="$PWD/python"` for local conversion with NumPy. To install
+Convert a Hugging Face checkpoint to one IndraNet file. The converter uses NumPy
+and optionally `huggingface_hub` for downloads. [Gemma 4 E4B](#gemma-4-e4b-text)
+also uses the compiled `tfi` bindings to verify its MDL definition. From the
+repository root, set `export PYTHONPATH="$PWD/python"`. To install
 the package and Hub dependencies together use `python -m pip install -e "python[hf]"`.
 
 ```bash
@@ -26,8 +26,8 @@ summary = convert("path/to/checkpoint", "model.safetensors", dtype="auto")
 
 To save a [transformer program](../../docs/models.md#transformer-program-files),
 run the [offline compiler](../../docs/api.md#optional-offline-compiler) on
-the converted `model.safetensors`. It reads the IndraNet configuration added
-during conversion. Keep that file with the program for inference.
+the converted `model.safetensors`. It reads the embedded configuration or
+MDL graph. Keep that file with the program for inference.
 
 ## Supported models
 
@@ -41,12 +41,13 @@ during conversion. Keep that file with the program for inference.
 | `gemma` | Gemma 1 | `1 + w` norms, scaled embeddings, GeGLU |
 | `gemma2` | Gemma 2 | plus sandwich norms, softcaps, alternating sliding layers |
 | `gemma3_text` | Gemma 3 text models | plus q/k norms, local RoPE base on sliding layers, scaling on global ones |
+| `gemma4`, `gemma4_text` | [Gemma 4 E4B text](#gemma-4-e4b-text) | Embedded MDL graph with shared KV and per-layer inputs |
 | `gpt2` | GPT-2 | Conv1D weights transposed, fused qkv split |
 | `gpt_neox` | Pythia, GPT-NeoX | per-head fused qkv, partial RoPE, parallel residual |
 
 Check `config.json` for the exact `model_type`. The [family registry](families.py)
 rejects unsupported types, including mixture-of-experts models, `gemma3`
-multimodal checkpoints, Gemma 4 and Qwen3.5. Weights must be safetensors.
+multimodal checkpoints and Qwen3.5. Weights must be safetensors.
 The converter rejects unrecognized weights and does not load `.bin` pickles.
 
 RoPE scaling (`rope_scaling` / `rope_parameters`) carries over: `linear`, `dynamic`, `llama3`
@@ -54,9 +55,31 @@ RoPE scaling (`rope_scaling` / `rope_parameters`) carries over: `linear`, `dynam
 `longrope` change their frequencies past `original_max_position_embeddings` (4096 for Phi-3.5);
 the engine computes them exactly up to that length and refuses longer sequences.
 
+## Gemma 4 E4B text
+
+The [decoder definition](gemma4.py) reads the text stack from
+[Google's E4B-IT checkpoint](https://huggingface.co/google/gemma-4-E4B-it)
+or a standalone `gemma4_text` export. The upstream download includes the full
+checkpoint. Conversion drops the vision and audio towers, their adapters and
+unused copies of shared K/V weights. An unknown text parameter fails conversion.
+
+```bash
+python -m pip install numpy huggingface_hub nanobind
+make python PYTHON=python
+export PYTHONPATH="$PWD/python"
+python -m indranet_hf google/gemma-4-E4B-it gemma-4-e4b-it-text-fp16.safetensors --dtype float16
+```
+
+Run the [text and cache example](../../docs/mdl.md#gemma-4-e4b-text) with
+`tfi.GraphModel.load`. It supports named captures, interventions and gradients.
+The `indra` CLI, `tfi.generate` and `tfi.patch` require a specialized
+`TransformerModel`. For offline scheduling, pass the converted file directly
+to `tfi_compile` without `--graph`.
+
 ## What it writes
 
-- **Config:** IndraNet's own config, with every field explicit. Hugging Face's `config.json` alone
+- **Model definition** — Gemma 4 E4B stores its graph as `tfi_program`. Other
+  families use IndraNet's own `config`. Hugging Face's `config.json` alone
   doesn't describe the computation: part of it is in each family's modeling code, and that part is
   encoded here (`families.py`). Layers that differ (sliding window, RoPE base, rotated fraction or
   scaling) become `layer_overrides`. The original `config.json` is kept in the file's metadata as
@@ -67,7 +90,7 @@ the engine computes them exactly up to that length and refuses longer sequences.
 - **Weights:** renamed to IndraNet's names, with fused matrices split and transposed ones turned
   round. Weight matrices keep the checkpoint's type by default (bf16 stays bf16), or take
   `--dtype float32|float16|bfloat16`; a matrix with a value outside the asked type's range stays
-  float32, with a warning. Norm scales and biases are float32 (Gemma's `1 + w` is folded in
+  float32, with a warning. Norm scales and biases are float32 (Gemma 1–3's `1 + w` is folded in
   there). A tied output matrix is stored once. Only one tensor is in memory at a time.
 - **Layout:** the data and every matrix start on a 16 KiB boundary, with small `__padding<k>` U8
   tensors filling the gaps (safetensors allows no holes). The engine memory-maps the file and uses
@@ -88,6 +111,11 @@ the engine computes them exactly up to that length and refuses longer sequences.
 - **Vocabulary:** the token strings, decoded for display, so results print tokens as text.
 
 ## Tests
+
+`python/tests/test_gemma4.py` covers the embedded loader, shared KV edits,
+cached suffixes, proportional RoPE and offline compilation. With a release of
+Transformers that includes Gemma 4, it also compares logits, attention,
+residuals and parameter gradients on a small six-layer model.
 
 `python/tests/test_hf.py`: unit tests (config translation for every family, older and newer config
 keys, refusals, bf16 rounding against torch, vocabulary decoding), and golden tests that need

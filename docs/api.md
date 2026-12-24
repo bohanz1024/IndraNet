@@ -64,6 +64,7 @@ Ordinary `TransformerModel.load` calls build a program in memory. To inspect
 the compiler's choices or reuse a saved program across runs, build
 `tfi_compile` and use `load_program`. Both loaders return the same model type.
 To compile a [model defined in MDL](mdl.md), pass `--graph model.json`.
+Omit that flag when the checkpoint already embeds the graph.
 Only the offline tool needs LLVM and MLIR. The default build leaves
 `TFI_BUILD_COMPILER` off.
 
@@ -137,7 +138,11 @@ accepts `--program tiny.tfi`. The `indra` CLI always loads the checkpoint direct
 Use [MDL](mdl.md) to describe a graph with symbolic shapes, explicit state,
 branches and scans. Save the program in Python, then load it in either
 language with `GraphModel`. The optional compiler also accepts a version 1
-decoder graph from `mdl.decoder(checkpoint)`.
+decoder graph from `mdl.decoder(checkpoint)`. If the checkpoint embeds a
+version 2 graph, `mdl.decoder` returns that graph. Use
+`tfi.GraphModel.load(path, fp16=True)` to bind it directly and
+`model.initial_state()` to start with empty history. See the
+[Gemma 4 E4B example](mdl.md#gemma-4-e4b-text).
 
 ```bash
 build/compiler/tfi_compile weights.safetensors --graph model.json -o model.tfi
@@ -232,7 +237,7 @@ With `make install` and `pkg-config` installed, compile directly with
 | Header | API |
 |---|---|
 | [transformer.h](../include/tfi/transformer.h) | `TransformerModel::load`, [`load_program`](#optional-offline-compiler), `forward`, `forward_from`, `run_with_cache`, `run_with_gradients`, hooks and KV caches |
-| [graph.h](../include/tfi/graph.h) | `GraphModel::load`, `from_json`, `forward`, `gradients`, `hook_names`, `verify_graph_program` |
+| [graph.h](../include/tfi/graph.h) | `GraphModel::load`, `from_json`, `initial_state`, `forward`, `gradients`, `hook_names`, `verify_graph_program` |
 | [batch.h](../include/tfi/batch.h) | `BatchOptions`, `BatchRows`, `run_batch` and `prefill` |
 | [analysis.h](../include/tfi/analysis.h) | Lenses, attribution, patching, head scores, ablation and weight analysis |
 | [jlens.h](../include/tfi/jlens.h) | `JacobianLens`, fit and merge operations and token vectors |

@@ -30,8 +30,10 @@ def test_gemma4_config():
     assert expected["first_shared"] == 4
     assert expected["attention"]["full_attention"] == (16, 1e6, 0.25, 0)
     c.pop("global_head_dim")
-    c["per_layer_config"] = {str(i): {"head_dim": 16} for i in (1, 3, 5)}
+    c["per_layer_config"] = {f"{i:02d}": {"head_dim": 16} for i in (1, 3, 5)}
     assert translate_config({"model_type": "gemma4", "text_config": c}) == expected
+    with pytest.raises(Unsupported, match="layer index"):
+        translate_config(dict(c, per_layer_config={"1": {"head_dim": 8}, **c["per_layer_config"]}))
     for changed in (dict(num_kv_shared_layers=5), dict(attention_k_eq_v=True), dict(enable_moe_block=True),
                     dict(use_double_wide_mlp=True), dict(use_bidirectional_attention="all"), dict(rope_parameters={}),
                     dict(per_layer_config={"1": {"num_key_value_heads": 1}}), dict(tie_word_embeddings=False)):

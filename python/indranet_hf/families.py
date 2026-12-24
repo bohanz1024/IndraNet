@@ -362,14 +362,19 @@ class Gemma4Text:
             raise Unsupported("invalid Gemma 4 layer_types")
         if type(shared) is not int or not 0 <= shared < layers or set(kinds[:layers - shared]) != set(kinds):
             raise Unsupported("each shared attention type needs a KV producer")
-        # Newer Transformers saves global head widths as per-layer overrides.
-        overrides = c.get("per_layer_config", {})
+        # Newer Transformers saves global widths with padded indices such as "05".
+        raw_overrides = c.get("per_layer_config", {})
         ropes = c.get("rope_parameters")
-        if not isinstance(overrides, dict) or not isinstance(ropes, dict):
+        if not isinstance(raw_overrides, dict) or not isinstance(ropes, dict):
             raise Unsupported("expected Gemma 4 per-layer settings and RoPE parameters")
+        overrides = {}
+        for index, value in raw_overrides.items():
+            if not str(index).isdecimal() or int(index) >= layers or int(index) in overrides:
+                raise Unsupported(f"invalid Gemma 4 layer index {index}")
+            overrides[int(index)] = value
         attention = {}
         for i, kind in enumerate(kinds):
-            override = overrides.get(str(i), overrides.get(i, {}))
+            override = overrides.get(i, {})
             if not isinstance(override, dict) or set(override) - {"head_dim"}:
                 raise Unsupported(f"unsupported Gemma 4 layer override at {i}")
             local = kind == "sliding_attention"

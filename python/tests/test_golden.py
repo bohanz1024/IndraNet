@@ -36,7 +36,7 @@ def tiny(**kw) -> ModelConfig:
     return ModelConfig(**base)
 
 
-def test_cli_compiled_decoder(tools, compiler, tfi, tmp_path):
+def test_cli_compiled_decoder(tools, compiler, tmp_path):
     from examples.mdl_decoder import decoder
     file, program = tmp_path / "model.safetensors", tmp_path / "model.tfi"
     export_model(DecoderLM(tiny(d_mlp=64, tie_embeddings=True)), file)

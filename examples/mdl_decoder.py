@@ -5,7 +5,7 @@ express grouped attention, Q/K normalization and a separate readout, as in
 Qwen3. For cross-layer sharing, kv_sources maps each reader to its earlier
 K/V producer. See docs/mdl.md for a complete run.
 """
-from tfi import mdl
+from indranet_compiler import mdl
 
 
 def attention(q, k, v, site):

@@ -919,14 +919,12 @@ struct GpuBlocks {
         s.reserve(dx, R * W.shape[1]);
         s.linear_t(dy, dx, R, W);
     }
-    // dL/d(MLP input) into kDMlpIn from dL/d(MLP output, after any sandwich norm) in g_out.
+    // dL/d(MLP input) from its projection output, into kDMlpIn.
     int mlp_bwd(int64_t layer, int g_out, const LayerSlots& ls) {
         const auto& code = detail::block_program(m, layer);
-        const auto& c = code.config;
         const std::string p = layer_prefix(layer) + "mlp.";
         const GpuAct act = gpu_act(code.activation);
-        const int g = code.sandwich ? norm_bwd(layer_prefix(layer) + "ln2_post", c, ls.mlp_raw, g_out, kTmpD) : g_out;
-        linear_t(g, kDPost, p + "down");
+        linear_t(g_out, kDPost, p + "down");
         const int64_t width = code.hidden, n = R * width;
         report(p + "hook_post", kDPost, width);
         s.reserve(kDPre, n);
@@ -950,58 +948,62 @@ struct GpuBlocks {
     struct Reported {
         int mid = -1, attn_out = -1, mlp_out = -1;
     };
-    // Block `layer`'s backward pass from dL/d(hook_resid_post) in `g_post` down to dL/dz (into kDZ).
-    // Returns the slot that dL/d(hook_resid_pre) adds the attention path to (backward_after).
-    int backward_before(int64_t layer, const LayerSlots& ls, const GradSlots& gs, int g_post, Reported& rep) {
+    // Record the same pullbacks as the CPU. The attention split keeps
+    // dZ and the residual contribution alive across a submission.
+    int backward_before(const detail::BlockVjp& block, const LayerSlots& ls, const GradSlots& gs, int g_post,
+                        Reported& rep) {
+        using detail::Pullback;
+        const auto layer = block.layer;
         const auto& code = detail::block_program(m, layer);
-        const auto& c = code.config;
-        const std::string p = layer_prefix(layer);
-        const bool post = code.post;
-        int base, gx;
-        if (code.parallel) {  // mid = x + attn(ln1 x); out = mid + mlp(ln2 x)
-            rep.mid = rep.attn_out = g_post;
-            base = gx = g_post;
-            if (code.hidden) {
-                rep.mlp_out = g_post;
-                const int t = norm_bwd(p + "ln2", c, ls.x, mlp_bwd(layer, g_post, ls), kTmpB);
-                s.reserve(gs.mid, R * d);
-                s.add(g_post, t, gs.mid, R * d);
-                base = gs.mid;
-            }
-        } else {
-            int g_mid = g_post;
-            if (code.hidden) {
-                int g_raw = g_post;  // gradient of mid + mlp_out
-                if (post) {
-                    s.reserve(kTmp, R * d);
-                    s.add(ls.mid, ls.mlp_raw, kTmp, R * d);
-                    g_raw = norm_bwd(p + "ln2", c, kTmp, g_post, gs.mlp_out);
+        const auto p = layer_prefix(layer);
+        std::array<int, detail::BlockVjp::slots> slots;
+        slots.fill(-1);
+        slots[0] = g_post;
+        for (const auto& step : block.steps) {
+            int g = slots[step.src];
+            if (step.point == kHookResidMid) rep.mid = g;
+            if (step.point == kHookAttnOut) rep.attn_out = g;
+            if (step.point == kHookMlpOut) rep.mlp_out = g;
+            switch (step.op) {
+                case Pullback::identity: break;
+                case Pullback::add: slots[step.rhs] = g; break;
+                case Pullback::normalize: {
+                    int x = step.input == kHookResidPre ? ls.x : ls.mid;
+                    int dst = kTmpB;
+                    if (step.rhs >= 0) {
+                        const bool attn = step.rhs == kHookAttnOut;
+                        s.reserve(kTmp, R * d);
+                        s.add(x, attn ? ls.attn_raw : ls.mlp_raw, kTmp, R * d);
+                        x = kTmp;
+                        dst = attn ? gs.attn_out : gs.mlp_out;
+                    } else if (step.input == kHookZ || step.input == kHookPost) {
+                        x = step.input == kHookZ ? ls.attn_raw : ls.mlp_raw;
+                        dst = kTmpD;
+                    }
+                    g = norm_bwd(p + kParamPrefix[step.parameter], code.config, x, g, dst);
+                    break;
                 }
-                rep.mlp_out = g_raw;
-                const int d_in = mlp_bwd(layer, g_raw, ls);
-                const int t = post ? d_in : norm_bwd(p + "ln2", c, ls.mid, d_in, kTmpB);
+                case Pullback::mlp: g = mlp_bwd(layer, g, ls); break;
+                case Pullback::attention:
+                    linear_t(g, dzs, p + "attn.o_proj");
+                    report(p + "attn.hook_z", dzs, code.heads * code.width, View::RowsHeads, code.width);
+                    return slots[block.residual];
+                case Pullback::side: throw std::logic_error("side branch requires a CPU pullback");
+            }
+            auto& target = slots[step.dst];
+            if (target < 0) target = g;
+            else {
                 s.reserve(gs.mid, R * d);
-                s.add(g_raw, t, gs.mid, R * d);
-                g_mid = gs.mid;
+                s.add(target, g, gs.mid, R * d);
+                target = gs.mid;
             }
-            rep.mid = g_mid;
-            gx = g_mid;  // gradient of x + attn_out
-            if (post) {
-                s.reserve(kTmp, R * d);
-                s.add(ls.x, ls.attn_raw, kTmp, R * d);
-                gx = norm_bwd(p + "ln1", c, kTmp, g_mid, gs.attn_out);
-            }
-            rep.attn_out = gx;
-            base = gx;
         }
-        const int g = code.sandwich ? norm_bwd(p + "ln1_post", c, ls.attn_raw, gx, kTmpD) : gx;
-        linear_t(g, dzs, p + "attn.o_proj");
-        report(p + "attn.hook_z", dzs, code.heads * code.width, View::RowsHeads, code.width);
-        return base;
+        throw std::logic_error("missing attention pullback");
     }
     // The rest of block `layer`'s backward pass from the q, k, v projections' gradients (kDQ, kDK,
     // kDV): dL/d(hook_resid_pre) = base + the attention path, into gs.resid_pre.
-    void backward_after(int64_t layer, const LayerSlots& ls, const GradSlots& gs, int base) {
+    void backward_after(const detail::BlockVjp& block, const LayerSlots& ls, const GradSlots& gs, int base) {
+        const auto layer = block.layer;
         const auto& code = detail::block_program(m, layer);
         const auto& c = code.config;
         const std::string p = layer_prefix(layer);
@@ -1011,7 +1013,10 @@ struct GpuBlocks {
         linear_t(kDV, kTmpB, p + "attn.v_proj");
         s.add(kDIn, kTmpB, kDIn, R * d);
         report(p + "hook_attn_in", kDIn, d);
-        const int t = code.post ? kDIn : norm_bwd(p + "ln1", c, ls.x, kDIn, kTmpC);
+        const auto& input = block.steps[block.attention + 1];
+        const int t = input.op == detail::Pullback::normalize
+                          ? norm_bwd(p + kParamPrefix[input.parameter], c, ls.x, kDIn, kTmpC)
+                          : kDIn;
         s.reserve(gs.resid_pre, R * d);
         s.add(base, t, gs.resid_pre, R * d);
     }
@@ -1583,7 +1588,7 @@ std::vector<ActivationCache> TransformerModel::gradients_rows(const Tensor& x0, 
     // writes the next one's (Gpu::Seq::run may repeat a run).
     auto dz_slot = [&](int64_t l) { return gpu_attention && (l & 1) ? static_cast<int>(kDZ2) : static_cast<int>(kDZ); };
     gb.dzs = dz_slot(L - 1);
-    base[L - 1] = gb.backward_before(L - 1, layer_slots(L - 1), gslots(L - 1), g_post(L - 1), rep[L - 1]);
+    base[L - 1] = gb.backward_before(program_->reverse.front(), layer_slots(L - 1), gslots(L - 1), g_post(L - 1), rep[L - 1]);
     if (!gpu_attention) gb.run();
     for (const auto& vjp : program_->reverse) {
         const auto l = vjp.layer;
@@ -1606,11 +1611,11 @@ std::vector<ActivationCache> TransformerModel::gradients_rows(const Tensor& x0, 
             }
             gb.attention_backward(l, a, qk_slots[l].first, qk_slots[l].second, dz_slot(l), pattern_slot[l], dp,
                                   dscore);
-            gb.backward_after(l, layer_slots(l), gslots(l), base[l]);
+            gb.backward_after(vjp, layer_slots(l), gslots(l), base[l]);
             if (l > 0) {
                 gb.dzs = dz_slot(l - 1);
                 base[l - 1] =
-                    gb.backward_before(l - 1, layer_slots(l - 1), gslots(l - 1), g_post(l - 1), rep[l - 1]);
+                    gb.backward_before(program_->reverse[L - l], layer_slots(l - 1), gslots(l - 1), g_post(l - 1), rep[l - 1]);
             }
             gb.run();
             continue;
@@ -1633,9 +1638,9 @@ std::vector<ActivationCache> TransformerModel::gradients_rows(const Tensor& x0, 
             std::copy_n(ag.k_proj.ptr(), n * Hkv * D, dk + off * Hkv * D);
             std::copy_n(ag.v_proj.ptr(), n * Hkv * D, dv + off * Hkv * D);
         }
-        gb.backward_after(l, layer_slots(l), gslots(l), base[l]);
+        gb.backward_after(vjp, layer_slots(l), gslots(l), base[l]);
         if (l > 0)
-            base[l - 1] = gb.backward_before(l - 1, layer_slots(l - 1), gslots(l - 1), g_post(l - 1), rep[l - 1]);
+            base[l - 1] = gb.backward_before(program_->reverse[L - l], layer_slots(l - 1), gslots(l - 1), g_post(l - 1), rep[l - 1]);
         gb.run();
     }
 
@@ -1759,10 +1764,10 @@ bool detail::pull_back_on_gpu(const TransformerModel& m, const Tokens& tokens, c
             const GradSlots gs = ps.scratch_grads(l);
             gb.dzs = l & 1 ? kDZ2 : kDZ;
             layer_inputs(l);
-            const int base = gb.backward_before(l, ps.layer(l), gs, g, rep[static_cast<size_t>(l)]);
+            const int base = gb.backward_before(vjp, ps.layer(l), gs, g, rep[static_cast<size_t>(l)]);
             const auto [q, k] = qk[static_cast<size_t>(l)];
             gb.attention_backward(l, ps.attn(l), q, k, gb.dzs);
-            gb.backward_after(l, ps.layer(l), gs, base);
+            gb.backward_after(vjp, ps.layer(l), gs, base);
         }
         gb.run();
         for (size_t i = 0; i < layers.size(); ++i) {

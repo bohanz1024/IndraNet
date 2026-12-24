@@ -1,4 +1,4 @@
-"""Gemma 4 E4B text import, explicit history and reference parity."""
+"""Gemma 4 E4B text import, compiled state and reference parity."""
 import json
 import subprocess
 
@@ -19,9 +19,7 @@ def text_config():
                                                         partial_rotary_factor=0.25)})
 
 
-def inputs():
-    tokens = np.array([2, 4, 4, 37, 18, 54, 26, 2, 20, 48], dtype=np.int64)
-    return {"tokens": tokens, "positions": np.arange(len(tokens))}
+TOKENS = [2, 4, 4, 37, 18, 54, 26, 2, 20, 48]
 
 
 def test_gemma4_config():
@@ -41,28 +39,30 @@ def test_gemma4_config():
             translate_config(dict(c, **changed))
 
 
-def test_proportional_rope(tfi):
-    from indranet_hf.gemma4 import _rotate
-    mdl = tfi.mdl
-
-    @mdl.model
-    def rotate():
-        return _rotate(mdl.input("x", (2, "rows", 16)), mdl.input("pos", ("rows",), "i64"), 1e6, 0.25)
-
-    x = np.random.default_rng(42).normal(size=(2, 4, 16)).astype(np.float32)
-    pos = np.array([0, 1, 8, 97], dtype=np.int64)
-    frequencies = (1e6 ** (-np.arange(2) / 8)).astype(np.float32)
-    angles = pos[:, None].astype(np.float32) * frequencies
+def test_proportional_rope(tfi, checkpoint):
+    model = tfi.TransformerModel.load(str(checkpoint))
+    _, cache = model.run_with_cache(TOKENS, names=["blocks.1.hook_attn_in", "blocks.1.attn.hook_q"])
+    shards = tensors.Shards([checkpoint])
+    key = "layers.1.self_attn.q_proj.weight"
+    weight = tensors.to_f32(shards.get(key), shards.dtype(key))
+    q = cache["blocks.1.hook_attn_in"] @ weight.T
+    q = q.reshape(len(TOKENS), 4, 16).transpose(1, 0, 2)
+    x = q / np.sqrt(np.mean(q * q, axis=-1, keepdims=True) + 1e-6)
+    angles = np.arange(len(TOKENS))[:, None] * 1e6 ** (-np.arange(2) / 8)
     expected = x.copy()
     a, b = x[..., :2], x[..., 8:10]
     expected[..., :2] = a * np.cos(angles) - b * np.sin(angles)
     expected[..., 8:10] = b * np.cos(angles) + a * np.sin(angles)
-    output, _, _ = rotate().bind().forward({"x": x, "pos": pos})
-    np.testing.assert_allclose(output["output"], expected, atol=1e-6)
+    np.testing.assert_allclose(cache["blocks.1.attn.hook_q"], expected, atol=2e-5)
 
 
 @pytest.fixture
-def checkpoint(tmp_path, tfi, request):
+def converter(compiler, monkeypatch):
+    monkeypatch.setenv("TFI_COMPILER", str(compiler))
+
+
+@pytest.fixture
+def checkpoint(tmp_path, tfi, converter, request):
     from indranet_hf.gemma4 import decoder
     config = dict(model_type="gemma4", text_config=text_config())
     if hasattr(request, "param"):
@@ -92,25 +92,27 @@ def checkpoint(tmp_path, tfi, request):
 
 
 def test_text_only(checkpoint, tfi):
-    model = tfi.mdl.BoundProgram.load(str(checkpoint), fp16=True)
-    empty, args = model.initial_state(), inputs()
-    assert len(empty) == 8 and empty["blocks.3.attn.k"].shape == (2, 0, 16)
-    assert "blocks.4.attn.k" not in empty
-    out, state, cache = model.forward(args, empty, names=None)
-    assert np.abs(out["logits"]).max() <= 3
+    model = tfi.TransformerModel.load(str(checkpoint), fp16=True)
+    out, cache = model.run_with_cache(TOKENS)
+    assert np.abs(out).max() <= 3
     assert cache["blocks.4.hook_per_layer_input"].shape == (10, 6)
     assert np.all(cache["blocks.4.attn.hook_pattern"][:, -1, :-3] == 0)
     assert np.all(cache["blocks.5.attn.hook_pattern"][:, -1, :-3] > 0)
-    _, past, _ = model.forward({k: v[:5] for k, v in args.items()}, empty)
-    suffix, end, _ = model.forward({k: v[5:] for k, v in args.items()}, past)
-    np.testing.assert_allclose(suffix["logits"], out["logits"][5:], atol=1e-5)
-    for k in state:
-        np.testing.assert_allclose(end[k], state[k], atol=1e-5)
-        np.testing.assert_allclose(past[k], state[k][:, :5], atol=1e-5)
-    edited, _, hooks = model.forward(args, empty, hooks={"blocks.2.attn.hook_v": lambda v, name: v * 0},
-                                     names=["blocks.4.attn.hook_z"])
+    kv = tfi.KVCache()
+    model.forward_cached(TOKENS[:5], kv)
+    suffix = model.forward_cached(TOKENS[5:], kv)
+    # Cached FP16 execution rounds K/V, including the current rows.
+    full = tfi.KVCache()
+    reference = model.forward_cached(TOKENS, full)
+    np.testing.assert_allclose(suffix, reference[5:], atol=1e-4)
+    # Splitting the products can move a value across one FP16 rounding boundary.
+    for i in range(6):
+        for part, whole in ((kv.keys, full.keys), (kv.values, full.values)):
+            np.testing.assert_allclose(part(i), whole(i), rtol=np.finfo(np.float16).eps, atol=1e-6)
+    edited, hooks = model.run_with_cache(TOKENS, hooks={"blocks.2.attn.hook_v": lambda v, name: v * 0},
+                                         names=["blocks.4.attn.hook_z"])
     np.testing.assert_array_equal(hooks["blocks.4.attn.hook_z"], 0)
-    assert not np.allclose(edited["logits"], out["logits"])
+    assert not np.allclose(edited, out)
 
 
 @pytest.fixture(params=["cpu", "gpu"])
@@ -119,112 +121,138 @@ def compiled_decoder(checkpoint, tfi, compiler, tmp_path, metal_device_available
         pytest.skip("needs a Metal device")
     file = tmp_path / "decoder.tfi"
     subprocess.run([compiler, checkpoint, "-o", file], check=True)
-    compiled = tfi.mdl.Program(file.read_text())
-    assert len(json.loads(compiled.text)["transformer"]["layers"]) == 6
-    native = compiled.bind(checkpoint)
-    assert isinstance(native, tfi.TransformerModel)
+    program = json.loads(file.read_text())
+    assert len(program["layout"]["layers"]) == 6
+    values = program["values"]
+    reverse = program["reverse"]["steps"]
+    assert sum(s["op"] == "side_vjp" for s in reverse) == 6
+    assert sum(s["op"] == "key_vjp" for s in reverse) == 4
+    step = next(s for s in reverse if s["op"] == "attention_vjp" and values[s["id"]]["layer"] == 4)
+    assert step["targets"][1:] == program["state"][2] == program["state"][4]
+    native = tfi.TransformerModel.load_program(str(checkpoint), str(file))
     previous = tfi.device()
     try:
         tfi.set_device(request.param)
-        yield native, tfi.mdl.BoundProgram.load(str(checkpoint), str(file))
+        yield native
     finally:
         tfi.set_device(previous)
 
 
+def test_mismatched_program(checkpoint, tfi, compiler, tmp_path):
+    path = tmp_path / "mismatch.tfi"
+    subprocess.run([compiler, checkpoint, "-o", path], check=True)
+    program = json.loads(path.read_text())
+    from indranet_hf.gemma4 import decoder
+    definition = decoder(translate_config(text_config()))
+    assert json.loads(definition.compile(checkpoint, compiler=compiler)) == program
+    # Exchanging two identically shaped weights cannot be detected by shape checking.
+    mapping = program["bindings"]
+    a, b = ("blocks.0.attn." + key + "_proj.weight" for key in ("k", "v"))
+    mapping[a], mapping[b] = mapping[b], mapping[a]
+    path.write_text(json.dumps(program))
+    with pytest.raises(ValueError, match="bindings"):
+        tfi.TransformerModel.load_program(str(checkpoint), str(path))
+
+
 def test_embedded_compile(checkpoint, compiled_decoder, tfi):
-    model, graph = compiled_decoder
+    model = compiled_decoder
     assert model.has_per_layer_inputs()
     assert [model.kv_source(i) for i in range(6)] == [0, 1, 2, 3, 2, 3]
     assert "blocks.4.attn.hook_v" not in model.hook_names()
-    original = tfi.mdl.decoder(checkpoint).bind(checkpoint, explicit=True)
-    args = inputs()
-    tokens = args["tokens"].tolist()
-    empty = graph.initial_state()
-    expected, state, cache = original.forward(args, empty, names=None)
-    np.testing.assert_allclose(graph.forward(args, empty)[0]["logits"], expected["logits"], atol=1e-5)
-    sites = sorted(cache.keys() - empty.keys())
+    original = tfi.TransformerModel.load(str(checkpoint))
+    tokens = TOKENS
+    expected, cache = original.run_with_cache(tokens)
+    sites = model.hook_names()
+    assert set(sites) == cache.keys()
     actual, acts = model.run_with_cache(tokens, names=sites)
-    np.testing.assert_allclose(actual, expected["logits"], atol=1e-5)
+    np.testing.assert_array_equal(actual, expected)
     for name in sites:
         np.testing.assert_allclose(acts[name], cache[name], atol=3e-5, err_msg=name)
     kv = tfi.KVCache()
     for start, stop in ((0, 2), (2, 6), (6, 9), (9, 10)):
         out = model.forward_cached(tokens[start:stop], kv)
-        np.testing.assert_allclose(out, expected["logits"][start:stop], atol=1e-5)
+        np.testing.assert_allclose(out, expected[start:stop], atol=1e-5)
         assert len(kv) == stop
         for i in range(4):
             for k, read in (("k", kv.keys), ("v", kv.values)):
-                np.testing.assert_allclose(read(i), state[f"blocks.{i}.attn.{k}"][:, :stop], atol=2e-5)
+                np.testing.assert_allclose(read(i), cache[f"blocks.{i}.attn.hook_{k}"][:, :stop], atol=2e-5)
     np.testing.assert_array_equal(kv.keys(4), kv.keys(2))
     np.testing.assert_array_equal(kv.values(5), kv.values(3))
-    for embedded in (tfi.TransformerModel.load(str(checkpoint)), tfi.mdl.load(checkpoint)):
-        assert isinstance(embedded, tfi.TransformerModel)
-        np.testing.assert_array_equal(embedded.forward(tokens), model.forward(tokens))
-    # The edit must reach every reader, even across the window boundary.
     for name in ("blocks.2.attn.hook_v", "blocks.1.hook_per_layer_input", "blocks.3.hook_per_layer_out"):
         edits = {name: lambda x, name: x * 0}
-        out, _, post = graph.forward(args, empty, hooks=edits, names=["blocks.4.attn.hook_z"])
-        edited, captured = model.run_with_cache(tokens, hooks=edits, names=list(post))
-        np.testing.assert_allclose(edited, out["logits"], atol=1e-5)
-        for key in post:
-            np.testing.assert_allclose(captured[key], post[key], atol=3e-5)
+        edited = model.forward(tokens, hooks=edits)
+        np.testing.assert_array_equal(edited, original.forward(tokens, hooks=edits))
+        assert not np.allclose(edited, expected)
 
 
 def test_decoder_gradients(compiled_decoder, tfi):
-    model, program = compiled_decoder
-    args = inputs()
-    tokens, state = args["tokens"].tolist(), program.initial_state()
-    logits = program.forward(args, state)[0]["logits"]
-    seed = np.zeros_like(logits)
-    seed[-1, [7, 3]] = (1, -1)
-    reference = program.gradients(args, {"logits": seed}, state)
-    sites = sorted(set(program.hook_names()) - state.keys())
-    metric, grads = tfi.metric_gradients(model, tokens, -1, 7, 3, names=sites)
+    model = compiled_decoder
+    logits = model.forward(TOKENS)
+    sites = ["hook_embed", "blocks.2.attn.hook_k", "blocks.4.hook_per_layer_input",
+             "blocks.3.hook_per_layer_out", "blocks.1.hook_resid_post"]
+    metric, grads = tfi.metric_gradients(model, TOKENS, -1, 7, 3, names=sites)
     assert metric == pytest.approx(logits[-1, 7] - logits[-1, 3], abs=1e-5)
     assert set(grads) == set(sites)
-    for name in sites:
-        np.testing.assert_allclose(grads[name], reference[name], atol=3e-5, rtol=2e-4, err_msg=name)
+    for site in sites:
+        norm = np.linalg.norm(grads[site])
+        direction = grads[site] / norm
 
-    # The integrated run edits hook_embed before the per-layer projection.
-    # The other embedding table must keep the corrupted token IDs.
-    clean = dict(args, tokens=args["tokens"].copy())
-    clean["tokens"][[1, 4]] = (9, 7)
-    names = [f"blocks.{i}.attn.hook_z" for i in range(6)]
-    captures = names + ["hook_embed"]
-    donor, base = [program.forward(a, state, names=captures)[2] for a in (clean, args)]
+        def score(delta):
+            out = model.forward(TOKENS, hooks={site: lambda x, key: x + delta * direction})
+            return out[-1, 7] - out[-1, 3]
+
+        numeric = (score(.001) - score(-.001)) / .002
+        np.testing.assert_allclose(numeric, norm, atol=4e-4, rtol=2e-3, err_msg=site)
+
+
+def test_integrated_attribution(compiled_decoder, tfi):
+    model = compiled_decoder
+    clean = TOKENS.copy()
+    clean[1], clean[4] = 9, 7
+    sites = [f"blocks.{i}.attn.hook_z" for i in range(6)]
+    names = sites + ["hook_embed"]
+    donor, base = [model.run_with_cache(ids, names=names)[1] for ids in (clean, TOKENS)]
+    # Interpolate only the embedding. The side lookup retains the corrupted IDs.
     middle = (donor["hook_embed"] + base["hook_embed"]) * .5
-    mid = program.gradients(args, {"logits": seed}, state, hooks={"hook_embed": lambda a, key: middle})
-    expected = [((donor[k] - base[k]) * (reference[k] + mid[k]) * .5).sum((0, 2)) for k in names]
-    actual = tfi.patch(model, clean["tokens"].tolist(), tokens, "heads", -1, 7, 3, method="attribution", steps=2)
-    np.testing.assert_allclose(actual["effect"], expected, atol=5e-5, rtol=2e-4)
+    actual = tfi.patch(model, clean, TOKENS, "heads", -1, 7, 3, method="attribution", steps=2)
+    expected = np.zeros((6, 4))
+    for i, h in np.ndindex(expected.shape):
+        site = sites[i]
+        direction = donor[site][:, h] - base[site][:, h]
+
+        def metric(delta):
+            def shift(x, name):
+                x[:, h] += delta * direction
+            hooks = {site: shift, "hook_embed": lambda x, key: embedding}
+            logits = model.forward(TOKENS, hooks=hooks)
+            return logits[-1, 7] - logits[-1, 3]
+
+        for embedding in (base["hook_embed"], middle):
+            expected[i, h] += .5 * (metric(.002) - metric(-.002)) / .004
+    np.testing.assert_allclose(actual["effect"], expected, atol=5e-4, rtol=2e-3)
 
 
-def test_decoder_jacobian(checkpoint, compiled_decoder, tfi):
-    model, _ = compiled_decoder
-    # Seed the final residual directly. The lens averages over positions
-    # after skipping the first two and excluding the final token.
-    source = json.loads(tfi.mdl.decoder(checkpoint).text)
-    last = next(i for i, v in enumerate(source["values"]) if v["name"] == "blocks.5.hook_resid_post")
-    source["outputs"] = {"residual": last}
-    program = tfi.mdl.Program(json.dumps(source)).bind(checkpoint, explicit=True)
-    args = inputs()
-    lens = tfi.fit_jacobian_lens(model, [args["tokens"].tolist()], layers=[0, 4], skip_first=2)
+def test_decoder_jacobian(compiled_decoder, tfi):
+    model = compiled_decoder
+    lens = tfi.fit_jacobian_lens(model, [TOKENS], layers=[0, 4], skip_first=2)
     # Stopping above the K/V producer still requires its forward activations.
-    short = tfi.fit_jacobian_lens(model, [args["tokens"].tolist()], layers=[4], skip_first=2)
+    short = tfi.fit_jacobian_lens(model, [TOKENS], layers=[4], skip_first=2)
     np.testing.assert_allclose(short.jacobian(4), lens.jacobian(4), atol=1e-6)
-    for j in (1, 9):
-        seed = np.zeros((len(args["tokens"]), model.d_model), np.float32)
-        seed[2:-1, j] = 1
-        grads = program.gradients(args, {"residual": seed}, program.initial_state())
-        for i in (0, 4):
-            expected = grads[f"blocks.{i}.hook_resid_post"][2:-1].mean(0)
-            np.testing.assert_allclose(lens.jacobian(i)[j], expected, atol=5e-5, rtol=2e-4)
+    for i, j in ((0, 1), (0, 9), (4, 1), (4, 9)):
+        def residual(delta):
+            def shift(x, key):
+                x[2:-1, j] += delta
+            final = "blocks.5.hook_resid_post"
+            _, cache = model.run_with_cache(TOKENS, hooks={f"blocks.{i}.hook_resid_post": shift}, names=[final])
+            return cache[final][2:-1].mean(0, dtype=np.float64)
+
+        numeric = (residual(.005) - residual(-.005)) / .01
+        np.testing.assert_allclose(lens.jacobian(i)[:, j], numeric, atol=4e-4, rtol=2e-3)
 
 
 def test_decoder_batch(compiled_decoder, tfi):
-    model, graph = compiled_decoder
-    args = inputs()
-    tokens = args["tokens"].tolist()
+    model = compiled_decoder
+    tokens = TOKENS
     lengths = [5, 1, 5]
     prefix = model.prefill([tokens[:5], tokens[:1]])
     suffixes = [tokens[5:], tokens[1:], tokens[5:8]]
@@ -233,9 +261,8 @@ def test_decoder_batch(compiled_decoder, tfi):
     for _ in range(2):
         logits, caches = model.run_batch(suffixes, prefix=prefix, prefix_of=[0, 1, 0], logits="all", names=[site])
         for i, n in enumerate(lengths):
-            data = {k: v[:n + len(suffixes[i])] for k, v in args.items()}
-            out, _, acts = graph.forward(data, graph.initial_state(), names=[site])
-            np.testing.assert_allclose(logits[i], out["logits"][n:], atol=1e-5)
+            out, acts = model.run_with_cache(tokens[:n + len(suffixes[i])], names=[site])
+            np.testing.assert_allclose(logits[i], out[n:], atol=1e-5)
             np.testing.assert_allclose(caches[i][site], acts[site][:, n:], atol=1e-5)
     hooks = {"blocks.4.hook_per_layer_out": lambda x, name: 0.25 * x}
     regular = tfi.generate(model, tokens, max_new_tokens=8, hooks=hooks)
@@ -245,21 +272,17 @@ def test_decoder_batch(compiled_decoder, tfi):
     for prompt, answer in zip(prompts, generated):
         assert answer == tfi.generate(model, prompt, max_new_tokens=4)
         for i, token in enumerate(answer):
-            ids = np.array(prompt + answer[:i], dtype=np.int64)
-            out, _, _ = graph.forward({"tokens": ids, "positions": np.arange(len(ids))}, graph.initial_state())
-            assert token == out["logits"][-1].argmax()
+            assert token == model.forward(prompt + answer[:i])[-1].argmax()
 
 
 def test_decoder_analysis(compiled_decoder, tfi):
-    model, graph = compiled_decoder
+    model = compiled_decoder
     clean = [2, 4, 4, 37, 18, 26]
     corrupt = [2, 1, 4, 37, 9, 26]
     pos = 4
 
     def full(ids, hooks=None, names=()):
-        args = {"tokens": np.array(ids, dtype=np.int64), "positions": np.arange(len(ids))}
-        out, _, cache = graph.forward(args, graph.initial_state(), hooks=hooks, names=names)
-        return out["logits"], cache
+        return model.run_with_cache(ids, hooks=hooks, names=names)
 
     def metric(logits):
         return logits[pos, 7] - logits[pos, 3]
@@ -328,11 +351,10 @@ def test_decoder_analysis(compiled_decoder, tfi):
 
 
 @pytest.mark.parametrize("checkpoint", [0, 2], indirect=True)
-def test_resident_patch(checkpoint, tfi, compiler, tmp_path, metal_device_available):
+def test_resident_patch(checkpoint, tfi, metal_device_available):
     if not metal_device_available:
         pytest.skip("needs a Metal device")
-    program = tfi.mdl.decoder(checkpoint).compile(checkpoint, tmp_path / "decoder.tfi", compiler=compiler)
-    clean = inputs()["tokens"].tolist()
+    clean = TOKENS
     corrupt = [2, 9, 4, 37, 9, 54, 27, 2, 20, 48]
 
     def effects(model):
@@ -342,7 +364,7 @@ def test_resident_patch(checkpoint, tfi, compiler, tmp_path, metal_device_availa
     key = "patching.batch_rows"
     try:
         tfi.set_device("cpu")
-        model = program.bind(checkpoint)
+        model = tfi.TransformerModel.load(str(checkpoint))
         expected = effects(model)
         tfi.set_device("gpu")
         tfi.set_num_threads(2)
@@ -350,7 +372,7 @@ def test_resident_patch(checkpoint, tfi, compiler, tmp_path, metal_device_availa
         # of earlier producers, even when only the predictor survives the MLP.
         tfi.set_settings({key: 512})
         np.testing.assert_allclose(effects(model), expected, atol=2e-5)
-        half = program.bind(checkpoint, fp16=True)
+        half = tfi.TransformerModel.load(str(checkpoint), fp16=True)
         np.testing.assert_allclose(effects(half), expected, atol=0.01)
         # Two baselines and a joined pass use fewer runs than per-projection offload.
         runs, retries = half.half_counts
@@ -391,7 +413,7 @@ def test_gemma4_refuses_unknown_weights(checkpoint, tmp_path):
         convert(tmp_path, checkpoint)
 
 
-def test_gemma4_transformers(tfi, tmp_path):
+def test_gemma4_transformers(tfi, tmp_path, converter):
     transformers = pytest.importorskip("transformers")
     if not hasattr(transformers, "Gemma4ForCausalLM"):
         pytest.skip("needs Transformers with Gemma 4")
@@ -404,31 +426,23 @@ def test_gemma4_transformers(tfi, tmp_path):
     ref.save_pretrained(tmp_path)
     path = tmp_path / "text.safetensors"
     convert(tmp_path, path)
-    program = tfi.mdl.decoder(path)
-    model = program.bind(path, explicit=True)
-    args, state = inputs(), model.initial_state()
+    model = tfi.TransformerModel.load(str(path))
     residuals = []
     for layer in ref.model.layers:
         layer.register_forward_hook(lambda mod, args, out: residuals.append(out))
-    expected = ref(torch.tensor(args["tokens"][None]), use_cache=False, output_attentions=True)
-    out, _, cache = model.forward(args, state, names=None)
+    expected = ref(torch.tensor([TOKENS]), use_cache=False, output_attentions=True)
+    out, cache = model.run_with_cache(TOKENS)
 
     def close(actual, target):
         np.testing.assert_allclose(actual, target, atol=1e-4 * max(np.abs(target).max(), 1e-6))
 
-    close(out["logits"], expected.logits[0].detach().numpy())
+    close(out, expected.logits[0].detach().numpy())
     for i, residual in enumerate(residuals):
         close(cache[f"blocks.{i}.hook_resid_post"], residual[0].detach().numpy())
         close(cache[f"blocks.{i}.attn.hook_pattern"], expected.attentions[i][0].detach().numpy())
     sites = [f"blocks.{i}.hook_resid_post" for i in range(len(residuals))]
     metric = expected.logits[0, -1, 7] - expected.logits[0, -1, 3]
-    reference = torch.autograd.grad(metric, residuals, retain_graph=True)
-    _, native = tfi.metric_gradients(program.bind(path), args["tokens"].tolist(), -1, 7, 3, names=sites)
+    reference = torch.autograd.grad(metric, residuals)
+    _, native = tfi.metric_gradients(model, TOKENS, -1, 7, 3, names=sites)
     for site, gradient in zip(sites, reference):
         close(native[site], gradient[0].numpy())
-    seed = torch.randn_like(expected.logits)
-    expected.logits.backward(seed)
-    grads = model.gradients(args, {"logits": seed[0].numpy()}, state)
-    for key, param in ref.model.named_parameters():
-        if param.grad is not None:
-            close(grads[key], param.grad.numpy())

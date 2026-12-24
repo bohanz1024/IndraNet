@@ -1,14 +1,28 @@
-#include "model/transformer/recognition.h"
+#include "mdl.h"
 
 #include <algorithm>
 #include <cmath>
 #include <format>
+#include <stdexcept>
 #include <string_view>
 
-#include "model/program/program.h"
+#include "model/transformer/names.h"
 
-namespace tfi::detail {
+namespace tfi::compiler {
 namespace {
+
+struct DecoderLayer : detail::LayerLayout {
+    Ports ports;
+};
+
+struct DecoderPlan {
+    ModelConfig config;
+    std::string overrides;
+    Ports ports;
+    std::vector<DecoderLayer> layers;
+    std::map<std::string, std::string> weights;
+    int64_t side = 0;
+};
 
 struct NoMatch {};
 void check(bool ok) {
@@ -21,19 +35,19 @@ using Id = int64_t;
 // independent projections were emitted in a particular topological order.
 // The graph verifier has already established arities, dominance and types.
 struct Matcher {
-    const ProgramIR& g;
+    const Graph& g;
     DecoderPlan plan;
     std::vector<bool> seen;
     Ports* weights = nullptr;
     int64_t rows = 0, width = 0, past = 0, positions = -1, side_input = -1;
 
-    explicit Matcher(const ProgramIR& graph) : g(graph), seen(g.values.size()) {}
+    explicit Matcher(const Graph& graph) : g(graph), seen(g.values.size()) {}
 
-    const Instruction& at(Id id) const {
+    const Value& at(Id id) const {
         check(id >= 0 && id < std::ssize(g.values));
         return g.values[id];
     }
-    const Instruction& op(Id id, std::string_view kind) {
+    const Value& op(Id id, std::string_view kind) {
         check(at(id).op == kind);
         seen[id] = true;
         return at(id);
@@ -288,10 +302,11 @@ struct Matcher {
                   c.norm_position == cfg.norm_position && c.activation == cfg.activation && c.qk_norm == cfg.qk_norm);
             if (c.d_head != cfg.d_head || c.rope_theta != cfg.rope_theta || c.sliding_window != cfg.sliding_window ||
                 c.attn_scale != cfg.attn_scale || c.rope_fraction != cfg.rope_fraction) {
-                cfg.layer_overrides[i] = json::parse(std::format(
-                    R"({{"d_head":{},"rope_theta":{},"rope_fraction":{},"attn_scale":{},"sliding_window":{}}})",
-                    c.head_dim(), c.rope_theta, c.rope_fraction, *c.attn_scale,
-                    c.sliding_window ? std::to_string(*c.sliding_window) : "null"));
+                if (!plan.overrides.empty()) plan.overrides += ',';
+                plan.overrides += std::format(
+                    R"("{}":{{"d_head":{},"rope_theta":{},"rope_fraction":{},"attn_scale":{},"sliding_window":{}}})",
+                    i, c.head_dim(), c.rope_theta, c.rope_fraction, *c.attn_scale,
+                    c.sliding_window ? std::to_string(*c.sliding_window) : "null");
             }
             auto& b = plan.layers[i];
             const auto& p = b.ports;
@@ -302,42 +317,6 @@ struct Matcher {
             bind_weights(bindings[i], std::format("blocks.{}.", i));
         }
         check(owners.size() * 2 == g.states.size());
-    }
-
-    // Contract the verified VJPs at the same boundaries as the forward
-    // kernels. Follow concat's current-row adjoints to the producing block
-    // and the slice adjoint to its offset in the embedding projection.
-    void reverse() {
-        std::vector<const Adjoint*> rules(g.values.size());
-        std::map<Id, int64_t> blocks;
-        std::map<std::pair<Id, Id>, int64_t> producers;
-        for (int64_t i = 0; i < plan.config.n_layers; ++i) {
-            const auto& p = plan.layers[i].ports;
-            blocks.emplace(p.at("output"), i);
-            if (p.contains("key")) producers.emplace(std::pair{p.at("key"), p.at("value")}, i);
-        }
-        for (const auto& step : g.reverse.steps) rules[step.id] = &step;
-        for (const auto& step : g.reverse.steps) {
-            const auto it = blocks.find(step.id);
-            if (it == blocks.end()) continue;
-            const auto i = it->second;
-            const auto& p = plan.layers[i].ports;
-            auto current = [&](Id id) {
-                const auto* rule = rules[id];
-                check(rule && rule->op == "concat_vjp" && rule->targets.size() == 2);
-                return rule->targets.back();
-            };
-            const auto owner = producers.find({current(p.at("keys")), current(p.at("values"))});
-            check(owner != producers.end() && owner->second == plan.layers[i].source);
-            int64_t offset = -1;
-            if (step.op == "multiply_vjp") {
-                const auto* slice = rules[p.at("side_input")];
-                check(slice && slice->op == "slice_vjp" && slice->targets.front() == side_input);
-                offset = at(slice->id).start;
-            }
-            plan.reverse.push_back({i, owner->second, offset});
-        }
-        check(plan.reverse.size() == plan.layers.size());
     }
 
     void run() {
@@ -382,27 +361,88 @@ struct Matcher {
         check(tokens != positions && op(tokens, "input").shape == Shape{rows} &&
               op(positions, "input").shape == Shape{rows});
         if (plan.side) side_inputs(x, tokens);
-        reverse();
         bind_weights(global, "");
         check(g.parameters.size() == plan.weights.size() && std::ranges::all_of(seen, [](bool s) { return s; }));
-        try {
-            cfg.validate();
-        } catch (const std::runtime_error&) {
-            throw NoMatch{};
-        }
     }
 };
 
-}  // namespace
-
-std::shared_ptr<const DecoderPlan> recognize_decoder(const ProgramIR& graph) {
-    try {
-        Matcher matcher(graph);
-        matcher.run();
-        return std::make_shared<DecoderPlan>(std::move(matcher.plan));
-    } catch (NoMatch&) {
-        return {};
+// A decoder must preserve every name visible to the caller. Reject
+// unrepresentable observations before handing the program to MLIR.
+bool valid_names(const Graph& graph, const DecoderPlan& plan) {
+    using namespace detail::names;
+    if (graph.values[plan.ports.at("tokens")].name != "tokens" ||
+        graph.values[plan.ports.at("positions")].name != "positions")
+        return false;
+    std::map<int64_t, std::string> names{{plan.ports.at("embedding"), "hook_embed"},
+                                        {plan.ports.at("final"), "hook_final"}};
+    for (int64_t i = 0; i < std::ssize(plan.layers); ++i) {
+        const auto& p = plan.layers[i].ports;
+        const auto prefix = detail::layer_prefix(i);
+        if (plan.layers[i].source == i) {
+            const auto key = graph.updates.find(prefix + "attn.k"), value = graph.updates.find(prefix + "attn.v");
+            if (key == graph.updates.end() || key->second != p.at("keys") ||
+                value == graph.updates.end() || value->second != p.at("values"))
+                return false;
+        }
+        for (int j = 0; j < kHookPoints; ++j) {
+            const auto it = p.find(std::string(kPorts[j]));
+            if (it != p.end()) names[it->second] = prefix + kHookSuffix[j];
+        }
+        if (plan.side) {
+            names[p.at("side_input")] = prefix + "hook_per_layer_input";
+            names[p.at("side_out")] = prefix + "hook_per_layer_out";
+        }
     }
+    for (int64_t i = 0; i < std::ssize(graph.values); ++i) {
+        const auto& v = graph.values[i];
+        if (v.name.empty() || v.op == "input" || v.op == "param" || v.op == "state") continue;
+        if (!names.contains(i) || names.at(i) != v.name) return false;
+    }
+    return true;
 }
 
-}  // namespace tfi::detail
+// Only the parameters which describe these equations belong in the artifact.
+// Training metadata and the original MDL operation list stay outside it.
+std::string config_text(const DecoderPlan& plan, int64_t max_seq_len) {
+    const auto& c = plan.config;
+    return std::format(
+        R"({{"vocab_size":{},"d_model":{},"n_layers":{},"n_heads":{},"n_kv_heads":{},"d_head":{},"d_mlp":{},)"
+        R"("max_seq_len":{},"norm_eps":{},"norm_position":"{}","mlp":"{}","activation":"{}","qk_norm":{},)"
+        R"("attn_scale":{},"rope_theta":{},"rope_fraction":{},"sliding_window":{},"tie_embeddings":{},)"
+        R"("embed_scale":{},"final_logit_softcap":{},"layer_overrides":{{{}}}}})",
+        c.vocab_size, c.d_model, c.n_layers, c.n_heads, c.kv_heads(), c.head_dim(), *c.d_mlp,
+        max_seq_len, c.norm_eps, c.norm_position, c.mlp, c.activation, c.qk_norm, *c.attn_scale, c.rope_theta,
+        c.rope_fraction, c.sliding_window ? std::to_string(*c.sliding_window) : "null", c.tie_embeddings,
+        c.embed_scale, c.final_logit_softcap ? std::format("{}", *c.final_logit_softcap) : "null", plan.overrides);
+}
+
+}  // namespace
+
+detail::DecoderProgram recognize(const Graph& graph, int64_t max_seq_len) {
+    Matcher matcher(graph);
+    try {
+        matcher.run();
+    } catch (NoMatch&) {
+        throw std::invalid_argument("MDL equations cannot be lowered to TransformerModel");
+    }
+    auto& plan = matcher.plan;
+    if (!valid_names(graph, plan))
+        throw std::invalid_argument("MDL input, state or observation name is unavailable in TransformerModel");
+    detail::DecoderLayout layout;
+    layout.side = plan.side;
+    for (const auto& layer : plan.layers) layout.layers.push_back(layer);
+    auto config = config_text(plan, max_seq_len);
+    auto program = detail::build_program(ModelConfig::from_json(config), !plan.config.tie_embeddings, layout);
+    program.config = std::move(config);
+    if (program.weights.size() != plan.weights.size()) throw std::invalid_argument("MDL weight count mismatch");
+    for (const auto& [key, shape] : program.weights) {
+        const auto& parameter = plan.weights.at(key);
+        if (graph.values[graph.parameters.at(parameter)].shape != shape)
+            throw std::invalid_argument("MDL weight shape mismatch for " + key);
+    }
+    if (std::ranges::any_of(plan.weights, [](const auto& kv) { return kv.first != kv.second; }))
+        program.bindings = std::move(plan.weights);
+    return program;
+}
+
+}  // namespace tfi::compiler

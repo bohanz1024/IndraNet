@@ -5,6 +5,7 @@
 #include <concepts>
 #include <cstdlib>
 #include <format>
+#include <fstream>
 #include <limits>
 #include <mutex>
 #include <numbers>
@@ -19,8 +20,6 @@
 #include "model/transformer/execution.h"
 #include "model/transformer/ops.h"
 #include "model/transformer/placement.h"
-#include "model/transformer/program.h"
-#include "model/transformer/recognition.h"
 #include "support/half.h"
 #include "support/parallel.h"
 #include "support/settings.h"
@@ -299,57 +298,51 @@ TransformerModel::TransformerModel(ModelConfig cfg, std::map<std::string, Tensor
 }
 
 TransformerModel::TransformerModel(ModelConfig cfg, std::map<std::string, Weight> weights, WeightFormat format,
-                                   const detail::DecoderProgram* program, const detail::DecoderPlan* decoder)
+                                   const detail::DecoderProgram* program)
     : cfg_(std::move(cfg)), format_(format), w_(std::move(weights)) {
-    bind_program(program, decoder);
+    bind_program(program);
 }
 
 TransformerModel TransformerModel::load(const std::string& path, WeightFormat format) {
     return load_weights(path, format, nullptr);
 }
 
+TransformerModel TransformerModel::load_program(const std::string& path, const std::string& program,
+                                                WeightFormat format) {
+    std::ifstream file(program, std::ios::binary);
+    if (!file) throw std::runtime_error("cannot open " + program);
+    const auto compiled = detail::parse_program(std::string(std::istreambuf_iterator<char>(file), {}));
+    return load_weights(path, format, &compiled);
+}
+
 TransformerModel TransformerModel::load_weights(const std::string& path, WeightFormat format,
-                                                const detail::DecoderProgram* program, const detail::ProgramIR* graph) {
+                                                const detail::DecoderProgram* program) {
     std::map<std::string, Weight> weights;
     SafeTensors st = detail::load_weights(path, format, weights);
-    auto it = st.metadata.find("config");
-    detail::ProgramIR embedded;
-    if (!graph && !program && st.metadata.contains("tfi_program")) {
-        embedded = detail::bind_ir(json::parse(st.metadata.at("tfi_program")), nullptr, true);
-        if (!embedded.transformer)
-            throw std::invalid_argument(path + " has no compatible transformer regions; use Program.load");
-        graph = &embedded;
+    detail::DecoderProgram embedded;
+    const std::string* config = program ? &program->config : nullptr;
+    if (const auto it = st.metadata.find("config"); it != st.metadata.end()) config = &it->second;
+    if (const auto it = st.metadata.find("tfi_program"); it != st.metadata.end()) {
+        embedded = detail::parse_program(it->second);
+        if (program) program->check_layout(embedded);
+        else program = &embedded;
+        config = &embedded.config;
     }
-    ModelConfig cfg;
-    if (graph) {
-        const auto& decoder = *graph->transformer;
-        cfg = decoder.config;
-        if (it != st.metadata.end()) cfg.max_seq_len = ModelConfig::from_json(it->second).max_seq_len;
-        if (auto hf = st.metadata.find("hf_config"); hf != st.metadata.end()) {
-            const auto root = json::parse(hf->second);
-            const auto* text = root.find("text_config");
-            const auto* limit = (text ? *text : root).find("max_position_embeddings");
-            if (limit && limit->is_number()) cfg.max_seq_len = limit->as_int();
-        }
+    if (!config)
+        throw std::runtime_error(path + " has no IndraNet model config; export it with indranet.export or indranet_hf");
+    auto cfg = ModelConfig::from_json(*config);
+    if (program && !program->bindings.empty()) {
         std::map<std::string, Weight> bound;
-        for (const auto& [role, name] : decoder.weights) {
-            const auto w = weights.find(name);
-            if (w == weights.end() || w->second.shape != graph->values[graph->parameters.at(name)].shape)
-                throw std::invalid_argument("missing or incompatible transformer parameter " + name);
-            bound.emplace(role, std::move(w->second));
-            weights.erase(w);
+        for (const auto& [role, name] : program->bindings) {
+            auto it = weights.find(name);
+            if (it == weights.end()) throw std::invalid_argument("missing transformer parameter " + name);
+            bound.emplace(role, std::move(it->second));
+            weights.erase(it);
         }
-        if (!weights.empty() || !st.int_tensors.empty())
-            throw std::invalid_argument("unexpected transformer parameter");
+        if (!weights.empty() || !st.int_tensors.empty()) throw std::invalid_argument("unexpected transformer parameter");
         weights = std::move(bound);
-    } else {
-        if (st.metadata.contains("tfi_program"))
-            throw std::runtime_error(path + " contains an MDL graph. Load it with Program.load");
-        if (it == st.metadata.end())
-            throw std::runtime_error(path + " has no IndraNet model config; export it with indranet.export.export_model");
-        cfg = ModelConfig::from_json(it->second);
     }
-    TransformerModel m(std::move(cfg), std::move(weights), format, program, graph ? graph->transformer.get() : nullptr);
+    TransformerModel m(std::move(cfg), std::move(weights), format, program);
     auto v = st.metadata.find("vocab");
     if (v != st.metadata.end()) {
         std::vector<std::string> vocab;

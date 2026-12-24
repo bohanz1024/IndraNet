@@ -148,21 +148,18 @@ If the variable is unset, pytest looks in `build/compiler/` and skips these
 cases when the tool is absent. The default CI builds exercise the runtime
 without building the optional compiler.
 
-The [MDL tests](../python/tests/test_mdl.py) compare an explicit-state decoder
-with `TransformerModel` and PyTorch, including attention captures, KV prefixes,
-gradients and tied weights. A decoder sharing K/V without side inputs checks
-head patching against whole-prompt edits. The [Gemma tests](../python/tests/test_gemma4.py)
+The [MDL tests](../python/tests/test_mdl.py) compare compiled execution
+with PyTorch and direct loading. They check captured activations, K/V
+prefixes, patch effects and rejection of unsupported equations or invalid
+instructions. A decoder sharing K/V without side inputs checks head
+patching against whole-prompt edits. The [Gemma tests](../python/tests/test_gemma4.py)
 exercise per-layer inputs with and without K/V sharing. They compare joined
-Metal passes and multiple batches against CPU patch effects. Decoder
-activation gradients, integrated attribution and Jacobian rows are checked
-against seeded tensor programs. With Gemma 4 support in Transformers, the
-reference test also compares intermediate gradients against PyTorch autograd.
-
-The recurrent example checks branch selection, scan gradients and edits at
-fused boundaries. Tests also check repeated gradient edges and seeds,
-malformed reverse instructions, stale lifetimes and nested regions. [Native tests](../tests/unit/graph.cpp)
-exercise invalid schedules, separate execution, hooks and FP16 recovery.
-Run just those cases with `make test FILTER="MDL graph"`.
+Metal passes and multiple batches against CPU patch effects, check
+activation gradients, integrated attribution and Jacobian columns by finite
+differences and compare
+proportional rotation against NumPy. With Gemma 4 support in Transformers,
+they also compare logits, residuals, attention patterns and activation
+gradients with the reference model and PyTorch autograd.
 
 ## CI and releases
 

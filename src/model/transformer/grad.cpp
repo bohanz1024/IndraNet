@@ -234,7 +234,9 @@ struct Backward {
                 k0 = detail::split_heads(linear(x, m.weight(p + "k_proj.weight"), m.weight_or_null(p + "k_proj.bias")),
                                          Hkv, D);
         }
-        if (!code.value_norm.empty()) v0 = detail::split_heads(linear(x, m.weight(p + "v_proj.weight")), Hkv, D);
+        if (!code.value_norm.empty())
+            v0 = detail::split_heads(linear(x, m.weight(p + "v_proj.weight"), m.weight_or_null(p + "v_proj.bias")),
+                                     Hkv, D);
         const auto& owner = detail::block_program(m, step.kv);
         const Tensor& k = act(owner.hooks[detail::names::kHookK]);
         const Tensor& v = act(owner.hooks[detail::names::kHookV]);
@@ -306,25 +308,24 @@ struct Backward {
         return dx;
     }
 
-    // Sandwich norms sit after each sublayer: map dL/d(normed output) back to the raw output.
-    Tensor sandwich_attn(int64_t layer, const Tensor& g) const {
-        const auto& code = detail::block_program(m, layer);
-        const auto& c = code.config;
-        if (!code.sandwich) return g;
-        const std::string p = layer_prefix(layer) + "attn.";
-        const Tensor& z = act(p + "hook_z");
-        const int64_t T = z.shape[0];
-        const Tensor raw =
-            linear(z.reshape({T, -1}), m.weight(p + "o_proj.weight"), m.weight_or_null(p + "o_proj.bias"));
-        return norm_bwd(layer_prefix(layer) + "ln1_post", c, raw, g);
-    }
-    Tensor sandwich_mlp(int64_t layer, const Tensor& g) const {
-        const auto& code = detail::block_program(m, layer);
-        const auto& c = code.config;
-        if (!code.sandwich) return g;
-        const std::string p = layer_prefix(layer) + "mlp.";
-        const Tensor raw = linear(act(p + "hook_post"), m.weight(p + "down.weight"), m.weight_or_null(p + "down.bias"));
-        return norm_bwd(layer_prefix(layer) + "ln2_post", c, raw, g);
+    // The tape names the saved input of a norm, the operands of a
+    // pre-norm sum, or the input to a projection we can recompute.
+    Tensor normalize(const detail::BlockProgram& code, const detail::Pullback& step, const Tensor& g) const {
+        using namespace detail::names;
+        const auto p = layer_prefix(code.layer);
+        const auto name = p + kParamPrefix[step.parameter];
+        const auto& input = act(code.hooks[step.input]);
+        if (step.rhs >= 0) return norm_bwd(name, code.config, add(input, act(code.hooks[step.rhs])), g);
+        if (step.input == kHookZ || step.input == kHookPost) {
+            const bool attention = step.input == kHookZ;
+            const auto layer = p + (attention ? "attn.o_proj" : "mlp.down");
+            const auto project = [&](const Tensor& x) {
+                return linear(x, m.weight(layer + ".weight"), m.weight_or_null(layer + ".bias"));
+            };
+            Tensor raw = attention ? project(input.reshape({input.shape[0], -1})) : project(input);
+            return norm_bwd(name, code.config, raw, g);
+        }
+        return norm_bwd(name, code.config, input, g);
     }
 
     // VJP of (x + norm(project(activation(gate(x)) * input))) * scale.
@@ -374,55 +375,29 @@ struct Backward {
         add_(g, linear_backward(dx, w));
     }
 
-    Tensor block(const detail::BlockVjp& step, Tensor g_post) {
-        const auto layer = step.layer;
-        const auto& code = detail::block_program(m, layer);
-        const auto& c = code.config;
-        const std::string p = layer_prefix(layer);
-        const bool post = code.post;
-        const Tensor& x = act(p + "hook_resid_pre");
-        report(p + "hook_resid_post", g_post);
-        if (step.side_offset >= 0) side_branch(step, g_post);
-
-        auto mlp_branch = [&](const Tensor& g_out) {  // dL/d(hook_mlp_in) from dL/d(hook_mlp_out)
-            report(p + "hook_mlp_out", g_out);
-            Tensor d_in = mlp(layer, sandwich_mlp(layer, g_out));
-            report(p + "hook_mlp_in", d_in);
-            return d_in;
-        };
-        auto attn_branch = [&](const Tensor& g_out) {  // dL/d(hook_attn_in) from dL/d(hook_attn_out)
-            report(p + "hook_attn_out", g_out);
-            Tensor d_in = attention(step, sandwich_attn(layer, g_out));
-            report(p + "hook_attn_in", d_in);
-            return d_in;
-        };
-
-        if (code.parallel) {        // mid = x + attn(ln1 x); out = mid + mlp(ln2 x)
-            Tensor g_x = g_post;    // copy: g_mid is g_post, and g_x accumulates every path
-            if (code.hidden) add_(g_x, norm_bwd(p + "ln2", c, x, mlp_branch(g_post)));
-            report(p + "hook_resid_mid", g_post);
-            const Tensor d_attn_in = attn_branch(g_post);
-            add_(g_x, post ? d_attn_in : norm_bwd(p + "ln1", c, x, d_attn_in));
-            report(p + "hook_resid_pre", g_x);
-            return g_x;
+    Tensor block(const detail::BlockVjp& block, Tensor seed) {
+        using detail::Pullback;
+        const auto& code = detail::block_program(m, block.layer);
+        std::array<Tensor, detail::BlockVjp::slots> slots;
+        slots[0] = std::move(seed);
+        for (const auto& step : block.steps) {
+            auto& g = slots[step.src];
+            if (step.point != detail::names::kHookPoints) report(code.hooks[step.point], g);
+            switch (step.op) {
+                case Pullback::identity: break;
+                case Pullback::add: slots[step.rhs] = g; break;  // sole residual consumer of the branch
+                case Pullback::normalize: g = normalize(code, step, g); break;
+                case Pullback::mlp: g = mlp(block.layer, g); break;
+                case Pullback::attention: g = attention(block, g); break;
+                case Pullback::side: side_branch(block, g); break;
+            }
+            auto& dst = slots[step.dst];
+            if (dst.empty()) dst = std::move(g);
+            else add_(dst, g);
         }
-
-        const Tensor& mid = act(p + "hook_resid_mid");
-        Tensor g_mid = g_post;
-        if (code.hidden) {
-            Tensor g_raw = g_post;  // gradient of mid + mlp_out
-            if (post) g_raw = norm_bwd(p + "ln2", c, add(mid, act(p + "hook_mlp_out")), g_post);
-            const Tensor d_mlp_in = mlp_branch(g_raw);
-            g_mid = g_raw;
-            add_(g_mid, post ? d_mlp_in : norm_bwd(p + "ln2", c, mid, d_mlp_in));
-        }
-        report(p + "hook_resid_mid", g_mid);
-        Tensor g_x = g_mid;  // gradient of x + attn_out
-        if (post) g_x = norm_bwd(p + "ln1", c, add(x, act(p + "hook_attn_out")), g_mid);
-        const Tensor d_attn_in = attn_branch(g_x);
-        add_(g_x, post ? d_attn_in : norm_bwd(p + "ln1", c, x, d_attn_in));
-        report(p + "hook_resid_pre", g_x);
-        return g_x;
+        auto& dx = slots[block.residual];
+        report(code.hooks[detail::names::kHookResidPre], dx);
+        return std::move(dx);
     }
 };
 
@@ -441,8 +416,11 @@ Tensor detail::gradient_pass(const TransformerModel& m, const Tokens& tokens,
     if (Tensor logits; gradients_on_gpu(m, tokens, dlogits_fn, grads, filter, acts, hooks, logits, last_only))
         return logits;
     ActivationCache cache;
+    const auto& program = Executable::get(m);
+    NameFilter save;
+    if (!acts) save = [&](const std::string& name) { return program.saves.contains(name); };
     Tensor logits = single_pass(m, {.len = std::ssize(tokens), .tokens = &tokens, .captured = &cache}, hooks,
-                               last_only, nullptr, {}, true);
+                               last_only, nullptr, std::move(save), true);
     Tensor dl = dlogits_fn(logits);
     const ModelConfig& cfg = m.cfg();
     final_softcap_grad_(cfg, logits, dl);
@@ -458,7 +436,6 @@ Tensor detail::gradient_pass(const TransformerModel& m, const Tokens& tokens,
     }
     bw.report("hook_final", g);
     const int64_t L = cfg.n_layers;
-    const auto& program = Executable::get(m);
     if (program.final_norm)
         g = norm_backward(m, "ln_final", cfg, cache.at(layer_prefix(L - 1) + "hook_resid_post"), g);
     if (program.side) bw.side = Tensor({std::ssize(tokens), L * program.side});
@@ -492,6 +469,7 @@ void TransformerModel::pull_back(const Tokens& sequence, const Tensor& U, int64_
 
     ActivationCache cache;
     auto capture = [&](const std::string& name) {
+        if (!program_->saves.contains(name)) return false;
         const auto l = detail::hook_layer(name);
         if (l > bottom) return true;
         // A later attention block may read a producer below the cutoff.

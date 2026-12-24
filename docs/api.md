@@ -60,11 +60,11 @@ export_model(model, "tiny.safetensors")
 
 ### Optional offline compiler
 
-Ordinary `TransformerModel.load` calls build a program in memory. To inspect
+`TransformerModel.load` uses the embedded program or builds one from the configuration. To inspect
 the compiler's choices or reuse a saved program across runs, build
 `tfi_compile` and use `load_program`. Both loaders return the same model type.
 To compile a [model defined in MDL](mdl.md), pass `--graph model.json`.
-Omit that flag when the checkpoint already embeds the graph.
+Omit that flag for a configuration or program embedded in the checkpoint.
 Only the offline tool needs LLVM and MLIR. The default build leaves
 `TFI_BUILD_COMPILER` off.
 
@@ -135,32 +135,21 @@ and the `indra` CLI both accept `--program tiny.tfi` with the checkpoint.
 For example, `build/indra run tiny.safetensors --program tiny.tfi --tokens 5,17,3`
 uses the saved decoder. Tokenization only reads checkpoint metadata.
 
-### Custom tensor graphs
+### Compile a decoder definition
 
-Use [MDL](mdl.md) for symbolic shapes, explicit state, branches and
-scans. `mdl.decoder(checkpoint)` imports an embedded definition or a
-decoder config. `program.lower()` schedules an MDL definition locally.
-The optional offline compiler checks parameter names and shapes against
-the checkpoint and saves a reusable file.
+Use [MDL](mdl.md) to define a supported decoder with symbolic shapes and
+explicit K/V dependencies. `definition.compile(checkpoint, output)` invokes
+the offline tool and returns the compiled JSON. Its command-line equivalent is
 
 ```bash
 build/compiler/tfi_compile weights.safetensors --graph model.json -o model.tfi
 ```
 
-`tfi.mdl.load(checkpoint, program_path)` and `program.bind(checkpoint)`
-select the decoder interface for recognized transformers, including
-[Gemma 4 E4B text](mdl.md#gemma-4-e4b-text). Use `model.kv_source(layer)`
-to locate the producer of that layer's keys and values. The decoder supports
-activation gradients, attribution patching and Jacobian lenses.
-
-For [other tensor programs](mdl.md#a-recurrent-model) the result is a
-`tfi.mdl.BoundProgram`. To request this interface for a recognized MDL
-decoder, use `program.bind(checkpoint, explicit=True)` or
-`tfi.mdl.BoundProgram.load(checkpoint, program_path)`. Call `initial_state()`
-to create an empty history, `forward(inputs, state)` to obtain outputs,
-new state and captures, and `gradients(inputs, seeds, state)` for gradients
-of named floating values, including inputs, parameters and incoming state.
-Large parameter gradients can require substantial memory.
+Use `TransformerModel.load_program` with the checkpoint and the resulting
+file. [Gemma 4 E4B text](mdl.md#gemma-4-e4b-text) embeds the compiled
+program during conversion, so `TransformerModel.load` suffices. Use
+`model.kv_source(layer)` to locate the producer of a layer's keys and
+values. Both loaders support the same generation and analysis APIs.
 
 ## C++ API
 
@@ -246,7 +235,6 @@ With `make install` and `pkg-config` installed, compile directly with
 | Header | API |
 |---|---|
 | [transformer.h](../include/tfi/transformer.h) | `TransformerModel::load`, [`load_program`](#optional-offline-compiler), `forward`, `forward_from`, `run_with_cache`, `run_with_gradients`, hooks and KV caches |
-| [program.h](../include/tfi/program.h) | `Program::load`, `bind`, `from_json`, `initial_state`, `forward`, `gradients`, `hook_names`, `verify_program`, `lower_program` |
 | [batch.h](../include/tfi/batch.h) | `BatchOptions`, `BatchRows`, `run_batch` and `prefill` |
 | [analysis.h](../include/tfi/analysis.h) | Lenses, attribution, patching, head scores, ablation and weight analysis |
 | [jlens.h](../include/tfi/jlens.h) | `JacobianLens`, fit and merge operations and token vectors |

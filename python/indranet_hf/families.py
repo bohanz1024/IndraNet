@@ -401,11 +401,11 @@ class Gemma4Text:
     def plan(self, cfg, shards, multimodal):
         # Use the graph's parameter declarations as the conversion schema.
         from .gemma4 import decoder
-        program = decoder(cfg)
+        definition = decoder(cfg)
         names = set(shards.names())
         prefix = find_prefix(names, "embed_tokens.weight")
         outs = {}
-        for v in json.loads(program.text)["values"]:
+        for v in json.loads(definition.text)["values"]:
             if v["op"] != "param":
                 continue
             source = prefix + v["name"]
@@ -424,7 +424,7 @@ class Gemma4Text:
         for i in range(cfg["first_shared"], cfg["n_layers"]):
             for key in ("k_proj", "v_proj", "k_norm"):
                 ignored.add(f"{prefix}layers.{i}.self_attn.{key}.weight")
-        return outs, ignored, program.text
+        return outs, ignored, definition.compile(max_seq_len=cfg["max_seq_len"])
 
 
 FAMILIES = {

@@ -65,7 +65,6 @@ int main(int argc, char** argv) {
     };
     run("core", "json", test_json);
     run("core", "transformer program verification, scheduling and edited KV", test_program);
-    run("core", "MDL graph verification, editing, state and gradients", test_graph);
     run("core", "safetensors written = read back", test_save_safetensors);
     run("core", "messages about limited precision", test_numeric_messages);
     run("core", "reshape + linear", test_reshape_and_linear);
@@ -195,7 +194,6 @@ int main(int argc, char** argv) {
         run("gpu", "GPU vocabulary: overlapping readout, logits budget, failure recovery",
             [] { test_vocabulary_rows(Device::Gpu); });
         run("gpu", "probe GPU placement, concurrency and fp16 fallback", test_probe_gpu);
-        run("gpu", "MDL graph grouped projections and fp16 fallback", test_graph_gpu);
         run("gpu", "sparse model GPU placement, concurrency and fp16 fallback", test_sparse_gpu);
         run("gpu", "memory-mapped weights on the GPU = CPU", test_gpu_mapped_weights);
         run("gpu", "heads too wide for GPU attention stay on the CPU in both mode", test_gpu_wide_heads);

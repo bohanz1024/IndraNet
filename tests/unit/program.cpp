@@ -1,8 +1,62 @@
 // The runtime accepts the same program with or without a compiler installation.
 #include "tests.h"
 
+#include "model/program/program.h"
 #include "model/transformer/binding.h"
-#include "model/transformer/program.h"
+
+namespace {
+
+void test_shared_program(const std::string& path) {
+    const std::string text = R"({"vocab_size":50,"d_model":32,"n_layers":3,"n_heads":4,"n_kv_heads":2,)"
+                             R"("qk_norm":true,"bias":["qkv"],"d_mlp":48,"norm_position":"sandwich","embed_scale":true})";
+    const auto cfg = ModelConfig::from_json(text);
+    const detail::DecoderLayout layout{4, {{0, 2, true}, {1, 0, true}, {0, 2, false}}};
+    auto p = detail::build_program(cfg, false, layout);
+    p.config = text;
+    detail::specialize_program(p, cfg);
+    CHECK(p.state[2] == p.state[0]);
+    CHECK(!p.weights.contains("blocks.2.attn.k_proj.weight"));
+    CHECK(!p.weights.contains("blocks.2.attn.v_proj.weight"));
+    CHECK(!p.weights.contains("blocks.2.attn.k_norm.weight"));
+    const auto reader = std::ranges::find(p.reverse.steps, "attention_vjp", &detail::Adjoint::op);
+    CHECK(reader != p.reverse.steps.end() && reader->targets.at(1) == p.state[0].first &&
+          reader->targets.at(2) == p.state[0].second);
+    auto reject = [&](auto edit) {
+        auto invalid = p;
+        edit(invalid);
+        CHECK_THROWS(detail::verify_program(invalid, cfg, false));
+    };
+    reject([](auto& q) { q.layout.layers[2].value_norm = true; });
+    reject([](auto& q) { q.layout.layers[1].source = 2; });
+    reject([](auto& q) { q.layout.layers[2].source = 1; });
+    reject([](auto& q) { q.layout.layers[0].pairs = 4; });
+    reject([](auto& q) {
+        auto it = std::ranges::find(q.reverse.steps, "attention_vjp", &detail::Adjoint::op);
+        it->targets[1] = q.state[1].first;
+    });
+
+    std::mt19937_64 rng(67);
+    std::normal_distribution<float> normal(0.f, 0.17f);
+    std::vector<Tensor> storage;
+    std::vector<TensorOut> weights;
+    storage.reserve(p.weights.size());
+    for (const auto& [name, shape] : p.weights) {
+        auto& w = storage.emplace_back(shape, name.ends_with("layer_scalar") ? -0.75f : 1.f);
+        if (shape.size() == 2)
+            for (float& x : w.data) x = normal(rng);
+        p.bindings[name] = "source." + name;
+        weights.push_back({p.bindings.at(name), "F32", shape, w.ptr()});
+    }
+    reject([](auto& q) { q.bindings.erase("embed.weight"); });
+    reject([](auto& q) { q.bindings["embed.weight"] = q.bindings.at("ln_final.weight"); });
+    save_safetensors(path, weights, {{"tfi_program", detail::program_json(p)}});
+    const auto model = TransformerModel::load(path);
+    std::remove(path.c_str());
+    CHECK(model.kv_source(2) == 0 && model.has_per_layer_inputs());
+    test_gradients(model);
+}
+
+}  // namespace
 
 void test_program() {
     const std::string text = R"({"vocab_size":41,"d_model":32,"n_layers":3,"n_heads":4,"n_kv_heads":2,)"
@@ -32,11 +86,19 @@ void test_program() {
     reject([](auto& p) { p.values.back().dtype = "i8"; });
     reject([](auto& p) { p.values[2].shape[0] = -2; });
     reject([](auto& p) { p.values[p.state[0].first].last_use--; });
+    reject([](auto& p) { p.layout.layers.pop_back(); });
+    reject([](auto& p) { p.reverse.steps.pop_back(); });
+    reject([](auto& p) { p.reverse.steps[0].op = "identity_vjp"; });
+    reject([](auto& p) { p.reverse.steps[1].reads = {-1}; });
+    reject([](auto& p) { p.reverse.last_use[p.state[0].first]--; });
     reject([](auto& p) {
         const auto group = std::ranges::find_if(p.values, [](const auto& v) { return v.group >= 0; });
         if (group != p.values.end()) group->group = -1;
     });
     auto other = cfg;
+    other.d_head = cfg.head_dim();
+    other.attn_scale = float(1. / std::sqrt(double(cfg.head_dim())));
+    detail::verify_program(decoded, other, false);
     other.norm_eps *= 2;
     CHECK_THROWS(detail::verify_program(decoded, other, false));
     auto unknown = serialized;
@@ -82,4 +144,5 @@ void test_program() {
     edit.add_intervention(key, Intervention::scale(0.5f));
     check_close(edited, native.forward(prompt, &edit));
     check_close(loaded.forward(prompt), want);
+    test_shared_program(path);
 }

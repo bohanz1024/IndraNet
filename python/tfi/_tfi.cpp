@@ -16,7 +16,6 @@
 #include <nanobind/stl/pair.h>
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/tuple.h>
-#include <nanobind/stl/variant.h>
 #include <nanobind/stl/vector.h>
 
 #include <algorithm>
@@ -32,7 +31,6 @@
 #include "tfi/analysis.h"
 #include "tfi/batch.h"
 #include "tfi/generate.h"
-#include "tfi/program.h"
 #include "tfi/jlens.h"
 #include "tfi/transformer.h"
 #include "tfi/safetensors.h"
@@ -196,39 +194,6 @@ std::optional<Hooks> python_hooks(HookContext& ctx, const std::optional<nb::dict
                           });
         });
     return h;
-}
-
-// Preserve the input's integer/float distinction. The native binder checks
-// the declared dtype as well as the shape of every argument.
-ProgramInputs program_inputs(const nb::dict& inputs) {
-    using IntegerIn = nb::ndarray<const int64_t, nb::c_contig, nb::device::cpu>;
-    ProgramInputs result;
-    nb::object asarray = nb::module_::import_("numpy").attr("asarray");
-    for (auto [key, value] : inputs) {
-        auto name = nb::cast<std::string>(key);
-        nb::object array = asarray(value);
-        const auto dtype = nb::cast<nb::ndarray<nb::ro, nb::device::cpu>>(array).dtype();
-        if (dtype == nb::dtype<int64_t>()) {
-            auto x = nb::cast<IntegerIn>(array);
-            Shape shape;
-            for (size_t i = 0; i < x.ndim(); ++i) shape.push_back(x.shape(i));
-            result.emplace(name, IntTensor{std::move(shape), std::vector<int64_t>(x.data(), x.data() + x.size())});
-        } else if (dtype.code == static_cast<uint8_t>(nb::dlpack::dtype_code::Float))
-            result.emplace(name, from_numpy(nb::cast<FloatIn>(array)));
-        else throw std::invalid_argument("expected float or int64 input for " + name);
-    }
-    return result;
-}
-
-ActivationCache program_floats(const std::optional<nb::dict>& values) {
-    ActivationCache result;
-    if (values)
-        for (auto& [name, value] : program_inputs(*values)) {
-            auto* tensor = std::get_if<Tensor>(&value);
-            if (!tensor) throw std::invalid_argument("expected float tensor for " + name);
-            result.emplace(name, std::move(*tensor));
-        }
-    return result;
 }
 
 // Decoded bytes as a Python str; bytes that aren't valid UTF-8 (a character cut off) become U+FFFD.
@@ -588,82 +553,6 @@ NB_MODULE(_tfi, mod) {
         .def(
             "values", [](const KVBatch& b, int64_t i, int64_t layer) { return to_numpy(b[i].values(layer)); }, "i"_a,
             "layer"_a, "Sequence i's values in layer (kv_heads, positions, d_head), as hook_v gave them.");
-
-    // --- portable programs ---------------------------------------------------------------
-    mod.def("verify_program", &verify_program, "text"_a, nb::call_guard<nb::gil_scoped_release>());
-    mod.def("lower_program", &lower_program, "text"_a, nb::call_guard<nb::gil_scoped_release>());
-    mod.def("decoder_program", &decoder_program, "checkpoint"_a, nb::call_guard<nb::gil_scoped_release>());
-    mod.def(
-        "bind_program",
-        [](const std::string& checkpoint, std::optional<std::string> text, bool fp16, bool explicit_io) {
-            return Program::bind(checkpoint, std::move(text), fp16 ? WeightFormat::fp16 : WeightFormat::fp32,
-                                 explicit_io ? Program::Interface::tensors : Program::Interface::automatic);
-        },
-        "checkpoint"_a, "text"_a, "fp16"_a = false, "explicit"_a = false, nb::call_guard<nb::gil_scoped_release>());
-    nb::class_<Program>(mod, "BoundProgram", "A bound MDL program with named tensors and explicit state.")
-        .def_static(
-            "from_json",
-            [](const std::string& text, std::optional<nb::dict> weights, bool fp16) {
-                auto params = program_floats(weights);
-                nb::gil_scoped_release release;
-                return Program::from_json(text, std::move(params), fp16 ? WeightFormat::fp16 : WeightFormat::fp32);
-            },
-            "text"_a, "weights"_a = nb::none(), "fp16"_a = false)
-        .def_static(
-            "load",
-            [](const std::string& checkpoint, const std::string& program, bool fp16) {
-                return Program::load(checkpoint, program, fp16 ? WeightFormat::fp16 : WeightFormat::fp32);
-            },
-            "checkpoint"_a, "program"_a = "", "fp16"_a = false, nb::call_guard<nb::gil_scoped_release>())
-        .def("initial_state", [](const Program& m) { return cache_to_dict(m.initial_state()); })
-        .def("hook_names", &Program::hook_names)
-        .def_prop_ro("half_counts", [](const Program& m) {
-            const auto counts = m.half_counts();
-            return std::make_pair(counts.runs, counts.fell_back);
-        })
-        .def(
-            "forward",
-            [](const Program& m, const nb::dict& inputs, std::optional<nb::dict> state,
-               std::optional<nb::dict> hooks, std::optional<std::vector<std::string>> names,
-               std::optional<nb::dict> captures) {
-                HookContext ctx{m};
-                auto args = program_inputs(inputs);
-                auto history = program_floats(state);
-                auto h = python_hooks(ctx, hooks, captures);
-                ActivationCache cache;
-                if (!names || !names->empty()) {
-                    if (!h) h.emplace();
-                    h->add_store(names_filter(ctx, names), cache);
-                }
-                ProgramResult result;
-                {
-                    nb::gil_scoped_release release;
-                    result = m.forward(args, history, h ? &*h : nullptr);
-                }
-                return nb::make_tuple(cache_to_dict(std::move(result.outputs)), cache_to_dict(std::move(result.state)),
-                                      cache_to_dict(std::move(cache)));
-            },
-            "inputs"_a, "state"_a = nb::none(), "hooks"_a = nb::none(), "names"_a = std::vector<std::string>{},
-            "captures"_a = nb::none(),
-            "Return (outputs, next_state, captures). names=None stores every observable after edits.")
-        .def(
-            "gradients",
-            [](const Program& m, const nb::dict& inputs, const nb::dict& seeds, std::optional<nb::dict> state,
-               std::optional<nb::dict> hooks) {
-                HookContext ctx{m};
-                auto args = program_inputs(inputs);
-                auto history = program_floats(state);
-                auto directions = program_floats(seeds);
-                auto h = python_hooks(ctx, hooks);
-                ActivationCache result;
-                {
-                    nb::gil_scoped_release release;
-                    result = m.gradients(args, directions, history, h ? &*h : nullptr);
-                }
-                return cache_to_dict(std::move(result));
-            },
-            "inputs"_a, "seeds"_a, "state"_a = nb::none(), "hooks"_a = nb::none(),
-            "Derivatives at named float values, including parameters. Seed by output name.");
 
     nb::class_<TransformerModel>(mod, "TransformerModel",
                                  "A transformer loaded from a safetensors file (indranet.export or indranet_hf).")

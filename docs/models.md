@@ -56,7 +56,7 @@ can also save a program for a supported decoder. Each file has a different role.
 
 | File | Contents | Used by |
 |---|---|---|
-| `model.safetensors` | Model configuration, weights and any vocabulary or tokenizer | `load`, `load_program`, `indra` and `tfi_compile` |
+| `model.safetensors` | Model configuration or compiled program, weights and any vocabulary or tokenizer | `load`, `load_program`, `indra` and `tfi_compile` |
 | `model.tfi` | A JSON description of the decoder and its execution choices | `load_program`, `indra --program` and `tfi_bench --program` with the checkpoint |
 | `model.mlir` | Optional text dump of the rewritten graph from `--dump-mlir` | People inspecting the compiler output |
 
@@ -76,14 +76,16 @@ the weight names and shapes.
 
 ### Reading a decoder program
 
-All program files use `"format": "tfi.program"`. The compiler and loader
-identify a decoder built from configuration by its top-level `config`
-field, which holds the original configuration as a JSON string. The
-`weights` table maps required tensor names to shapes. Indices refer to
-the `values` array.
+A compiled file has `"format": "tfi.program"`. Its two directions share a
+table of values. All result indices refer to that table.
 
 | Field | Meaning |
 |---|---|
+| `config` | Decoder configuration encoded as a JSON string. |
+| `weights` | Required tensor roles and shapes. |
+| `bindings` | Map from roles to checkpoint names, empty when names already match. |
+| `layout` | Per-layer input width, K/V producers, proportional rotation pairs and V normalization. |
+| `reverse` | Ordered derivative instructions with input targets, saved values and their last reverse uses. |
 | `values` | Each result has an operation, a logical role (`port`), a layer, input indices, weight names, shape, type, kernel, group and last use. In a shape, `-1` means query rows and `-2` means visible keys. |
 | `entries` | One residual input index per block, followed by the input to the final readout. |
 | `state` | The key and value result indices for each block. The current request determines whether to store those tensors. |
@@ -91,49 +93,9 @@ the `values` array.
 This layout covers the [decoder operations supported by TFI](architecture.md#transformer-programs).
 Sparse autoencoders, transcoders and probes keep their own safetensors loaders.
 
-## MDL program files
-
-An [MDL definition](mdl.md) contains `format`, `values`, `outputs` and `state`.
-Native lowering and the offline compiler add `schedule` and `reverse` to
-the outer graph and every nested region. The loader rejects partial
-schedules and mixed source and compiled regions.
-
-The `values` array is ordered by dependency. Each element has `op`, `inputs`
-(earlier indices), `shape`, `dtype`, `name` and `attrs`. Negative shape
-dimensions identify symbols. A repeated symbol binds to one size per call.
-Only integer inputs use `i64`. Other values use `f32`, including the logical
-types of weights stored in half precision. The parameter names and static
-shapes must match the supplied weights exactly.
-
-`outputs` and `state` map result names to indices. The latter names match
-the incoming state slots. A `scan` has a `body`. A `cond` has `then` and
-`else` subgraphs. Each region uses ordered inputs and returns one tensor.
-The forward `schedule` records per-value `last_use`, `groups` and `kernels`.
-A last use equal to the value count retains the result for return. A group
-is either `-1` or the first index of adjacent projections of the same input.
-The compiler and loader verify these fields.
-
-`reverse.steps` is the ordered list of vector–Jacobian products. An instruction
-takes the accumulated gradient of value `id`, reads the saved forward values
-in `reads`, and adds results to `targets` in operand order. Repeated targets
-preserve all contributions. `reverse.last_use` gives each saved value's final
-reader, with `-1` for values that need no storage across the two passes.
-The verifier checks these fields even in unselected branches. The state
-update map does not seed gradients. Return a state value as an output to
-differentiate it.
-
-When the compiler recognizes a complete decoder it also writes a
-`transformer` object. Its `ports` and ordered `layers` map roles to indices
-in `values`. Shared attention layers reference their producer's key and
-value results. The native loader derives the decoder from the graph again
-and checks every index. The same file works with explicit state through
-`tfi.mdl.BoundProgram.load` or with managed KV through
-`TransformerModel.load_program`.
-
-A checkpoint can store an MDL definition in `tfi_program` in place of
-a decoder `config`. `tfi_compile` and `mdl.load` use that description by
-default. A supplied program file takes precedence. `mdl.decoder` also checks
-the embedded parameter schema. Specify only one model definition per checkpoint.
+[MDL source](mdl.md) uses `"format": "tfi.mdl"` and belongs to the offline
+compiler. A checkpoint stores either a decoder `config` or a compiled
+`tfi_program`. Source definitions cannot be loaded as programs.
 
 ## Converting Hugging Face checkpoints
 
@@ -141,7 +103,7 @@ Check the converter's [supported model types](../python/indranet_hf/README.md#su
 against `model_type` in the checkpoint's `config.json`. Local conversion
 needs NumPy with `python/` on the import path. Hub downloads also need
 `huggingface_hub`. [Gemma 4 E4B text](mdl.md#gemma-4-e4b-text) requires the
-compiled `tfi` bindings for conversion. Its embedded MDL definition works
+Python bindings and `tfi_compile` for conversion. Its embedded program works
 directly with `TransformerModel.load` and `indra`. For
 specialized decoders, run the following commands from the repository root.
 

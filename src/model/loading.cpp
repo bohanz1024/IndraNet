@@ -11,7 +11,7 @@ namespace tfi::detail {
 
 static void check_metadata(const SafeTensors& header) {
     if (header.metadata.contains("config") && header.metadata.contains("tfi_program"))
-        throw std::invalid_argument("checkpoint has both a decoder config and an MDL program");
+        throw std::invalid_argument("checkpoint has both a decoder config and a compiled program");
 }
 
 CheckpointSchema inspect_checkpoint(const std::string& path) {
@@ -23,7 +23,7 @@ CheckpointSchema inspect_checkpoint(const std::string& path) {
     check_metadata(header);
     schema.integer_weights = !header.int_tensors.empty();
     if (header.metadata.contains("config")) schema.config = header.metadata.at("config");
-    if (header.metadata.contains("tfi_program")) schema.graph = header.metadata.at("tfi_program");
+    if (header.metadata.contains("tfi_program")) schema.program = header.metadata.at("tfi_program");
     return schema;
 }
 

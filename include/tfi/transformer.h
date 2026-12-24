@@ -25,8 +25,6 @@ namespace tfi {
 namespace detail {
 struct Executable;
 struct DecoderProgram;
-struct DecoderPlan;
-struct ProgramIR;
 struct Forward;        // internal (src/model/transformer/execution.h)
 struct RowBatch;       // internal (src/model/transformer/ops.h)
 struct GradientOptions;  // internal (src/model/transformer/ops.h)
@@ -54,9 +52,6 @@ struct GpuSlot {
 }  // namespace detail
 
 using Tokens = std::vector<int64_t>;
-// Return the embedded MDL graph or build the optimized decoder program from the header.
-std::string decoder_program(const std::string& checkpoint);
-
 using ActivationCache = std::map<std::string, Tensor>;
 // Gives every activation's memory back for later captures (recycle, tfi/tensor.h); the cache is left empty.
 void recycle(ActivationCache&& cache);
@@ -196,7 +191,6 @@ class Hooks {
 
   private:
     friend struct detail::Forward;
-    friend class Program;
     void from_layer(int64_t layer);  // skip per-segment hooks until the segment joins
     struct Entry {
         NameFilter filter;
@@ -514,12 +508,11 @@ class TransformerModel {
   private:
     friend struct detail::Forward;
     friend struct detail::Executable;
-    friend class Program;
     TransformerModel(ModelConfig cfg, std::map<std::string, Weight> weights, WeightFormat format,
-                     const detail::DecoderProgram* program, const detail::DecoderPlan* decoder);
-    static TransformerModel load_weights(const std::string& path, WeightFormat format, const detail::DecoderProgram* program,
-                                         const detail::ProgramIR* graph = nullptr);
-    void bind_program(const detail::DecoderProgram* program, const detail::DecoderPlan* decoder = nullptr);
+                     const detail::DecoderProgram* program);
+    static TransformerModel load_weights(const std::string& path, WeightFormat format,
+                                         const detail::DecoderProgram* program);
+    void bind_program(const detail::DecoderProgram* program);
 
     ModelConfig cfg_;
     std::shared_ptr<const detail::Executable> program_;

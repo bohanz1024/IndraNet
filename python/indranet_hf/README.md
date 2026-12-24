@@ -2,7 +2,7 @@
 
 Convert a Hugging Face checkpoint to one IndraNet file. The converter uses NumPy
 and optionally `huggingface_hub` for downloads. [Gemma 4 E4B](#gemma-4-e4b-text)
-also uses the compiled `tfi` bindings to verify its MDL definition. From the
+also needs the `tfi` Python bindings and the offline compiler. From the
 repository root, set `export PYTHONPATH="$PWD/python"`. To install
 the package and Hub dependencies together use `python -m pip install -e "python[hf]"`.
 
@@ -27,7 +27,7 @@ summary = convert("path/to/checkpoint", "model.safetensors", dtype="auto")
 To save a [transformer program](../../docs/models.md#transformer-program-files),
 run the [offline compiler](../../docs/api.md#optional-offline-compiler) on
 the converted `model.safetensors`. It reads the embedded configuration or
-MDL graph. Keep that file with the program for inference.
+compiled decoder. Keep the weights with the program for inference.
 
 ## Supported models
 
@@ -41,7 +41,7 @@ MDL graph. Keep that file with the program for inference.
 | `gemma` | Gemma 1 | `1 + w` norms, scaled embeddings, GeGLU |
 | `gemma2` | Gemma 2 | plus sandwich norms, softcaps, alternating sliding layers |
 | `gemma3_text` | Gemma 3 text models | plus q/k norms, local RoPE base on sliding layers, scaling on global ones |
-| `gemma4`, `gemma4_text` | [Gemma 4 E4B text](#gemma-4-e4b-text) | Embedded MDL graph with shared KV and per-layer inputs |
+| `gemma4`, `gemma4_text` | [Gemma 4 E4B text](#gemma-4-e4b-text) | Embedded decoder program with shared KV and per-layer inputs |
 | `gpt2` | GPT-2 | Conv1D weights transposed, fused qkv split |
 | `gpt_neox` | Pythia, GPT-NeoX | per-head fused qkv, partial RoPE, parallel residual |
 
@@ -62,28 +62,24 @@ The [decoder definition](gemma4.py) reads the text stack from
 or a standalone `gemma4_text` export. The upstream download includes the full
 checkpoint. Conversion drops the vision and audio towers, their adapters and
 unused copies of shared K/V weights. An unknown text parameter fails conversion.
+[Build the offline compiler](../../docs/api.md#optional-offline-compiler) before converting.
 
 ```bash
 python -m pip install numpy huggingface_hub nanobind
 make python PYTHON=python
+export TFI_COMPILER="$PWD/build/compiler/tfi_compile"
 export PYTHONPATH="$PWD/python"
 python -m indranet_hf google/gemma-4-E4B-it gemma-4-e4b-it-text-fp16.safetensors --dtype float16
 ```
 
 Use `tfi.TransformerModel.load(path, fp16=True)` or `indra` for generation,
 patching and activation gradients. The [text and cache example](../../docs/mdl.md#gemma-4-e4b-text)
-also shows explicit positions and state with `tfi.mdl.BoundProgram.load`.
-To save forward and reverse instructions, run
-[tfi_compile](../../docs/api.md#optional-offline-compiler) once.
-
-```bash
-build/compiler/tfi_compile gemma-4-e4b-it-text-fp16.safetensors -o gemma.tfi
-build/indra info gemma-4-e4b-it-text-fp16.safetensors --program gemma.tfi --fp16
-```
+shows how to continue a prompt using `tfi.KVCache`. The compiled program
+travels with the checkpoint. Inference requires no compiler installation.
 
 ## What it writes
 
-- **Model definition** — Gemma 4 E4B stores its graph as `tfi_program`. Other
+- **Model definition** — Gemma 4 E4B stores its compiled program as `tfi_program`. Other
   families use IndraNet's own `config`. Hugging Face's `config.json` alone
   doesn't describe the computation: part of it is in each family's modeling code, and that part is
   encoded here (`families.py`). Layers that differ (sliding window, RoPE base, rotated fraction or

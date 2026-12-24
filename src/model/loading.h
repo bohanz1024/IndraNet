@@ -1,5 +1,4 @@
-// Decoder and general graph programs use the same matrix precision policy
-// and page-aligned safetensors reader.
+// Safetensors metadata and page-aligned weight loading.
 #pragma once
 
 #include "tfi/safetensors.h"
@@ -7,10 +6,10 @@
 
 namespace tfi::detail {
 
-// The compiler and decoder importer inspect weights without converting them.
+// The offline compiler checks the weight schema without loading tensor data.
 struct CheckpointSchema {
     std::map<std::string, Shape> weights;
-    std::string config, graph;
+    std::string config, program;
     bool integer_weights = false;
 };
 

@@ -23,9 +23,7 @@ by indranet_hf, the following example uses integer token IDs.
 If you saved a program with ``tfi_compile``, use
 ``tfi.TransformerModel.load_program("model.safetensors", "model.tfi")``.
 Both loaders accept ``fp16=True`` and work without MLIR at runtime.
-Embedded MDL decoders such as Gemma 4 E4B text also work with
-``TransformerModel.load``. Use ``tfi.mdl.BoundProgram.load("model.safetensors")``
-for named tensors, explicit state and parameter gradients.
+Decoders with embedded programs, including Gemma 4 E4B text, load directly.
 
 Logits and activations are float32 NumPy arrays. Native passes release the
 GIL and Python callbacks reacquire it. See docs/api.md for more examples.
@@ -33,7 +31,7 @@ GIL and Python callbacks reacquire it. See docs/api.md for more examples.
 try:
     from ._tfi import (  # noqa: F401
         Intervention, JacobianLens, KVCache, ProbeModel, PromptCache, SparseModel, Tokenizer, TransformerModel,
-        composition_random_baseline, composition_scores, decoder_program, device,
+        composition_random_baseline, composition_scores, device,
         direct_logit_attribution, direct_logit_attribution_batch, fit_jacobian_lens, generate, generate_batch,
         head_ablation, head_scores, head_weights, jacobian_lens, jacobian_token_vectors, lens_grid, logit_lens,
         logit_lens_batch, logit_metric, metric_gradients, next_token_loss, num_threads, ov_copying_scores, patch, patch_edges,
@@ -48,7 +46,7 @@ from . import mdl
 
 __all__ = [
     "Intervention", "JacobianLens", "KVCache", "ProbeModel", "PromptCache", "SparseModel", "Tokenizer",
-    "TransformerModel", "composition_random_baseline", "composition_scores", "decoder_program", "device",
+    "TransformerModel", "composition_random_baseline", "composition_scores", "device",
     "direct_logit_attribution",
     "direct_logit_attribution_batch", "fit_jacobian_lens",
     "generate", "generate_batch", "head_ablation", "head_scores", "head_weights", "jacobian_lens",

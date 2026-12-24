@@ -1,8 +1,10 @@
-#include "model/transformer/program.h"
+#include "model/program/program.h"
 
+#include <cmath>
 #include <format>
 #include <limits>
 #include <stdexcept>
+#include <tuple>
 
 namespace tfi::detail {
 namespace {
@@ -20,11 +22,28 @@ int64_t mlp_width(const ModelConfig& c) {
     return product((base - 1) / c.mlp_multiple_of + 1, c.mlp_multiple_of);
 }
 
+// Compare resolved numerical attributes independent of JSON field order, omitted
+// defaults, training metadata and the spelling of layer overrides.
+auto attributes(const ModelConfig& c) {
+    const auto scale = static_cast<float>(c.attn_scale.value_or(1.0 / std::sqrt(double(c.head_dim()))));
+    return std::tuple(c.vocab_size, c.d_model, c.n_layers, c.n_heads, c.kv_heads(), c.head_dim(),
+                      c.has_mlp() ? mlp_width(c) : 0, c.max_seq_len, c.norm, c.norm_eps, c.norm_position, c.positional,
+                      c.rope_theta, c.rope_fraction, c.rope_scaling, c.attention, c.plain_mlp(), c.mlp_activation(),
+                      c.qk_norm, c.sliding_window, scale, c.attn_logit_softcap, c.parallel_residual, c.bias.parts,
+                      c.tie_embeddings, c.embed_scale, c.final_logit_softcap);
+}
+
 // In verification mode compare each value as it is emitted. Never follow an
 // unverified edge or materialize a second graph alongside the imported one.
-DecoderProgram graph(const ModelConfig& cfg, bool separate_unembed, const DecoderProgram* imported) {
+DecoderProgram graph(const ModelConfig& cfg, bool separate_unembed, const DecoderLayout& layout,
+                     const DecoderProgram* imported) {
     cfg.validate();
     DecoderProgram p;
+    if ((imported || !layout.layers.empty()) && std::ssize(layout.layers) != cfg.n_layers)
+        throw std::invalid_argument("TFI program: invalid layer count");
+    if (layout.side < 0 || (layout.side && (cfg.embedding_positional() || !cfg.has_norm() || cfg.layernorm())))
+        throw std::invalid_argument("TFI program: incompatible side inputs");
+    p.layout.side = layout.side;
     const auto& values = imported ? imported->values : p.values;
     int64_t next = 0;
     const int64_t d = cfg.d_model, V = cfg.vocab_size;
@@ -79,11 +98,29 @@ DecoderProgram graph(const ModelConfig& cfg, bool separate_unembed, const Decode
                                                 : emit("sinusoidal", "position", {positions}, residual);
         x = emit("add", "input", {x, pe}, residual);
     }
+    int64_t side_inputs = -1;
+    if (layout.side) {
+        const auto total = product(cfg.n_layers, layout.side);
+        side_inputs = emit("side_inputs", "side_inputs", {x, tokens}, {-1, total},
+                           {parameter("per_layer_model_projection", {total, d}).front(),
+                            parameter("embed_tokens_per_layer", {V, total}).front(),
+                            parameter("per_layer_projection_norm", {layout.side}).front()});
+    }
 
     for (layer = 0; layer < cfg.n_layers; ++layer) {
         const ModelConfig c = cfg.layer_config(layer);
         const std::string b = std::format("blocks.{}.", layer);
         const int64_t H = c.n_heads, G = c.kv_heads(), D = c.head_dim();
+        const auto spec = layout.layers.empty() ? LayerLayout{layer} : layout.layers[layer];
+        if (spec.source < 0 || spec.source > layer ||
+            (spec.source != layer && (layout.layers[spec.source].source != spec.source || spec.value_norm)))
+            throw std::invalid_argument("TFI program: invalid K/V producer");
+        if (spec.pairs && (!c.rope() || spec.pairs < 0 || spec.pairs >= int64_t(D * c.rope_fraction) / 2))
+            throw std::invalid_argument("TFI program: invalid rotary pair count");
+        if (layout.side && (!c.has_mlp() || c.post_norm() || !c.has_norm() || c.layernorm()))
+            throw std::invalid_argument("TFI program: incompatible side branch");
+        p.layout.layers.push_back(spec);
+        const bool writer = spec.source == layer;
         auto linear = [&](const std::string& port, int64_t src, const std::string& name, int64_t out,
                           const std::string& part) {
             return emit("linear", port, {src}, {-1, out},
@@ -93,8 +130,8 @@ DecoderProgram graph(const ModelConfig& cfg, bool separate_unembed, const Decode
         p.entries.push_back(pre);
         const auto a = norm(c, "attention_in", pre, c.post_norm() ? "" : b + "ln1");
         const auto q = linear("q_proj", a, "attn.q_proj", product(H, D), "qkv");
-        const auto k = linear("k_proj", a, "attn.k_proj", product(G, D), "qkv");
-        const auto v = linear("v_proj", a, "attn.v_proj", product(G, D), "qkv");
+        const auto k = writer ? linear("k_proj", a, "attn.k_proj", product(G, D), "qkv") : -1;
+        const auto v = writer ? linear("v_proj", a, "attn.v_proj", product(G, D), "qkv") : -1;
         auto heads = [&](const std::string& port, int64_t src, int64_t n, const std::string& param) {
             const Shape shape{n, -1, D};
             auto id = emit("heads", c.qk_norm || c.rope() ? port + "_heads" : port, {src}, shape);
@@ -103,9 +140,18 @@ DecoderProgram graph(const ModelConfig& cfg, bool separate_unembed, const Decode
             return id;
         };
         const auto query = heads("query", q, H, "attn.q_norm");
-        const auto key = heads("key", k, G, "attn.k_norm");
-        const auto value = emit("heads", "value", {v}, {G, -1, D});
-        p.state.emplace_back(key, value);
+        if (writer) {
+            const auto key = heads("key", k, G, "attn.k_norm");
+            auto value = emit("heads", spec.value_norm ? "value_heads" : "value", {v}, {G, -1, D});
+            if (spec.value_norm) value = emit("value_norm", "value", {value}, {G, -1, D});
+            p.state.emplace_back(key, value);
+        } else {
+            const auto owner = p.state[spec.source];
+            if (values[owner.first].shape != Shape{G, -1, D})
+                throw std::invalid_argument("TFI program: incompatible shared K/V dimensions");
+            p.state.push_back(owner);
+        }
+        const auto [key, value] = p.state.back();
         const auto pattern = emit("causal", "probabilities", {query, key}, {H, -1, -2});
         const auto z = emit("mix", "context", {pattern, value}, {-1, H, D});
         const auto merged = emit("merge", "merged", {z}, {-1, H * D});
@@ -127,8 +173,19 @@ DecoderProgram graph(const ModelConfig& cfg, bool separate_unembed, const Decode
         if (gated) post = emit("multiply", "hidden", {post, up}, {-1, width});
         auto mlp = linear(c.sandwich_norm() ? "mlp_raw" : "mlp_out", post, "mlp.down", d, "mlp");
         if (c.sandwich_norm()) mlp = norm(c, "mlp_out", mlp, b + "ln2_post");
-        x = emit("add", c.post_norm() ? "mlp_sum" : "output", {x, mlp}, residual);
+        x = emit("add", c.post_norm() || layout.side ? "mlp_sum" : "output", {x, mlp}, residual);
         if (c.post_norm()) x = norm(c, "output", x, b + "ln2");
+        if (layout.side) {
+            const int64_t S = layout.side;
+            const auto input = emit("side_slice", "side_input", {side_inputs}, {-1, S});
+            const auto side = emit("side_branch", "side_out", {x, input}, residual,
+                                   {parameter(b + "per_layer_input_gate", {S, d}).front(),
+                                    parameter(b + "per_layer_projection", {d, S}).front(),
+                                    parameter(b + "post_per_layer_input_norm", {d}).front()});
+            x = emit("add", "side_sum", {x, side}, residual);
+            p.weights.emplace(b + "layer_scalar", Shape{1});
+            x = emit("layer_scale", "output", {x}, residual, {b + "layer_scalar"});
+        }
     }
 
     layer = -1;
@@ -143,10 +200,19 @@ DecoderProgram graph(const ModelConfig& cfg, bool separate_unembed, const Decode
 
 }  // namespace
 
-DecoderProgram build_program(const ModelConfig& cfg, bool separate_unembed) { return graph(cfg, separate_unembed, nullptr); }
+DecoderProgram build_program(const ModelConfig& cfg, bool separate_unembed, const DecoderLayout& layout) {
+    return graph(cfg, separate_unembed, layout, nullptr);
+}
 
 void verify_graph(const DecoderProgram& p, const ModelConfig& cfg, bool separate_unembed) {
-    const auto signature = graph(cfg, separate_unembed, &p);
+    const auto source = ModelConfig::from_json(p.config);
+    cfg.validate();
+    if (attributes(source) != attributes(cfg)) throw std::invalid_argument("TFI program: model configuration mismatch");
+    if (!source.layer_overrides.empty() || !cfg.layer_overrides.empty())
+        for (int64_t i = 0; i < cfg.n_layers; ++i)
+            if (attributes(source.layer_config(i)) != attributes(cfg.layer_config(i)))
+                throw std::invalid_argument("TFI program: layer configuration mismatch");
+    const auto signature = graph(cfg, separate_unembed, p.layout, &p);
     if (p.entries != signature.entries || p.state != signature.state)
         throw std::invalid_argument("TFI program: invalid entry or state");
     if (p.weights != signature.weights) throw std::invalid_argument("TFI program: invalid weight table");

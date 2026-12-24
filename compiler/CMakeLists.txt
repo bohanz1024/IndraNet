@@ -8,7 +8,7 @@ mlir_tablegen(TFIOps.h.inc -gen-op-decls)
 mlir_tablegen(TFIOps.cpp.inc -gen-op-defs)
 add_custom_target(tfi_ops DEPENDS ${TABLEGEN_OUTPUT})
 
-add_executable(tfi_compile compile.cpp lowering.cpp)
+add_executable(tfi_compile compile.cpp mdl.cpp recognition.cpp lowering.cpp)
 add_dependencies(tfi_compile tfi_ops)
 target_include_directories(tfi_compile PRIVATE ../src)
 target_include_directories(tfi_compile SYSTEM PRIVATE ${CMAKE_CURRENT_BINARY_DIR})

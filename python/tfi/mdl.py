@@ -1,9 +1,4 @@
-"""Describe a model with Python functions, then run it without Python tracing.
-
-A model definition returns a tensor, a mapping of outputs, or a pair of
-(output mapping, state updates). Static Python loops expand at definition
-time. Use cond and scan for data-dependent control flow.
-"""
+"""Define a causal decoder with tensor operations and compile it offline."""
 from __future__ import annotations
 
 import json
@@ -16,57 +11,29 @@ from numbers import Real
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from . import _tfi
-from ._tfi import BoundProgram, verify_program
-
 
 @dataclass(frozen=True)
-class Program:
-    """Portable model description. Parameters and interventions stay external."""
+class Definition:
+    """MDL source. Only the compiled program is consumed by TransformerModel."""
 
     text: str
 
-    def save(self, path):
-        Path(path).write_text(self.text, encoding="utf-8")
-
-    def compile(self, checkpoint, output, *, compiler=None, dump_mlir=False):
-        """Check parameter shapes and use the optional offline MLIR compiler."""
+    def compile(self, checkpoint=None, output=None, *, compiler=None, dump_mlir=False, max_seq_len=None):
+        """Compile and return native program JSON, optionally saving it alongside a checkpoint."""
         tool = compiler or os.environ.get("TFI_COMPILER", "tfi_compile")
         with TemporaryDirectory() as directory:
-            source = Path(directory) / "model.json"
-            self.save(source)
-            cmd = [tool, checkpoint, "--graph", source, "-o", output]
+            source = Path(directory) / "decoder.json"
+            source.write_text(self.text, encoding="utf-8")
+            cmd = [tool]
+            if checkpoint is not None:
+                cmd.append(checkpoint)
+            cmd.extend(["--graph", source, "-o", output if output is not None else "-"])
+            if max_seq_len is not None:
+                cmd.extend(["--max-seq-len", str(max_seq_len)])
             if dump_mlir:
                 cmd.append("--dump-mlir")
-            subprocess.run(cmd, check=True)
-        return Program(Path(output).read_text(encoding="utf-8"))
-
-    def lower(self):
-        """Schedule MDL forward and reverse operations locally, without the offline compiler."""
-        return Program(_tfi.lower_program(self.text))
-
-    def bind(self, checkpoint=None, *, weights=None, fp16=False, explicit=False):
-        """Bind a checkpoint to its decoder or named tensor interface.
-
-        explicit=True keeps named inputs, explicit state and parameter gradients
-        even for a recognized decoder. In-memory weights always use this interface.
-        """
-        if checkpoint is None:
-            return BoundProgram.from_json(self.text, weights, fp16=fp16)
-        if weights is not None:
-            raise ValueError("supply either checkpoint or weights")
-        return _tfi.bind_program(str(checkpoint), self.text, fp16=fp16, explicit=explicit)
-
-
-def decoder(checkpoint):
-    """Import an embedded MDL graph or the checkpoint's specialized decoder."""
-    return Program(_tfi.decoder_program(str(checkpoint)))
-
-
-def load(checkpoint, program=None, *, fp16=False):
-    """Bind the supplied program or the checkpoint's own model description."""
-    text = None if program is None else Path(program).read_text(encoding="utf-8")
-    return _tfi.bind_program(str(checkpoint), text, fp16=fp16)
+            result = subprocess.run(cmd, check=True, stdout=subprocess.PIPE, text=True)
+        return result.stdout if output is None else Path(output).read_text(encoding="utf-8")
 
 
 _current = ContextVar("tfi.mdl", default=None)
@@ -80,10 +47,10 @@ def _graph():
 
 
 class _Graph:
-    def __init__(self, parent=None):
+    def __init__(self):
         self.values = []
         self.parameters = {}
-        self.symbols = {} if parent is None else parent.symbols.copy()
+        self.symbols = {}
 
     def shape(self, dims):
         result = []
@@ -98,30 +65,24 @@ class _Graph:
     def result(self, result):
         outputs, updates = result if isinstance(result, tuple) else (result, {})
         if isinstance(outputs, Tensor):
-            outputs = {"output": outputs}
-
-        # Parameters dominate every operation, even when a helper declares
-        # weights between two projections of the same activation.
-        ids = sorted(range(len(self.values)), key=lambda i: self.values[i]["op"] != "param")
-        index = {old: new for new, old in enumerate(ids)}
-        values = [dict(self.values[i], inputs=[index[j] for j in self.values[i]["inputs"]]) for i in ids]
+            outputs = {"logits": outputs}
 
         def references(items):
             if not isinstance(items, dict) or not all(isinstance(k, str) for k in items):
                 raise TypeError("expected a dictionary of string names and tensors")
-            return {key: index[self.ref(value)] for key, value in items.items()}
+            return {key: self.ref(value) for key, value in items.items()}
 
-        return dict(format="tfi.program", values=values, outputs=references(outputs),
+        return dict(format="tfi.mdl", values=self.values, outputs=references(outputs),
                     state=references(updates))
 
     def ref(self, tensor):
         if not isinstance(tensor, Tensor) or tensor._owner is not self:
-            raise TypeError("expected a tensor in this graph, pass captures explicitly to scan or cond")
+            raise TypeError("expected a tensor from this decoder definition")
         return tensor._id
 
 
 def model(fn):
-    """Turn a Python model definition into a factory for verified programs."""
+    """Build a decoder definition using Python to expand static layers."""
     @wraps(fn)
     def build(*args, **kwargs):
         graph = _Graph()
@@ -131,8 +92,7 @@ def model(fn):
         finally:
             _current.reset(token)
         text = json.dumps(root, allow_nan=False, separators=(",", ":"))
-        verify_program(text)
-        return Program(text)
+        return Definition(text)
 
     return build
 
@@ -147,7 +107,7 @@ class Tensor:
     dtype: str
 
     def named(self, name):
-        """Expose this result to native captures and edits at its definition."""
+        """Identify a supported observation point for captures and edits."""
         node = self._owner.values[_graph().ref(self)]
         if not isinstance(name, str) or not name:
             raise ValueError("a named result needs a nonempty string")
@@ -157,7 +117,7 @@ class Tensor:
         return self
 
     def __bool__(self):
-        raise TypeError("symbolic data cannot drive Python control flow, use mdl.cond or mdl.select")
+        raise TypeError("symbolic data cannot drive Python control flow")
 
     def __eq__(self, other):
         raise TypeError("symbolic tensors do not support Python equality")
@@ -167,25 +127,10 @@ class Tensor:
 
     __radd__ = __add__
 
-    def __sub__(self, other):
-        return _binary("subtract", self, other)
-
-    def __rsub__(self, other):
-        return _binary("subtract", other, self)
-
     def __mul__(self, other):
         return scale(self, other) if isinstance(other, Real) else _binary("multiply", self, other)
 
     __rmul__ = __mul__
-
-    def __truediv__(self, other):
-        return _binary("divide", self, other)
-
-    def __rtruediv__(self, other):
-        return _binary("divide", other, self)
-
-    def __neg__(self):
-        return scale(self, -1)
 
     def __matmul__(self, other):
         return matmul(self, other)
@@ -218,20 +163,12 @@ def parameter(name, shape):
     return g.parameters[name]
 
 
-def constant(value):
-    return _emit("constant", shape=(), value=float(value))
-
-
 def _broadcast(a, b):
     a, b = sorted((a, b), key=len)
     return tuple(j if i == 1 else i for i, j in zip((1,) * (len(b) - len(a)) + a, b))
 
 
 def _binary(op, a, b):
-    if isinstance(a, Real):
-        a = constant(a)
-    if isinstance(b, Real):
-        b = constant(b)
     return _emit(op, a, b, shape=_broadcast(a.shape, b.shape))
 
 
@@ -288,20 +225,6 @@ def _axis(x, axis):
     return axis % len(x.shape)
 
 
-def _reduce(op, x, axis, keepdims):
-    axis = _axis(x, axis)
-    shape = x.shape[:axis] + ((1,) if keepdims else ()) + x.shape[axis + 1:]
-    return _emit(op, x, axis=axis, keepdims=keepdims, shape=shape)
-
-
-def sum(x, axis, keepdims=False):
-    return _reduce("sum", x, axis, keepdims)
-
-
-def mean(x, axis, keepdims=False):
-    return _reduce("mean", x, axis, keepdims)
-
-
 def softmax(x, axis=-1):
     return _emit("softmax", x, axis=_axis(x, axis))
 
@@ -334,37 +257,3 @@ def causal_mask(x, window=0):
 
 def rope(x, positions, *, theta=10000, fraction=1.0):
     return _emit("rope", x, positions, theta=theta, fraction=fraction)
-
-
-def select(predicate, yes, no):
-    return _emit("select", predicate, yes, no, shape=yes.shape)
-
-
-def _body(fn, args):
-    graph = _Graph(_graph())
-    token = _current.set(graph)
-    try:
-        result = fn(*(input(f"arg{i}", shape, dtype) for i, (shape, dtype) in enumerate(args)))
-        graph.ref(result)
-        return graph.result(result), result.shape
-    finally:
-        _current.reset(token)
-
-
-def cond(predicate, then_fn, else_fn, *captures):
-    """Evaluate one branch at runtime. Both must return the same type and shape."""
-    args = [(x.shape, x.dtype) for x in captures]
-    yes, shape = _body(then_fn, args)
-    no, _ = _body(else_fn, args)
-    return _emit("cond", predicate, *captures, shape=shape, **{"then": yes, "else": no})
-
-
-def scan(sequence, initial, step, *captures):
-    """Stack step(element, previous, *captures) over the leading sequence axis."""
-    args = [(sequence.shape[1:], sequence.dtype), (initial.shape, initial.dtype)]
-    body, _ = _body(step, args + [(x.shape, x.dtype) for x in captures])
-    return _emit("scan", sequence, initial, *captures, body=body, shape=sequence.shape[:1] + initial.shape)
-
-
-def last(sequence):
-    return _emit("last", sequence, shape=sequence.shape[1:])

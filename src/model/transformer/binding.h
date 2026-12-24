@@ -3,9 +3,9 @@
 #pragma once
 
 #include <array>
+#include <set>
 
 #include "model/transformer/impl.h"
-#include "model/transformer/recognition.h"
 
 namespace tfi::detail {
 
@@ -37,9 +37,26 @@ struct BlockProgram {
     int result = 0;
 };
 
+// Reverse registers index cotangents, not primal scratch. Contributions
+// accumulate until the producing instruction consumes its register.
+struct Pullback {
+    enum Op { identity, add, normalize, attention, mlp, side } op;
+    int src, dst, point;
+    int rhs = -1, input = -1, parameter = -1;
+};
+
+struct BlockVjp {
+    static constexpr int slots = 10;  // residual, four boundaries per branch, side
+    int64_t layer = 0, kv = -1, side_offset = -1;
+    std::vector<Pullback> steps;
+    int residual = -1;
+    size_t attention = 0;
+};
+
 struct Executable {
     std::vector<BlockProgram> blocks;
     std::vector<BlockVjp> reverse;
+    std::set<std::string> saves;
     std::vector<std::string> hooks;
     std::string embedding, unembedding;
     int64_t side = 0;

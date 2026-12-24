@@ -21,7 +21,7 @@ struct ProgramResult {
     ActivationCache state;  // pass to the next call to continue a sequence
 };
 
-// Accept MDL v2 source or a portable v3 program. The same lowering and
+// Accept MDL source or a compiled program. The same lowering and
 // verification rules apply with or without the offline MLIR compiler.
 void verify_program(const std::string& text);
 std::string lower_program(const std::string& text);

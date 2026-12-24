@@ -388,9 +388,9 @@ std::variant<TransformerModel, Program> Program::bind(const std::string& checkpo
         }
     }
     const auto root = json::parse(*text);
-    if (root.at("version").as_int() == 1) {
+    if (root.find("config")) {
         if (requested == Interface::tensors)
-            throw std::invalid_argument("version 1 requires the decoder interface");
+            throw std::invalid_argument("a decoder config requires the decoder interface");
         const auto decoder = detail::parse_program(root);
         return TransformerModel::load_weights(checkpoint, format, &decoder);
     }

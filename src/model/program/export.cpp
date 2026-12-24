@@ -45,7 +45,7 @@ std::string emit(const json::Value& src, ProgramIR& graph, const Lowering& lower
     if (lower) lower(graph);
     else if (top) graph.transformer = recognize_decoder(graph);
     const auto& values = src.at("values").array;
-    std::string out = R"({"format":"tfi.program","version":3,"values":[)";
+    std::string out = R"({"format":"tfi.program","values":[)";
     for (size_t i = 0; i < values.size(); ++i) {
         const auto& v = graph.values[i];
         const auto& attrs = values[i].at("attrs");

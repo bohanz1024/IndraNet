@@ -125,13 +125,13 @@ outputs and state updates. A branch or scan has nested graphs with explicit
 arguments. There are no Python callbacks in the saved program.
 
 ```text
-checkpoint config → v1 decoder → native or offline schedule → TransformerModel
+checkpoint config → decoder graph → native or offline schedule → TransformerModel
 
-@mdl.model or embedded MDL → v2 source
+@mdl.model or embedded MDL → typed source
     → verify types, shapes, state and parameters
     → derive reverse instructions and recognize decoder regions
     → schedule forward kernels and saved values
-    → native binding or portable v3 file
+    → native binding or portable .tfi file
         ├─ matched decoder → TransformerModel → row planner, KV cache, CPU or Metal
         └─ explicit tensors → Program → forward and reverse instructions per call
 ```
@@ -145,11 +145,12 @@ independently of the checkpoint's family name.
 ### Forward and reverse programs
 
 The [verifier](../src/model/program/program.cpp) checks types, dominance,
-symbolic shape equations, region arguments and state updates. A v2 source
-or older scheduled file acquires its reverse instructions during lowering.
-For v3 the verifier checks the serialized instructions, saved operands and
-lifetimes against the [derivative rules](../src/model/program/reverse.cpp).
-This includes both branches of a conditional and the body of a scan.
+symbolic shape equations, region arguments and state updates. Lowering
+derives the forward schedule and reverse instructions from MDL source.
+A compiled program must supply both for every region, including both
+branches of a conditional and the body of a scan. The verifier checks
+the serialized instructions, saved operands and lifetimes against the
+[derivative rules](../src/model/program/reverse.cpp).
 
 The [offline compiler](../compiler/lowering.cpp) reads dependencies from
 typed MLIR values before grouping projections or combining a gate with its
@@ -188,7 +189,7 @@ pairs are split across the full head.
 
 The model's [binding rules](../src/model/transformer/binding.cpp) check
 whether the decoder can represent every named observation and state slot.
-Only a complete match adds a `transformer` section to a v3 file. At load
+Only a complete match adds a `transformer` section to the file. At load
 time the verifier checks every role and index against the equations. The
 matcher also follows the reverse instructions from each residual output to
 its K/V producer and per-layer input slice. It binds these dependencies to
@@ -217,8 +218,8 @@ Offline, optional
 
 At load time
   load(checkpoint)                    → build graph → specialize ┐
-  load_program(checkpoint, v1 file)   → verify graph and choices ┤
-  load_program(checkpoint, v2 or v3)  → verify decoder regions   ┴→ bind weights and steps
+  load_program(checkpoint, decoder)   → verify graph and choices ┤
+  load_program(checkpoint, MDL)       → verify decoder regions   ┴→ bind weights and steps
 
 Per forward pass
   tokens or residuals + hooks + history + outputs
@@ -239,13 +240,13 @@ into the [TFI dialect](../compiler/TFI.td) and verifies it before and after
 rewriting. It computes last uses, selects normalization and attention variants,
 groups sibling projections, combines a gate activation with its product and
 marks identities and contiguous head merges as aliases and views. Groups keep
-the original logical results. The [version 1 program](../src/model/transformer/program.h)
+the original logical results. The [decoder program](../src/model/transformer/program.h)
 stores the logical edges and these choices as JSON. Weights stay in the
 checkpoint. Only the compiler target links MLIR.
 
 ### From program to execution
 
-For version 1 decoders the [verifier](../src/model/transformer/program.cpp)
+The [decoder verifier](../src/model/transformer/program.cpp)
 checks the resolved configuration, typed graph, weight shapes, entry points,
 K/V outputs, lifetimes and legal kernel choices before binding. A checkpoint
 with different weight values can use the same program if its schema matches.

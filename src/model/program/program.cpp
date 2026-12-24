@@ -84,11 +84,11 @@ int64_t axis(int64_t n, const Shape& shape) {
 // Record its equation so K and V can share the same output length symbol.
 using Symbols = std::map<int64_t, Shape>;
 
-ProgramIR parse(const json::Value& root, int depth);
+ProgramIR parse(const json::Value& root, int depth, bool compiled);
 
-std::shared_ptr<const ProgramIR> region(const json::Value& root, int depth,
-                                           const std::vector<const Instruction*>& args, const Shape& expected) {
-    auto body = std::make_shared<ProgramIR>(parse(root, depth + 1));
+std::shared_ptr<const ProgramIR> region(const json::Value& root, int depth, bool compiled,
+                                        const std::vector<const Instruction*>& args, const Shape& expected) {
+    auto body = std::make_shared<ProgramIR>(parse(root, depth + 1, compiled));
     require(body->inputs.size() == args.size() && body->outputs.size() == 1, "region signature mismatch");
     for (size_t i = 0; i < args.size(); ++i) {
         const auto& formal = body->values[body->inputs[i]];
@@ -108,7 +108,8 @@ std::shared_ptr<const ProgramIR> region(const json::Value& root, int depth,
 
 // All operand IDs have already been checked for dominance. Infer the result
 // from its operands and attributes independently of the declared result type.
-Shape infer(Instruction& v, const json::Value& attrs, const ProgramIR& graph, Symbols& symbols, int depth) {
+Shape infer(Instruction& v, const json::Value& attrs, const ProgramIR& graph, Symbols& symbols, int depth,
+            bool compiled) {
     const auto& op = v.op;
     const size_t n = v.inputs.size();
     auto arity = [&](size_t count) { require(n == count, "invalid operand count for " + op); };
@@ -302,8 +303,8 @@ Shape infer(Instruction& v, const json::Value& attrs, const ProgramIR& graph, Sy
         fields(attrs, {"then", "else"});
         std::vector<const Instruction*> args;
         for (size_t i = 1; i < n; ++i) args.push_back(&arg(i));
-        v.body = region(attrs.at("then"), depth, args, v.shape);
-        v.otherwise = region(attrs.at("else"), depth, args, v.shape);
+        v.body = region(attrs.at("then"), depth, compiled, args, v.shape);
+        v.otherwise = region(attrs.at("else"), depth, compiled, args, v.shape);
         return v.shape;
     }
     if (op == "scan") {
@@ -313,7 +314,7 @@ Shape infer(Instruction& v, const json::Value& attrs, const ProgramIR& graph, Sy
         item.shape.assign(shape(0).begin() + 1, shape(0).end());
         std::vector<const Instruction*> args{&item};
         for (size_t i = 1; i < n; ++i) args.push_back(&arg(i));
-        v.body = region(attrs.at("body"), depth, args, shape(1));
+        v.body = region(attrs.at("body"), depth, compiled, args, shape(1));
         Shape result = shape(1);
         result.insert(result.begin(), shape(0).front());
         return result;
@@ -398,20 +399,14 @@ Reverse read_reverse(const json::Value& src, const Reverse& expected) {
     return result;
 }
 
-ProgramIR parse(const json::Value& root, int depth) {
+ProgramIR parse(const json::Value& root, int depth, bool compiled) {
     require(depth <= 32, "control flow nesting too deep");
-    const auto version = integer(root.at("version"));
-    require(root.at("format").as_string() == "tfi.program" && (version == 2 || version == 3),
-            "unsupported format or version");
-    const auto* choices = root.find("schedule");
-    const bool decoder = !depth && root.find("transformer");
-    if (version == 3) {
-        if (decoder) fields(root, {"format", "version", "values", "outputs", "state", "schedule", "reverse", "transformer"});
-        else fields(root, {"format", "version", "values", "outputs", "state", "schedule", "reverse"});
-    } else if (choices && decoder)
-        fields(root, {"format", "version", "values", "outputs", "state", "schedule", "transformer"});
-    else if (choices) fields(root, {"format", "version", "values", "outputs", "state", "schedule"});
-    else fields(root, {"format", "version", "values", "outputs", "state"});
+    require(root.at("format").as_string() == "tfi.program", "unsupported format");
+    // The outer program determines the layout of every branch and scan body.
+    if (!compiled) fields(root, {"format", "values", "outputs", "state"});
+    else if (!depth && root.find("transformer"))
+        fields(root, {"format", "values", "outputs", "state", "schedule", "reverse", "transformer"});
+    else fields(root, {"format", "values", "outputs", "state", "schedule", "reverse"});
     const auto& values = root.at("values");
     require(values.is_array() && !values.array.empty(), "missing values");
     ProgramIR p;
@@ -442,18 +437,7 @@ ProgramIR parse(const json::Value& root, int depth) {
         const auto& dtype = value.at("dtype").as_string();
         v.integer = dtype == "i64";
         require(dtype == "f32" || (v.integer && v.op == "input"), "unsupported result dtype");
-        const auto& attrs = value.at("attrs");
-        if (version == 3 && (v.op == "cond" || v.op == "scan")) {
-            auto check_region = [&](const char* key) {
-                require(integer(attrs.at(key).at("version")) == version, "region is missing compiled instructions");
-            };
-            if (v.op == "scan") check_region("body");
-            else {
-                check_region("then");
-                check_region("else");
-            }
-        }
-        const Shape expected = infer(v, attrs, p, symbols, depth);
+        const Shape expected = infer(v, value.at("attrs"), p, symbols, depth, compiled);
         require(expected == v.shape, std::format("value {} ({}) expects {}, got {}", id, v.op,
                                                 shape_str(expected), shape_str(v.shape)));
         if (v.op == "input") p.inputs.push_back(id);
@@ -493,15 +477,17 @@ ProgramIR parse(const json::Value& root, int depth) {
             require(fresh || it->second == terms, "inconsistent state dimensions after update " + key);
         }
     }
-    schedule(p, choices);
-    p.reverse = version == 3 ? read_reverse(root.at("reverse"), differentiate(p)) : differentiate(p);
+    schedule(p, root.find("schedule"));
+    auto reverse = differentiate(p);
+    p.reverse = compiled ? read_reverse(root.at("reverse"), reverse) : std::move(reverse);
     return p;
 }
 
 }  // namespace
 
 ProgramIR bind_ir(const json::Value& root, const CheckpointSchema* schema, bool promote) {
-    auto graph = parse(root, 0);
+    const bool compiled = root.find("schedule") != nullptr;
+    auto graph = parse(root, 0, compiled);
     if (const auto* decoder = root.find("transformer")) {
         graph.transformer = recognize_decoder(graph);
         require(graph.transformer && can_bind_decoder(graph, *graph.transformer), "invalid transformer regions");
@@ -517,7 +503,7 @@ ProgramIR bind_ir(const json::Value& root, const CheckpointSchema* schema, bool 
         const auto& layers = decoder->at("layers");
         require(layers.is_array() && layers.array.size() == plan.layers.size(), "invalid transformer layer count");
         for (size_t i = 0; i < plan.layers.size(); ++i) check_ports(layers.array[i], plan.layers[i].ports);
-    } else if (promote && integer(root.at("version")) == 2) {
+    } else if (promote && !compiled) {
         auto decoder = recognize_decoder(graph);
         if (decoder && can_bind_decoder(graph, *decoder)) graph.transformer = std::move(decoder);
     }

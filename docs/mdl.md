@@ -17,10 +17,10 @@ code nor LLVM.
 
 Each definition produces a `Program`. Its `text` is portable JSON.
 `program.save(path)` writes the definition. `program.lower()` produces a
-scheduled v3 program with forward and reverse instructions using the native
+program with a forward schedule and reverse instructions using the native
 library. `program.compile(checkpoint, path)` uses the offline MLIR compiler
 and checks the parameter schema. Binding source directly derives the
-instructions locally. A v1 decoder config already has its own specialized
+instructions locally. A decoder imported from a config has a specialized
 schedule and uses the decoder interface.
 
 ## A recurrent model

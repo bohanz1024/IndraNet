@@ -57,7 +57,7 @@ can also save a program for a supported decoder. Each file has a different role.
 | File | Contents | Used by |
 |---|---|---|
 | `model.safetensors` | Model configuration, weights and any vocabulary or tokenizer | `load`, `load_program`, `indra` and `tfi_compile` |
-| `model.tfi` | A versioned JSON description of the decoder and its execution choices | `load_program`, `indra --program` and `tfi_bench --program` with the checkpoint |
+| `model.tfi` | A JSON description of the decoder and its execution choices | `load_program`, `indra --program` and `tfi_bench --program` with the checkpoint |
 | `model.mlir` | Optional text dump of the rewritten graph from `--dump-mlir` | People inspecting the compiler output |
 
 ### When to reuse a program
@@ -74,11 +74,13 @@ computation. The loader checks the resolved configuration, including layer
 overrides, and rejects incompatible files. It also checks the graph and
 the weight names and shapes.
 
-### Reading version 1
+### Reading a decoder program
 
-The top-level `format` is `tfi.program` and `version` is `1`. The `config`
-field holds the original configuration as a JSON string. The `weights` table
-maps required tensor names to shapes. Indices refer to the `values` array.
+All program files use `"format": "tfi.program"`. The compiler and loader
+identify a decoder built from configuration by its top-level `config`
+field, which holds the original configuration as a JSON string. The
+`weights` table maps required tensor names to shapes. Indices refer to
+the `values` array.
 
 | Field | Meaning |
 |---|---|
@@ -86,13 +88,16 @@ maps required tensor names to shapes. Indices refer to the `values` array.
 | `entries` | One residual input index per block, followed by the input to the final readout. |
 | `state` | The key and value result indices for each block. The current request determines whether to store those tensors. |
 
-Version 1 covers the [decoder operations supported by TFI](architecture.md#transformer-programs).
+This layout covers the [decoder operations supported by TFI](architecture.md#transformer-programs).
 Sparse autoencoders, transcoders and probes keep their own safetensors loaders.
 
 ## MDL program files
 
-An [MDL definition](mdl.md) uses `format: "tfi.program"` and `version: 2`.
-Native lowering and the offline compiler produce version 3.
+An [MDL definition](mdl.md) contains `format`, `values`, `outputs` and `state`.
+Native lowering and the offline compiler add `schedule` and `reverse` to
+the outer graph and every nested region. The loader rejects partial
+schedules and mixed source and compiled regions.
+
 The `values` array is ordered by dependency. Each element has `op`, `inputs`
 (earlier indices), `shape`, `dtype`, `name` and `attrs`. Negative shape
 dimensions identify symbols. A repeated symbol binds to one size per call.
@@ -106,10 +111,8 @@ the incoming state slots. A `scan` has a `body`. A `cond` has `then` and
 The forward `schedule` records per-value `last_use`, `groups` and `kernels`.
 A last use equal to the value count retains the result for return. A group
 is either `-1` or the first index of adjacent projections of the same input.
-The compiler and loader verify these fields. A v2 source may omit the
-schedule or supply existing choices.
+The compiler and loader verify these fields.
 
-Each v3 region contains a forward `schedule` and a `reverse` section.
 `reverse.steps` is the ordered list of vector–Jacobian products. An instruction
 takes the accumulated gradient of value `id`, reads the saved forward values
 in `reads`, and adds results to `targets` in operand order. Repeated targets
@@ -125,8 +128,7 @@ in `values`. Shared attention layers reference their producer's key and
 value results. The native loader derives the decoder from the graph again
 and checks every index. The same file works with explicit state through
 `tfi.mdl.BoundProgram.load` or with managed KV through
-`TransformerModel.load_program`. Previously scheduled v2 files remain
-readable. The loader derives their reverse instructions locally.
+`TransformerModel.load_program`.
 
 A checkpoint can store an MDL definition in `tfi_program` in place of
 a decoder `config`. `tfi_compile` and `mdl.load` use that description by

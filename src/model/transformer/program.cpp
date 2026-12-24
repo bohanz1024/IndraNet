@@ -68,7 +68,7 @@ auto attributes(const ModelConfig& c) {
 }  // namespace
 
 std::string program_json(const DecoderProgram& p) {
-    std::string out = R"({"format":"tfi.program","version":1,"config":)" + json::quote(p.config) + R"(,"weights":{)";
+    std::string out = R"({"format":"tfi.program","config":)" + json::quote(p.config) + R"(,"weights":{)";
     for (const auto& [name, shape] : p.weights) {
         if (out.back() != '{') out += ',';
         out += json::quote(name) + ':' + numbers(shape);
@@ -88,9 +88,8 @@ std::string program_json(const DecoderProgram& p) {
 DecoderProgram parse_program(const std::string& text) { return parse_program(json::parse(text)); }
 
 DecoderProgram parse_program(const json::Value& root) {
-    fields(root, 7);
-    require(root.at("format").as_string() == "tfi.program" && integer(root.at("version")) == 1,
-            "unsupported format or version");
+    fields(root, 6);
+    require(root.at("format").as_string() == "tfi.program", "unsupported format");
     DecoderProgram p;
     p.config = root.at("config").as_string();
     const auto& weights = root.at("weights");
@@ -201,7 +200,7 @@ void verify_program(const DecoderProgram& p, const ModelConfig& cfg, bool separa
             require(attributes(source.layer_config(i)) == attributes(cfg.layer_config(i)),
                     "layer configuration mismatch");
 
-    // Establish the complete typed v1 decoder DAG, including operand
+    // Establish the complete typed decoder DAG, including operand
     // dominance, parameter roles, entry points and state, before scheduling.
     verify_graph(p, cfg, separate_unembed);
     schedule(p, cfg, nullptr);

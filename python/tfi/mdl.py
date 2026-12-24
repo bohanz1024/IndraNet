@@ -111,7 +111,7 @@ class _Graph:
                 raise TypeError("expected a dictionary of string names and tensors")
             return {key: index[self.ref(value)] for key, value in items.items()}
 
-        return dict(format="tfi.program", version=2, values=values, outputs=references(outputs),
+        return dict(format="tfi.program", values=values, outputs=references(outputs),
                     state=references(updates))
 
     def ref(self, tensor):

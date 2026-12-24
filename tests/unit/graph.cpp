@@ -7,7 +7,7 @@
 namespace {
 
 const std::string program = R"({
-    "format":"tfi.program", "version":2,
+    "format":"tfi.program",
     "values":[
         {"op":"param","name":"w","dtype":"f32","shape":[2,2],"inputs":[],"attrs":{}},
         {"op":"input","name":"x","dtype":"f32","shape":[-1,2],"inputs":[],"attrs":{}},
@@ -22,12 +22,6 @@ const std::string program = R"({
     ], "outputs":{"out":9}, "state":{"h":8}
 })";
 
-const std::string separate = program.substr(0, program.size() - 1) + R"(,"schedule":{
-    "last_use":[4,4,7,5,6,6,7,9,10,10],
-    "groups":[-1,-1,-1,-1,-1,-1,-1,-1,-1,-1],
-    "kernels":["param","input","state","linear","linear","activate","multiply","add","last","identity"]
-}})";
-
 const ActivationCache weights{{"w", Tensor({2, 2}, {1, 0, 0, 1})}};
 const ActivationCache state{{"h", Tensor({2}, {2, -1})}};
 const ProgramInputs inputs{{"x", Tensor({2, 2}, {-2, 1, 1, 3})}};
@@ -38,6 +32,12 @@ void test_graph() {
     verify_program(program);
     const auto fast = detail::bind_ir(json::parse(program));
     CHECK(fast.values[3].group == 3 && fast.values[4].group == 3 && fast.values[6].glu && fast.values[9].view);
+    const auto separate = detail::emit_program(json::parse(program), fast, [](auto& graph) {
+        for (auto& v : graph.values) {
+            v.group = -1;
+            v.glu = v.view = false;
+        }
+    });
     const auto plain = detail::bind_ir(json::parse(separate));
     CHECK(plain.values[3].group == -1 && !plain.values[6].glu && !plain.values[9].view);
 
@@ -47,7 +47,7 @@ void test_graph() {
     };
     reject(program, R"("name":"b")", R"("name":"a")");
     reject(program, R"("op":"last")", R"("op":"unknown")");
-    reject(program, R"("version":2)", R"("version":2,"version":2)");
+    reject(program, R"("values":)", R"("state":{},"values":)");
     reject(program, R"("dtype":"f32")", R"("dtype":"i64")");
     reject(program, R"("shape":[2,2])", R"("shape":[2,3])");
     reject(program, R"("inputs":[6,2])", R"("inputs":[6,7])");
@@ -57,7 +57,7 @@ void test_graph() {
     reject(separate, "[4,4,7,5", "[3,4,7,5");
     // A valid generic schedule cannot authorize an unrelated decoder binding.
     reject(separate, R"("schedule":)", R"("transformer":{"ports":{},"layers":[]},"schedule":)");
-    reject(program, R"("version":2)", R"("version":2,"transformer":{"ports":{},"layers":[]})");
+    reject(program, R"("values":)", R"("transformer":{"ports":{},"layers":[]},"values":)");
     reject(separate, "[-1,-1,-1,-1,-1", "[-1,-1,-1,3,-1");
     reject(separate, R"("last","identity")", R"("glu","identity")");
 
@@ -77,9 +77,9 @@ void test_graph() {
     reject(compiled, R"("reads":[1,0])", R"("reads":[0,1])");
     reject(compiled, "[5,5,-1,3", "[4,5,-1,3");
     reject(compiled, R"("reverse":)", R"("other":)");
-    reject(compiled, R"("version":3)", R"("version":2)");
+    reject(compiled, R"("schedule":)", R"("other":)");
 
-    const std::string histories = R"({"format":"tfi.program","version":2,"values":[
+    const std::string histories = R"({"format":"tfi.program","values":[
         {"op":"state","name":"k","shape":[-1],"inputs":[],"attrs":{},"dtype":"f32"},
         {"op":"state","name":"v","shape":[-1],"inputs":[],"attrs":{},"dtype":"f32"},
         {"op":"input","name":"x","shape":[-2],"inputs":[],"attrs":{},"dtype":"f32"},
@@ -92,11 +92,11 @@ void test_graph() {
 
     // Locally -2 means twice the length of x. It cannot stand for the
     // unrelated outer symbol -2 which was never passed into the branch.
-    const std::string branch = R"({"format":"tfi.program","version":2,"values":[
+    const std::string branch = R"({"format":"tfi.program","values":[
         {"op":"input","name":"arg","shape":[-1],"inputs":[],"attrs":{},"dtype":"f32"},
         {"op":"concat","name":"","shape":[-2],"inputs":[0,0],"attrs":{"axis":0},"dtype":"f32"}
     ],"outputs":{"output":1},"state":{}})";
-    const std::string local = R"({"format":"tfi.program","version":2,"values":[
+    const std::string local = R"({"format":"tfi.program","values":[
         {"op":"input","name":"flag","shape":[],"inputs":[],"attrs":{},"dtype":"i64"},
         {"op":"input","name":"x","shape":[-1],"inputs":[],"attrs":{},"dtype":"f32"},
         {"op":"input","name":"y","shape":[-2],"inputs":[],"attrs":{},"dtype":"f32"},
@@ -147,11 +147,11 @@ void test_graph() {
 
     // A loop carries h + x*x. Its VJP adds both edges of the square and
     // the next iteration's carry, with a second seed on the final result.
-    const std::string recurrence = R"({"format":"tfi.program","version":2,"values":[
+    const std::string recurrence = R"({"format":"tfi.program","values":[
         {"op":"input","name":"x","shape":[-1],"dtype":"f32","inputs":[],"attrs":{}},
         {"op":"state","name":"h","shape":[],"dtype":"f32","inputs":[],"attrs":{}},
         {"op":"scan","name":"y","shape":[-1],"dtype":"f32","inputs":[0,1],"attrs":{
-            "body":{"format":"tfi.program","version":2,"values":[
+            "body":{"format":"tfi.program","values":[
                 {"op":"input","name":"item","shape":[],"dtype":"f32","inputs":[],"attrs":{}},
                 {"op":"input","name":"prev","shape":[],"dtype":"f32","inputs":[],"attrs":{}},
                 {"op":"multiply","name":"","shape":[],"dtype":"f32","inputs":[0,0],"attrs":{}},
@@ -197,7 +197,7 @@ void test_graph_gpu() {
 
     // One parameter remains float32 because its values exceed the half
     // range. Its sibling remains eligible for a half-input product.
-    const std::string mixed = R"({"format":"tfi.program","version":2,"values":[
+    const std::string mixed = R"({"format":"tfi.program","values":[
         {"op":"param","name":"w","dtype":"f32","shape":[2,2],"inputs":[],"attrs":{}},
         {"op":"param","name":"wide","dtype":"f32","shape":[1,2],"inputs":[],"attrs":{}},
         {"op":"input","name":"x","dtype":"f32","shape":[-1,2],"inputs":[],"attrs":{}},

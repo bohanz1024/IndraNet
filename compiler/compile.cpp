@@ -24,7 +24,7 @@ std::string compile(const std::string& path, const std::string& source, bool dum
     }
     if (!text.empty()) {
         const auto root = tfi::json::parse(text);
-        if (root.at("version").as_number() != 1) {
+        if (!root.find("config")) {
             return tfi::detail::emit_program(root, tfi::detail::bind_ir(root, &schema),
                                              [dump](auto& graph) { tfi::compiler::lower(graph, dump); });
         }

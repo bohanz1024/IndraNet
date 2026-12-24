@@ -40,7 +40,7 @@ void test_program() {
     other.norm_eps *= 2;
     CHECK_THROWS(detail::verify_program(decoded, other, false));
     auto unknown = serialized;
-    unknown.replace(unknown.find("\"version\":1"), 11, "\"version\":2");
+    unknown.replace(unknown.find("tfi.program"), 11, "tfi.invalid");
     CHECK_THROWS(detail::parse_program(unknown));
 
     // Choose a legal, different schedule. A loader that rebuilds the default

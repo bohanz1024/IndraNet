@@ -212,7 +212,14 @@ def test_offline_program_mdl(mdl, tfi, compiler, tmp_path, capfd):
     assert all("tfi." + op in dump for op in ("seed", "vjp", "accumulate"))
     assert "trajectory" not in dump
     scheduled = json.loads(compiled.text)
-    assert scheduled["version"] == 3 and scheduled == json.loads(program.lower().text)
+    assert scheduled == json.loads(program.lower().text)
+    fields = {"format", "values", "outputs", "state"}
+    for graph, keys in ((json.loads(program.text), fields), (scheduled, fields | {"schedule", "reverse"})):
+        assert set(graph) == keys
+        for value in graph["values"]:
+            if value["op"] in ("scan", "cond"):
+                for region in value["attrs"].values():
+                    assert set(region) == keys
     choices = scheduled["schedule"]
     assert "glu" in choices["kernels"] and "view" in choices["kernels"]
     scan = next(v for v in scheduled["values"] if v["op"] == "scan")
@@ -265,6 +272,16 @@ def test_verify_reverse(mdl):
         mdl.verify_program(json.dumps(data))
 
 
+def test_program_layout(mdl):
+    source = recurrent(mdl)
+    graphs = [json.loads(program.text) for program in (source, source.lower())]
+    scans = [next(v["attrs"] for v in graph["values"] if v["op"] == "scan") for graph in graphs]
+    scans[0]["body"], scans[1]["body"] = scans[1]["body"], scans[0]["body"]
+    for graph in graphs:
+        with pytest.raises(ValueError, match="field"):
+            mdl.verify_program(json.dumps(graph))
+
+
 def test_repeated_edges_and_seeds(mdl, compiler, tmp_path):
     @mdl.model
     def square():
@@ -306,12 +323,12 @@ def test_compiled_decoder_regions(mdl, tfi, compiler, tmp_path, capfd):
     actual, acts = model.run_with_cache(tokens)
     np.testing.assert_array_equal(actual, expected)
     np.testing.assert_array_equal(source.bind(checkpoint).forward(tokens), expected)
-    # Existing scheduled v2 files still select the same decoder.
-    legacy = json.loads(compiled.text)
-    legacy["version"] = 2
-    del legacy["reverse"]
-    path.write_text(json.dumps(legacy))
     np.testing.assert_array_equal(tfi.TransformerModel.load_program(str(checkpoint), str(path)).forward(tokens), expected)
+    for field in ("schedule", "reverse"):
+        incomplete = json.loads(compiled.text)
+        del incomplete[field]
+        with pytest.raises(ValueError, match="field"):
+            mdl.Program(json.dumps(incomplete)).bind(checkpoint)
     assert acts.keys() == cache.keys()
     for key in cache:
         np.testing.assert_array_equal(acts[key], cache[key])
@@ -453,6 +470,7 @@ def test_offline_program_decoder_import(mdl, tfi, compiler, tmp_path):
     export_model(ref, checkpoint)
     program = mdl.decoder(checkpoint)
     compiled = program.compile(checkpoint, tmp_path / "decoder.tfi", compiler=compiler)
+    assert set(json.loads(program.text)) == {"format", "config", "weights", "values", "entries", "state"}
     assert json.loads(program.text) == json.loads(compiled.text)
     before = tfi.TransformerModel.load(str(checkpoint))
     after = compiled.bind(checkpoint)

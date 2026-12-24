@@ -138,7 +138,7 @@ uses the saved decoder. Tokenization only reads checkpoint metadata.
 ### Custom tensor graphs
 
 Use [MDL](mdl.md) for symbolic shapes, explicit state, branches and
-scans. `mdl.decoder(checkpoint)` imports an embedded definition or a v1
+scans. `mdl.decoder(checkpoint)` imports an embedded definition or a
 decoder config. `program.lower()` schedules an MDL definition locally.
 The optional offline compiler checks parameter names and shapes against
 the checkpoint and saves a reusable file.

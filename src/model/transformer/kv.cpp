@@ -311,8 +311,9 @@ std::shared_ptr<GpuKV> Forward::allocate(const TransformerModel& m, std::vector<
     device->half = half;
     device->starts = std::move(starts);
     device->layers.resize(m.cfg().n_layers);
-    for (int64_t l = first; l < m.cfg().n_layers; ++l) {
-        if (m.kv_source(l) != l) continue;
+    for (int64_t reader = first; reader < m.cfg().n_layers; ++reader) {
+        const int64_t l = m.kv_source(reader);
+        if (device->layers[l].k) continue;
         const ModelConfig& c = m.layer_cfg(l);
         const int64_t n = kv_floats(half, c.kv_heads() * device->positions() * c.head_dim());
         device->layers[l] = {device->gpu->buffer(n), device->gpu->buffer(n)};
@@ -321,17 +322,19 @@ std::shared_ptr<GpuKV> Forward::allocate(const TransformerModel& m, std::vector<
 }
 
 std::shared_ptr<GpuKV> Forward::observed(const TransformerModel& m, std::span<const LayerKV> prefix, int64_t first) {
-    const int64_t T = prefix[first].k.T;
+    if (std::ssize(prefix) != m.cfg().n_layers) throw std::invalid_argument("run_job: invalid baseline layer count");
+    const int64_t T = prefix[m.kv_source(first)].k.T;
     for (int64_t l = first; l < m.cfg().n_layers; ++l) {
         const auto& c = m.layer_cfg(l);
-        prefix[l].check_fp32(c.kv_heads(), c.head_dim());
-        if (prefix[l].k.T != T || T <= 0) throw std::invalid_argument("run_job: inconsistent baseline lengths");
+        const auto& pair = prefix[m.kv_source(l)];
+        pair.check_fp32(c.kv_heads(), c.head_dim());
+        if (pair.k.T != T || T <= 0) throw std::invalid_argument("run_job: inconsistent baseline lengths");
     }
     // Observations are float32 even for half-weight models. They already have the
     // device's head-major layout, and live rows must not acquire cache rounding.
     auto device = allocate(m, {0, T}, false, first);
-    for (int64_t l = first; l < m.cfg().n_layers; ++l) {
-        if (m.kv_source(l) != l) continue;
+    for (int64_t l = 0; l < m.cfg().n_layers; ++l) {
+        if (!device->layers[l].k) continue;  // a reader can use an owner before first
         const auto& [k, v] = prefix[l];
         const int64_t n = k.H * T * k.D;
         std::copy_n(k.f, n, device->layers[l].k->data());
@@ -421,7 +424,7 @@ void Forward::prepare_state(Hooks& hooks) {
         }
     }
     // Even a discarded suffix must attend to K/V at the cache's precision.
-    if (m.has_per_layer_inputs() && !fresh) rows.gpu = single_pass_gpu(m, 0, rows.rows());
+    if (needs_resume_state(m) && !fresh) rows.gpu = single_pass_gpu(m, 0, rows.rows());
     if (rows.fp16) add_kv_rounding(hooks, L);
     if (rows.state.update == StateUpdate::discard) return;
     k.resize(L);

@@ -62,9 +62,11 @@ def test_proportional_rope(tfi):
 
 
 @pytest.fixture
-def checkpoint(tmp_path, tfi):
+def checkpoint(tmp_path, tfi, request):
     from indranet_hf.gemma4 import decoder
     config = dict(model_type="gemma4", text_config=text_config())
+    if hasattr(request, "param"):
+        config["text_config"]["num_kv_shared_layers"] = request.param
     (tmp_path / "config.json").write_text(json.dumps(config))
     graph = json.loads(decoder(translate_config(config)).text)
     rng = np.random.default_rng(2)
@@ -77,13 +79,15 @@ def checkpoint(tmp_path, tfi):
         if v["name"] == "layers.1.layer_scalar":
             x.fill(0.75)
         weights["model.language_model." + v["name"]] = ("F32", shape, lambda x=x: x)
-    for key in ("audio_tower.a", "vision_tower.v", "embed_vision.w", "embed_audio.w",
-                "language_model.layers.4.self_attn.k_proj.weight"):
+    ignored = ["audio_tower.a", "vision_tower.v", "embed_vision.w", "embed_audio.w"]
+    if config["text_config"]["num_kv_shared_layers"]:
+        ignored.append("language_model.layers.4.self_attn.k_proj.weight")
+    for key in ignored:
         weights["model." + key] = ("F32", (1,), lambda: np.zeros(1))
     tensors.write(tmp_path / "model.safetensors", weights, {})
     path = tmp_path / "text.safetensors"
     summary = convert(tmp_path, path, dtype="float16")
-    assert summary["tensors"] == len(weights) - 5
+    assert summary["tensors"] == len(weights) - len(ignored)
     return path
 
 
@@ -269,6 +273,44 @@ def test_decoder_analysis(compiled_decoder, tfi):
     assert np.isfinite(comp["q"][12, 16])
     for key in ("k", "v"):
         assert np.isfinite(comp[key][4, 16]) and np.isnan(comp[key][12, 16])
+
+
+@pytest.mark.parametrize("checkpoint", [0, 2], indirect=True)
+def test_resident_patch(checkpoint, tfi, compiler, tmp_path, metal_device_available):
+    if not metal_device_available:
+        pytest.skip("needs a Metal device")
+    program = tfi.mdl.decoder(checkpoint).compile(checkpoint, tmp_path / "decoder.tfi", compiler=compiler)
+    clean = inputs()["tokens"].tolist()
+    corrupt = [2, 9, 4, 37, 9, 54, 27, 2, 20, 48]
+
+    def effects(model):
+        return tfi.patch(model, clean, corrupt, "resid_pre", -1, 7, 3)["effect"]
+
+    previous, threads = tfi.device(), tfi.num_threads()
+    key = "patching.batch_rows"
+    try:
+        tfi.set_device("cpu")
+        model = program.bind(checkpoint)
+        expected = effects(model)
+        tfi.set_device("gpu")
+        tfi.set_num_threads(2)
+        # All layers join one pass. Later segments must preserve the live rows
+        # of earlier producers, even when only the predictor survives the MLP.
+        tfi.set_settings({key: 512})
+        np.testing.assert_allclose(effects(model), expected, atol=2e-5)
+        half = program.bind(checkpoint, fp16=True)
+        np.testing.assert_allclose(effects(half), expected, atol=0.01)
+        # Two baselines and a joined pass use fewer runs than per-projection offload.
+        runs, retries = half.half_counts
+        assert 0 < runs < 12 and retries == 0
+        # Multiple waves share a read-only prefix. Some batches start after
+        # both K/V producers, with no live producer rows of their own.
+        tfi.set_settings({key: 8})
+        np.testing.assert_allclose(effects(model), expected, atol=2e-5)
+    finally:
+        tfi.reset_setting(key)
+        tfi.set_num_threads(threads)
+        tfi.set_device(previous)
 
 
 def test_gemma4_refuses_unknown_weights(checkpoint, tmp_path):

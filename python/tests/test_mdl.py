@@ -318,6 +318,69 @@ def test_grouped_decoder_with_separate_readout(tfi, compiler, tmp_path):
     assert kv.keys(0).shape == (2, len(tokens), 8)
 
 
+@pytest.mark.parametrize("device", ["cpu", "gpu"])
+def test_shared_kv_without_side_inputs(tfi, compiler, tmp_path, metal_device_available, device):
+    from examples.mdl_decoder import decoder
+    if device == "gpu" and not metal_device_available:
+        pytest.skip("needs a Metal device")
+    # The first reader precedes another writer. The last reader skips that writer.
+    source = decoder(32, 16, 4, 24, 5, kv_heads=2, head_dim=8, qk_norm=True, kv_sources={2: 0, 4: 1})
+    torch.manual_seed(51)
+    params = {v["name"]: torch.randn(*v["shape"]) * 0.15 if len(v["shape"]) == 2 else torch.ones(*v["shape"])
+              for v in json.loads(source.text)["values"] if v["op"] == "param"}
+    checkpoint = tmp_path / "shared.safetensors"
+    save_safetensors(params, checkpoint)
+    graph = source.bind(checkpoint)
+    model = source.compile(checkpoint, tmp_path / "shared.tfi", compiler=compiler).bind(checkpoint)
+    assert isinstance(model, tfi.TransformerModel) and not model.has_per_layer_inputs()
+    assert [model.kv_source(i) for i in range(5)] == [0, 1, 0, 3, 1]
+    clean, corrupt = [3, 1, 7, 1, 1, 18], [3, 5, 7, 1, 9, 18]
+
+    def full(tokens, hooks=None):
+        args = {"tokens": np.array(tokens), "positions": np.arange(len(tokens))}
+        out, _, cache = graph.forward(args, graph.initial_state(), names=None, hooks=hooks)
+        return out["logits"], cache
+
+    previous = tfi.device()
+    try:
+        tfi.set_device("cpu")
+        logits, donor = full(clean)
+        baseline, _ = full(corrupt)
+        expected = np.empty((5, 4))
+        for i, h in np.ndindex(expected.shape):
+            def replace(x, key):
+                x[:, h] = donor[key][:, h]
+                return x
+            patched, _ = full(corrupt, {f"blocks.{i}.attn.hook_z": replace})
+            delta = patched[-1] - baseline[-1]
+            expected[i, h] = delta[7] - delta[3]
+
+        tfi.set_device(device)
+        np.testing.assert_allclose(model.forward(clean), logits, atol=1e-5)
+        np.testing.assert_allclose(model.forward_from(0, model.embed(clean)), logits, atol=1e-5)
+        with pytest.raises(ValueError, match="skipped shared K/V producer"):
+            model.forward_from(4, donor["blocks.3.hook_resid_post"])
+        kv = tfi.KVCache()
+        model.forward_cached(clean[:3], kv)
+        np.testing.assert_allclose(model.forward_cached(clean[3:], kv), logits[3:], atol=1e-5)
+        np.testing.assert_array_equal(kv.keys(2), kv.keys(0))
+        np.testing.assert_array_equal(kv.values(4), kv.values(1))
+        actual = tfi.patch(model, clean, corrupt, "heads", -1, 7, 3)
+        np.testing.assert_allclose(actual["effect"], expected, atol=1e-5)
+        # Ablation starts at position zero and still needs the skipped producer.
+        def zero(x, key):
+            x[:, 2] = 0
+            return x
+
+        ablated, _ = full(clean, {"blocks.4.attn.hook_z": zero})
+        loss = tfi.next_token_loss(ablated, clean) - tfi.next_token_loss(logits, clean)
+        assert tfi.head_ablation(model, clean, mode="zero")[4, 2] == pytest.approx(loss, abs=1e-5)
+        with pytest.raises(ValueError, match="GraphModel"):
+            tfi.metric_gradients(model, clean, -1, 7, 3, names=["hook_final"])
+    finally:
+        tfi.set_device(previous)
+
+
 def test_offline_program_decoder_import(mdl, tfi, compiler, tmp_path):
     checkpoint = tmp_path / "decoder.safetensors"
     ref = DecoderLM(ModelConfig(vocab_size=32, d_model=16, n_heads=4, n_kv_heads=2, d_mlp=24,

@@ -132,12 +132,11 @@ bool unembed_on_gpu(const TransformerModel& m, const RowBatch* batch, const Tens
 }
 
 // A single pass (batch.whole) comes here only if single_pass_on_gpu chose the GPU for it.
-bool blocks_on_gpu(const TransformerModel& m, const RowBatch& batch, int64_t R) {
-    // A partial restart may add rows to an earlier producer's shared K/V.
-    // Keep those dependencies on the CPU and offload its matrix products.
-    if (m.has_per_layer_inputs() && ((!batch.whole && !batch.fused) || !gpu_attention_fits(m, 0)))
-        return false;
-    return g_gpu_resident.load() && batch.gpu && (batch.whole || batch.fused || R >= gpu_rows(m, batch.fp16));
+bool blocks_on_gpu(const TransformerModel& m, const RowBatch& batch, int64_t R, int64_t layer) {
+    if (!g_gpu_resident.load() || !batch.gpu) return false;
+    // A live host cache (e.g. rectangular pattern callbacks) must stay on the CPU.
+    if (needs_resume_state(m) && (!batch.state.host.empty() || !gpu_attention_fits(m, layer))) return false;
+    return batch.whole || batch.fused || R >= gpu_rows(m, batch.fp16);
 }
 
 // The CPU's attention is faster only while it overlaps the GPU's work on other batches; a single pass has none to
@@ -145,7 +144,8 @@ bool blocks_on_gpu(const TransformerModel& m, const RowBatch& batch, int64_t R) 
 // CPU to fall back on: the GPU says why it can't). So does a pass reading a KV cache on the GPU (forward_cached
 // checks the head sizes).
 bool batch_attention_on_gpu(const TransformerModel& m, const RowBatch& batch, int64_t layer) {
-    return gpu_only() || batch.fused || ((g_gpu_attention.load() || batch.whole) && gpu_attention_fits(m, layer));
+    return gpu_only() || batch.fused ||
+           ((g_gpu_attention.load() || batch.whole || needs_resume_state(m)) && gpu_attention_fits(m, layer));
 }
 
 bool gradient_attention_on_gpu(const TransformerModel& m, Gpu& gpu) {

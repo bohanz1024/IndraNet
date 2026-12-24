@@ -175,6 +175,18 @@ Different equations, unsupported layouts, extra outputs or a named activation
 that the decoder cannot expose keep the graph on `GraphModel`. A malformed
 saved mapping fails validation at load time.
 
+The example also accepts `kv_sources={2: 0, 4: 1}` for a five-layer
+decoder. Layer 2 reads layer 0's keys and values, and layer 4 reads
+layer 1's. Each reader projects its own queries. Its checkpoint omits
+the K/V projections and key normalization weights for that reader.
+This sharing works independently of token-dependent per-layer inputs.
+Use `model.kv_source(i)` to locate the producer for a K/V edit.
+
+Exact patching can keep both kinds of dependency on Metal. A patch that
+starts after a required producer reads its saved K/V. When supplying
+a residual alone, start early enough to recompute every required producer.
+For gradients through shared K/V, use the original `GraphModel`.
+
 ## Gemma 4 E4B text
 
 [Convert the checkpoint](../python/indranet_hf/README.md#gemma-4-e4b-text)

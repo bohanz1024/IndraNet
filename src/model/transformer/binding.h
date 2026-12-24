@@ -41,6 +41,7 @@ struct Executable {
     std::vector<std::string> hooks;
     std::string embedding, unembedding;
     int64_t side = 0;
+    bool shared_kv = false;
     bool scale = false, position = false, learned = false, final_norm = false;
     static const Executable& get(const TransformerModel& m) { return *m.program_; }
 };

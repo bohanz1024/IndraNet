@@ -85,12 +85,15 @@ void run_job(const TransformerModel& m, const Job& job, const std::function<void
         selected = select_unembedding(m.unembed(), job.logit_tokens);
     }
     std::vector<LayerKV> prefix;
-    if (job.baseline)
+    if (job.baseline) {
+        prefix.resize(m.cfg().n_layers);
         for (int64_t i = 0; i < m.cfg().n_layers; ++i) {
-            const std::string p = layer_prefix(m.kv_source(i)) + "attn.";
-            if (m.has_per_layer_inputs() && !job.baseline->contains(p + "hook_k")) prefix.emplace_back();
-            else prefix.push_back({&job.baseline->at(p + "hook_k"), &job.baseline->at(p + "hook_v")});
+            if (m.kv_source(i) != i) continue;
+            const std::string p = layer_prefix(i) + "attn.";
+            if (needs_resume_state(m) && !job.baseline->contains(p + "hook_k")) continue;
+            prefix[i] = {&job.baseline->at(p + "hook_k"), &job.baseline->at(p + "hook_v")};
         }
+    }
     // Only a batch using GPU attention needs a device mirror. CPU attention (also
     // in hybrid passes) continues to borrow the observations directly.
     std::once_flag upload;
@@ -122,12 +125,13 @@ void run_job(const TransformerModel& m, const Job& job, const std::function<void
             request.rows.stop = job.capture_stop;
         }
         request.rows.gpu = plan.gpu;
-        if (job.baseline && std::ranges::any_of(passes, [](const Segment& s) { return s.start > 0; })) {
+        if (job.baseline) {
             RowBatch& rows = request.rows;
-            for (const auto& kv : prefix)
-                if (kv.k.empty() || kv.v.empty()) throw std::invalid_argument("run_job: missing baseline K/V");
             rows.fp16 = m.weight_format() == WeightFormat::fp16;
-            if (blocks_on_gpu(m, rows, b.rows) && batch_attention_on_gpu(m, rows, b.layer)) {
+            const bool prefixed = std::ranges::any_of(passes, [](const Segment& s) { return s.start > 0; });
+            const bool resident = (prefixed || needs_resume_state(m)) && blocks_on_gpu(m, rows, b.rows, b.layer) &&
+                                  batch_attention_on_gpu(m, rows, b.layer);
+            if (prefixed && resident) {
                 std::call_once(upload, [&] {
                     const int64_t first = std::ranges::min_element(plan.batches, {}, &PlanBatch::layer)->layer;
                     observed = Forward::observed(m, prefix, first);
@@ -136,8 +140,17 @@ void run_job(const TransformerModel& m, const Job& job, const std::function<void
                     if (s.start > observed->positions())
                         throw std::invalid_argument("run_job: prefix exceeds baseline");
                 rows.state.device = observed;
-                rows.fused = fuse;
-            } else rows.state.host.push_back(prefix);
+            } else if (prefixed) {
+                const auto start = std::ranges::max_element(passes, {}, &Segment::start)->start;
+                for (int64_t l = b.layer; l < m.cfg().n_layers; ++l) {
+                    const auto& c = m.layer_cfg(l);
+                    const auto& pair = prefix[m.kv_source(l)];
+                    pair.check_fp32(c.kv_heads(), c.head_dim());
+                    if (start > pair.k.T) throw std::invalid_argument("run_job: prefix exceeds baseline");
+                }
+                rows.state.host.push_back(prefix);
+            }
+            rows.fused = resident && fuse;
         }
         if (!job.captures.empty()) request.capture = [&](const std::string& n) { return job.captures.contains(n); };
         if (ordered) {

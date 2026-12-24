@@ -16,10 +16,7 @@
 
 namespace tfi::detail {
 
-inline void require_decoder_gradients(const TransformerModel& m) {
-    if (m.has_per_layer_inputs())
-        throw std::invalid_argument("per-layer input gradients require the original MDL GraphModel");
-}
+void require_decoder_gradients(const TransformerModel& m);
 
 Tensor project(const TransformerModel& m, const Tensor& x, const std::string& weight_name, const std::string& bias_name,
                const RowBatch* batch);

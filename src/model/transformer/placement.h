@@ -85,7 +85,7 @@ bool gpu_attention_fits(const TransformerModel& m, int64_t layer);
 // and Qwen3 4B, turning head ablation's gain into a loss.)
 bool linear_on_gpu(const TransformerModel& m, const RowBatch* batch, const Tensor& x);
 bool unembed_on_gpu(const TransformerModel& m, const RowBatch* batch, const Tensor& normed, int64_t full_rows);
-bool blocks_on_gpu(const TransformerModel& m, const RowBatch& batch, int64_t R);
+bool blocks_on_gpu(const TransformerModel& m, const RowBatch& batch, int64_t R, int64_t layer = 0);
 bool batch_attention_on_gpu(const TransformerModel& m, const RowBatch& batch, int64_t layer);
 // Gradient passes on the GPU (TransformerModel::gradients_rows): whether attention and its backward pass run there too.
 // In GPU-only mode, and in both mode where every layer's run on the neural accelerators: then faster than the

@@ -36,6 +36,8 @@ struct DecoderInputs {
 
     void prepare(const TransformerModel& m, const RowBatch& rows, const Tensor& x, std::span<const Segment> segments);
     void extend(const TransformerModel& m, const RowBatch& rows, int64_t source);
+    void restore(const TransformerModel& m, const RowBatch& rows, int64_t source, int64_t active, int64_t total,
+                 float* keys, float* values, bool heads_first) const;
     void gather(const TransformerModel& m, const RowBatch& rows, int64_t layer, int64_t count, float* into) const;
     void apply(const TransformerModel& m, const RowBatch& rows, int64_t layer, Tensor& x, const Hooks* hooks) const;
 };

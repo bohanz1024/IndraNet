@@ -866,10 +866,10 @@ static void zero_masked(const std::vector<detail::MaskedKeys>& masked, int64_t h
     }
 }
 
-// The pattern rows wanted at block `layer`'s hook_pattern (Hooks::add_pattern_rows) for each segment of the pass
+// The pattern rows wanted at this hook_pattern (Hooks::add_pattern_rows) for each segment of the pass
 // (one, without a batch): the weights of the queries asked for over the segment's keys so far, masks applied, handed
 // to their hooks. q (H, T, D) and k (Hkv, T, D) after RoPE and their hooks.
-static void pattern_rows(int64_t layer, const std::string& name, const ModelConfig& c, const Tensor& q,
+static void pattern_rows(int64_t source, const std::string& name, const ModelConfig& c, const Tensor& q,
                          const Tensor& k, int64_t T, const Hooks* hooks, const detail::RowBatch* batch,
                          const HeadAttention& ha, const std::vector<float>& slopes) {
     const std::vector<Hooks::PatternRowsStep> want = hooks->pattern_rows(name);
@@ -880,7 +880,7 @@ static void pattern_rows(int64_t layer, const std::string& name, const ModelConf
         const int64_t first = batch ? batch->start[s] : 0, n = batch ? batch->len[s] : T,
                       off = batch ? batch->offset[s] : 0, nk = first + n;
         const detail::KVRef* pk =
-            first ? &batch->state.at(s, layer).k : nullptr;
+            first ? &batch->state.at(s, source).k : nullptr;
         std::optional<std::vector<detail::MaskedKeys>> masked;
         for (const Hooks::PatternRowsStep& w : want) {
             if (w.segment >= 0 && w.segment != s) continue;
@@ -965,7 +965,7 @@ void TransformerModel::attend_into(int64_t layer, const float* q2, const float* 
     const std::string pattern_name = hook_name(layer, kHookPattern);
     // Masks (Intervention::mask) are made here on the weights, unless the pattern goes to a hook (then with it).
     const bool masks = hooks && !hooks->masks(pattern_name).empty();
-    if (hooks) pattern_rows(layer, pattern_name, c, q, k, T, hooks, batch, ha, slopes);
+    if (hooks) pattern_rows(b.source, pattern_name, c, q, k, T, hooks, batch, ha, slopes);
     const bool want = (!batch || batch->cached) && hooks && hooks->matches_unmasked(pattern_name);
     if (!batch && want) {  // the whole pattern, for its hook
         Tensor pattern({H, T, T});
@@ -983,8 +983,8 @@ void TransformerModel::attend_into(int64_t layer, const float* q2, const float* 
         // A cached continuation's pattern hook sees every key. Each KV head is
         // shared by rep adjacent query heads, contiguous in q (H, T, D).
         const int64_t first = batch->start.at(0), nk = first + T, GR = rep * T;
-        const detail::KVRef* pk = first ? &batch->state.at(0, layer).k : nullptr;
-        const detail::KVRef* pv = first ? &batch->state.at(0, layer).v : nullptr;
+        const detail::KVRef* pk = first ? &batch->state.at(0, b.source).k : nullptr;
+        const detail::KVRef* pv = first ? &batch->state.at(0, b.source).v : nullptr;
         Tensor pattern({H, T, nk});
         for (int64_t g = 0; g < Hkv; ++g) {
             float* P = pattern.ptr() + g * GR * nk;
@@ -1017,8 +1017,8 @@ void TransformerModel::attend_into(int64_t layer, const float* q2, const float* 
         for (size_t s = 0; s < (batch ? batch->start.size() : 1); ++s) {
             const int64_t first = batch ? batch->start[s] : 0, len = batch ? batch->len[s] : T;
             const int64_t off = batch ? batch->offset[s] : 0;
-            const detail::KVRef* pk = first ? &batch->state.at(s, layer).k : nullptr;
-            const detail::KVRef* pv = first ? &batch->state.at(s, layer).v : nullptr;
+            const detail::KVRef* pk = first ? &batch->state.at(s, b.source).k : nullptr;
+            const detail::KVRef* pv = first ? &batch->state.at(s, b.source).v : nullptr;
             const std::vector<detail::MaskedKeys> masked =
                 masks ? detail::masked_keys(hooks, pattern_name, static_cast<int64_t>(s), first, len, H)
                       : std::vector<detail::MaskedKeys>();

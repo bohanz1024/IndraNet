@@ -136,7 +136,8 @@ and run the [Python integration tests](../python/tests/test_tfi.py).
 
 ```bash
 TFI_COMPILER="$PWD/build/compiler/tfi_compile" \
-    python -m pytest -q python/tests/test_tfi.py python/tests/test_mdl.py -k "offline_program or mdl"
+    python -m pytest -q python/tests/test_tfi.py python/tests/test_mdl.py python/tests/test_gemma4.py \
+    -k "offline_program or mdl or gemma4"
 ```
 
 These tests inspect the rewritten MLIR, compare both loaders for FP32 and
@@ -149,7 +150,11 @@ without building the optional compiler.
 
 The [MDL tests](../python/tests/test_mdl.py) compare an explicit-state decoder
 with `TransformerModel` and PyTorch, including attention captures, KV prefixes,
-gradients and tied weights. A recurrent graph tests branch selection, scan
+gradients and tied weights. A decoder sharing K/V without side inputs checks
+head patching against whole-prompt edits. The [Gemma tests](../python/tests/test_gemma4.py)
+exercise per-layer inputs with and without K/V sharing. They compare joined
+Metal passes and multiple batches against CPU patch effects.
+A recurrent graph tests branch selection, scan
 gradients and edits at fused boundaries. [Native tests](../tests/unit/graph.cpp)
 exercise invalid schedules, separate execution, hooks and FP16 recovery.
 Run just those cases with `make test FILTER="MDL graph"`.

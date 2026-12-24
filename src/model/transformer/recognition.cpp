@@ -299,10 +299,13 @@ struct Matcher {
             b.source = it->second;
             weights = &bindings[i];
             if (fresh) key_value(b, c);
-            check(plan.side || (fresh && !b.value_norm && !b.pairs));
             bind_weights(bindings[i], std::format("blocks.{}.", i));
         }
         check(owners.size() * 2 == g.states.size());
+        // The ordinary decoder backward pass assumes standard rotation
+        // and unnormalized V. Retain GraphModel for unsupported variants.
+        if (!plan.side && owners.size() == plan.layers.size())
+            for (const auto& b : plan.layers) check(!b.value_norm && !b.pairs);
     }
 
     void run() {

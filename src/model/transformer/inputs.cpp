@@ -14,7 +14,20 @@ void DecoderInputs::prepare(const TransformerModel& m, const RowBatch& rows, con
                             std::span<const Segment> segments) {
     const auto& cfg = m.cfg();
     if (x.shape != Shape{rows.rows(), cfg.d_model}) throw std::invalid_argument("invalid decoder input shape");
-    shared.resize(cfg.n_layers);
+    if (Executable::get(m).shared_kv) {
+        // Validate restarts before any block hook runs or a device replay
+        // invalidates the cache. A residual can recompute its own producers.
+        if (!baseline) {
+            const auto stop = rows.stop < 0 ? cfg.n_layers : rows.stop;
+            for (const auto& s : segments)
+                if (s.layer > 0)
+                    for (int64_t l = s.layer; l < stop; ++l)
+                        if (m.kv_source(l) < s.layer)
+                            throw std::invalid_argument("missing baseline for skipped shared K/V producer");
+        }
+        shared.resize(cfg.n_layers);
+    }
+    if (!m.has_per_layer_inputs()) return;
     int64_t n = 0;
     for (const auto& s : segments)
         if (s.tokens) n += s.len;
@@ -48,33 +61,47 @@ void DecoderInputs::prepare(const TransformerModel& m, const RowBatch& rows, con
     }
 }
 
-// A later segment may have joined after its KV producer. Append just
-// those rows, preserving earlier interventions in the active portion.
+// Restore only rows that joined after their producer. Baseline values
+// are post-hook, heads first. Device scratch stores them rows first.
+void DecoderInputs::restore(const TransformerModel& m, const RowBatch& rows, int64_t source, int64_t active,
+                            int64_t total, float* keys, float* values, bool heads_first) const {
+    if (active == total) return;
+    if (!baseline) throw std::invalid_argument("missing baseline for skipped shared K/V producer");
+    const auto& b = block_program(m, source);
+    const auto H = b.kv_heads, D = b.width;
+    auto copy = [&](float* dst, const Tensor& src) {
+        if (src.dim() != 3 || src.shape[0] != H || src.shape[2] != D)
+            throw std::invalid_argument("invalid baseline K/V shape");
+        for (size_t s = 0; s < rows.start.size() && rows.offset[s] < total; ++s) {
+            if (rows.offset[s] < active) continue;
+            if (rows.start[s] > src.shape[1] - rows.len[s])
+                throw std::invalid_argument("baseline K/V does not cover the resumed positions");
+            for (int64_t h = 0; h < H; ++h) {
+                const float* from = src.ptr() + (h * src.shape[1] + rows.start[s]) * D;
+                if (heads_first) std::copy_n(from, rows.len[s] * D, dst + (h * total + rows.offset[s]) * D);
+                else
+                    for (int64_t r = 0; r < rows.len[s]; ++r)
+                        std::copy_n(from + r * D, D, dst + ((rows.offset[s] + r) * H + h) * D);
+            }
+        }
+    };
+    copy(keys, baseline->at(b.hooks[names::kHookK]));
+    copy(values, baseline->at(b.hooks[names::kHookV]));
+}
+
 void DecoderInputs::extend(const TransformerModel& m, const RowBatch& rows, int64_t source) {
     auto& [k, v] = shared.at(source);
     const int64_t active = k.empty() ? 0 : k.shape[1], total = rows.rows();
     if (active == total) return;
-    if (!baseline) throw std::logic_error("missing shared KV producer");
     const auto& b = block_program(m, source);
     const auto H = b.kv_heads, D = b.width;
-    auto append = [&](Tensor& dst, const Tensor& src) {
-        if (src.dim() != 3 || src.shape[0] != H || src.shape[2] != D)
-            throw std::invalid_argument("invalid baseline K/V shape");
+    for (Tensor* t : {&k, &v}) {
         Tensor next({H, total, D});
         for (int64_t h = 0; h < H && active; ++h)
-            std::copy_n(dst.ptr() + h * active * D, active * D, next.ptr() + h * total * D);
-        for (size_t s = 0; s < rows.start.size(); ++s) {
-            if (rows.offset[s] < active) continue;
-            if (rows.start[s] > src.shape[1] - rows.len[s])
-                throw std::invalid_argument("baseline K/V does not cover the resumed positions");
-            for (int64_t h = 0; h < H; ++h)
-                std::copy_n(src.ptr() + (h * src.shape[1] + rows.start[s]) * D, rows.len[s] * D,
-                            next.ptr() + (h * total + rows.offset[s]) * D);
-        }
-        dst = std::move(next);
-    };
-    append(k, baseline->at(b.hooks[names::kHookK]));
-    append(v, baseline->at(b.hooks[names::kHookV]));
+            std::copy_n(t->ptr() + h * active * D, active * D, next.ptr() + h * total * D);
+        *t = std::move(next);
+    }
+    restore(m, rows, source, active, total, k.ptr(), v.ptr(), true);
 }
 
 void DecoderInputs::gather(const TransformerModel& m, const RowBatch& rows, int64_t layer, int64_t count,
@@ -82,11 +109,13 @@ void DecoderInputs::gather(const TransformerModel& m, const RowBatch& rows, int6
     const auto& b = block_program(m, layer);
     const int64_t width = Executable::get(m).side;
     const int64_t tokens = side.empty() ? 0 : side.shape[0];
-    const bool keep = count != rows.rows();
-    if (keep && count != std::ssize(rows.start)) throw std::logic_error("unexpected per-layer input selection");
-    const Tensor* saved = rows.rows() > tokens ? &baseline->at(b.side_input) : nullptr;
+    const auto segments = rows.segments_at(layer);
+    const int64_t active = rows.rows_at(layer);
+    const bool keep = count != active;
+    if (keep && count != static_cast<int64_t>(segments)) throw std::logic_error("unexpected per-layer input selection");
+    const Tensor* saved = active > tokens ? &baseline->at(b.side_input) : nullptr;
     int64_t r = 0;
-    for (size_t s = 0; s < rows.start.size(); ++s) {
+    for (size_t s = 0; s < segments; ++s) {
         // Last-row pruning selects one predictor per segment after attention.
         const auto offset = keep ? rows.len[s] - 1 : 0;
         if (rows.offset[s] >= tokens &&

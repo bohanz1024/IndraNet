@@ -285,9 +285,9 @@ struct Speculative::Impl {
         n_layers = model.cfg().n_layers;
         names = model.hook_names();
         for (size_t i = 0; i < names.size(); ++i) index_of[names[i]] = i;
-        // Traces need all activations. Token-conditioned side inputs also
-        // require replaying the token when a speculative hook guesses wrong.
-        resume = !rec && !model.has_per_layer_inputs();
+        // Traces need all activations. Replaying the token also restores
+        // side inputs and any shared K/V producers a restart would skip.
+        resume = !rec && !needs_resume_state(model);
         routed.add_filter([this](const std::string& n) { return index_of.contains(n) && cur.changes(n); },
                           [this](const std::string& n, Tensor& a) { at_point(n, a); });
         routed.add_capture(

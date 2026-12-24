@@ -5,6 +5,7 @@
 #include <string_view>
 
 #include "model/graph/program.h"
+#include "model/transformer/ops.h"
 #include "model/transformer/program.h"
 #include "model/transformer/recognition.h"
 #include "support/settings.h"
@@ -160,6 +161,16 @@ bool detail::can_bind_decoder(const GraphProgram& graph, const DecoderPlan& plan
 int64_t TransformerModel::kv_source(int64_t layer) const { return program_->blocks.at(layer).source; }
 bool TransformerModel::has_per_layer_inputs() const { return program_->side != 0; }
 
+bool detail::needs_resume_state(const TransformerModel& m) {
+    const auto& exe = Executable::get(m);
+    return exe.side || exe.shared_kv;
+}
+
+void detail::require_decoder_gradients(const TransformerModel& m) {
+    if (needs_resume_state(m))
+        throw std::invalid_argument("per-layer input or shared K/V gradients require the original MDL GraphModel");
+}
+
 void TransformerModel::bind_program(const detail::Program* external, const detail::DecoderPlan* decoder) {
     (void)detail::knob(detail::Knob::threads);
     if (cfg_.d_mlp == 0) cfg_.d_mlp.reset();
@@ -205,7 +216,7 @@ void TransformerModel::bind_program(const detail::Program* external, const detai
             b.source = layer.source;
             b.pairs = layer.pairs;
             if (layer.value_norm) b.value_norm = Tensor({b.config.head_dim()}, 1.f);
-            if (b.source != i) exe->blocks[b.source].shared = true;
+            if (b.source != i) exe->shared_kv = exe->blocks[b.source].shared = true;
             if (exe->side) {
                 b.side_input = detail::layer_prefix(i) + "hook_per_layer_input";
                 b.side_out = detail::layer_prefix(i) + "hook_per_layer_out";

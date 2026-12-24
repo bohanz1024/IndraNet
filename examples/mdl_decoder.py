@@ -2,7 +2,8 @@
 
 The decoder uses pre-norm RMSNorm, RoPE and SwiGLU without biases. It can
 express grouped attention, Q/K normalization and a separate readout, as in
-Qwen3. See docs/mdl.md for a complete run.
+Qwen3. For cross-layer sharing, kv_sources maps each reader to its earlier
+K/V producer. See docs/mdl.md for a complete run.
 """
 from tfi import mdl
 
@@ -28,7 +29,7 @@ def attention(q, k, v, site):
     return mdl.reshape(z, (rows, heads * dim))
 
 
-def block(x, positions, prefix, heads, hidden, updates, kv_heads, head_dim, qk_norm, eps, theta):
+def block(x, positions, prefix, heads, hidden, updates, kv_heads, head_dim, qk_norm, eps, theta, kv_source=None):
     rows, width = x.shape
 
     def norm(x, key):
@@ -48,12 +49,21 @@ def block(x, positions, prefix, heads, hidden, updates, kv_heads, head_dim, qk_n
         return updates[name]
 
     h = norm(x, "ln1")
-    q, k, v = projection("q", heads), projection("k", kv_heads), projection("v", kv_heads)
+    q = projection("q", heads)
+    if kv_source is None:
+        k, v = projection("k", kv_heads), projection("v", kv_heads)
     if qk_norm:
-        q, k = norm(q, "attn.q_norm"), norm(k, "attn.k_norm")
+        q = norm(q, "attn.q_norm")
+        if kv_source is None:
+            k = norm(k, "attn.k_norm")
     q = mdl.rope(q, positions, theta=theta)
-    k = append(mdl.rope(k, positions, theta=theta), "k")
-    v = append(v, "v")
+    if kv_source is None:
+        k = append(mdl.rope(k, positions, theta=theta), "k")
+        v = append(v, "v")
+    else:
+        # Read the producer's full history, including its current rows.
+        source = f"blocks.{kv_source}.attn."
+        k, v = updates[source + "k"], updates[source + "v"]
     z = attention(q, k, v, prefix + "attn.")
     x = (x + project(z, "attn.o_proj", width)).named(prefix + "hook_resid_mid")
 
@@ -66,15 +76,16 @@ def block(x, positions, prefix, heads, hidden, updates, kv_heads, head_dim, qk_n
 
 @mdl.model
 def decoder(vocab, width, heads, hidden, layers, *, kv_heads=None, head_dim=None, qk_norm=False,
-            eps=1e-5, theta=10000, tie_embeddings=True):
+            eps=1e-5, theta=10000, tie_embeddings=True, kv_sources=None):
     tokens = mdl.input("tokens", ("rows",), "i64")
     positions = mdl.input("positions", ("rows",), "i64")
     table = mdl.parameter("embed.weight", (vocab, width))
     x = mdl.embedding(tokens, table)
     updates = {}
     for layer in range(layers):
+        source = kv_sources.get(layer) if kv_sources else None
         x = block(x, positions, f"blocks.{layer}.", heads, hidden, updates,
-                  kv_heads or heads, head_dim or width // heads, qk_norm, eps, theta)
+                  kv_heads or heads, head_dim or width // heads, qk_norm, eps, theta, source)
     x = mdl.normalize(x, mdl.parameter("ln_final.weight", (width,)), eps=eps).named("hook_final")
     readout = table if tie_embeddings else mdl.parameter("unembed.weight", (vocab, width))
     return {"logits": mdl.linear(x, readout)}, updates

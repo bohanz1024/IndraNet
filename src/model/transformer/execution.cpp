@@ -191,7 +191,7 @@ Tensor Forward::run() {
         }
     }
     Tensor x = input(active);
-    if (m.has_per_layer_inputs() && first.layer < m.cfg().n_layers) {
+    if (needs_resume_state(m) && first.layer < m.cfg().n_layers) {
         rows.decoder = std::make_shared<DecoderInputs>();
         rows.decoder->baseline = baseline;
         rows.decoder->prepare(m, rows, x, segments);

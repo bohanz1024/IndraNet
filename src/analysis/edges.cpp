@@ -112,7 +112,7 @@ void observe(const TransformerModel& m, const ActivationCache& base, const std::
             return detail::Segment{.len = input.shape[0], .input = input.ptr(), .hooks = group.passes[i].edits()};
         };
         job.output = detail::Output::none;
-        if (m.has_per_layer_inputs()) job.baseline = &base;
+        if (detail::needs_resume_state(m)) job.baseline = &base;
         job.captures = group.names;
         job.capture_stop = group.last + 1;
         detail::run_job(m, job, [&](detail::JobBatch& b, const Tensor&) {
@@ -162,7 +162,7 @@ PatchResult patch_edges(const TransformerModel& m, const Tokens& clean, const To
         }
     }
     if (joint) result.row_labels.push_back("joint");
-    if (m.has_per_layer_inputs()) detail::add_resume_state(m, corrupt_names, false);
+    if (detail::needs_resume_state(m)) detail::add_resume_state(m, corrupt_names, false);
     ActivationCache donor, base;
     result.clean_metric = detail::patch_metric(m, Tokens(clean.begin(), clean.begin() + T), donor,
                                                detail::only(std::move(clean_names)), target, other);
@@ -238,7 +238,7 @@ PatchResult patch_edges(const TransformerModel& m, const Tokens& clean, const To
             for (auto& [_, edit] : edits) pass.hooks.add_intervention(name, std::move(edit));
         return pass;
     };
-    if (m.has_per_layer_inputs()) job.baseline = &base;
+    if (detail::needs_resume_state(m)) job.baseline = &base;
     if (other >= 0) job.logit_tokens = {target, other};
     detail::run_job(m, job, [&](detail::JobBatch& b, const Tensor& logits) {
         for (int64_t s = 0; s < b.size(); ++s) {

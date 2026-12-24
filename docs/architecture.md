@@ -254,18 +254,30 @@ uses its producer's post-hook K/V. Cache entries for readers alias the
 producer's storage on CPU and Metal. A K/V edit at the producer therefore
 reaches every reader.
 
-Exact patching reuses the corrupted baseline's per-layer inputs and producer
-K/V. A pass joining after a producer restores the missing rows from the
-baseline. These partial passes keep attention and the shared state on CPU
-and can offload matrix products to Metal. Earlier positions cannot affect
-the predictor once the last K/V projection has run. Patching omits those
-sites and only needs the predictor row for later head replacements.
+The compiler recognizes K/V sharing independently of per-layer inputs.
+An exact patch can join the batch at any block. Two parts of attention
+state can come from the corrupted baseline.
 
-Standalone residual inputs lack the token lookup and shared history. This
-decoder variant rejects such restarts and specialized gradients. The graph
-reverse pass remains available. If a speculative hook prediction requires
-repair, generation replays that token with its confirmed edits. Ordinary
-decoders retain their partial restart and backward paths.
+- **Earlier positions** use the read-only prefix of the K/V producer,
+  even if the entire batch starts after that producer.
+- **Positions in the patch** use fresh, post-hook K/V for segments active
+  at the producer. A segment joining later takes these positions from
+  the baseline. For example, if layers 2 and 3 produce K/V for layers 4
+  and 5, a patch starting at layer 3 reuses layer 2 and recomputes layer 3.
+
+When placement selects Metal, [the recorder](../src/model/transformer/gpu_lowering.cpp)
+reserves each producer's scratch through its last active reader. It fills
+the late segments from the baseline and records a copy of the live rows
+into the front of the same buffer. Attention stays on the GPU across
+joins and submissions. The CPU uses the same row selection with heads
+first. Per-layer inputs follow the active segments and final-row pruning.
+Earlier positions cannot affect the predictor after the last K/V write.
+
+A residual restart needs a baseline if it skips a required producer or
+needs token-dependent inputs. For either dependency, use the graph reverse
+pass for gradients. On a speculative hook mismatch, generation replays
+the token with its confirmed edits. Ordinary decoders retain their partial
+restart and backward paths.
 
 ### How hooks survive projection grouping
 
@@ -566,7 +578,10 @@ weights per block has a threshold of 100 rows. Placement also depends on the pas
   requires GPU attention support for every layer and includes the requested
   logits. A full pattern callback on a single continuation uses CPU attention.
 - Patching and ablation count the work of eligible batches toward GPU startup.
-  Blocks can run on the GPU while attention runs on the CPU. For a separate
+  For decoders with shared K/V or per-layer inputs, eligible batches keep
+  attention on Metal. A head size outside the backend's limits or a live
+  host cache keeps attention on the CPU. Ordinary decoders can overlap
+  CPU attention with GPU projections in other batches. For a separate
   batched unembedding, `placement.gpu_unembed_rows_fp32` normally keeps float32
   work on the CPU. GPU-only mode bypasses this threshold.
 - `run_with_gradients` uses single-pass placement. Attribution steps have their

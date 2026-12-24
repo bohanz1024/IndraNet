@@ -1049,13 +1049,15 @@ Tensor TransformerModel::run_rows(int64_t layer, Tensor x, const detail::RowBatc
         if (!hooked && S < R)
             for (int64_t sg = 0; sg < S; ++sg) keep.push_back(batch.offset[sg] + batch.len[sg] - 1);
     }
-    if (detail::blocks_on_gpu(*this, batch, R)) {
+    if (detail::blocks_on_gpu(*this, batch, R, layer)) {
         detail::Gpu::Seq s(*batch.gpu);
         if (device_kv) {
             const bool write = batch.state.update != detail::StateUpdate::discard;
-            for (int64_t l = layer; l < L; ++l) {
-                if (program_->blocks[l].source != l) continue;
+            // A resumed reader may address a producer before the first
+            // running block. Bind each allocated owner exactly once.
+            for (int64_t l = program_->shared_kv ? 0 : layer; l < L; ++l) {
                 const auto& history = device_kv->layers.at(l);
+                if (!history.k) continue;
                 s.bind(key_slot(l), *history.k, write);
                 s.bind(value_slot(l), *history.v, write);
             }
@@ -1114,7 +1116,7 @@ Tensor TransformerModel::run_rows(int64_t layer, Tensor x, const detail::RowBatc
             if (!prefixed) return int64_t(0);
             if (!batch.state.sources.empty())
                 throw std::logic_error("run_rows: staged GPU attention needs a shared baseline");
-            const auto& history = batch.state.at(0, l);
+            const auto& history = batch.state.at(0, code.source);
             history.check_fp32(Hkv, D);
             const auto& [pk, pv] = history;
             const int64_t n = pk.H * pk.T * pk.D;
@@ -1167,11 +1169,40 @@ Tensor TransformerModel::run_rows(int64_t layer, Tensor x, const detail::RowBatc
         if (joins) std::copy_n(x.ptr(), R * d, s.reserve(kJoin, R * d));
         gb.R = rows_at(layer);
         gb.R_most = R;
+        if (gpu_attention && program_->shared_kv) {
+            // Reserve to the last reader's extent before recording a single
+            // producer. Growing a slot later discards its previous contents.
+            // Only a contiguous leading range is live at the producer; later
+            // entrants borrow the baseline in the untouched tail.
+            std::vector<int64_t> required(cfg_.n_layers);
+            for (int64_t l = layer; l < L; ++l) {
+                const auto& b = program_->blocks[l];
+                if (b.shared || b.source != l) required[b.source] = rows_at(l);
+            }
+            for (int64_t l = 0; l < L; ++l) {
+                if (!required[l]) continue;
+                const auto& b = program_->blocks[l];
+                const int64_t capacity = required[l] * b.kv_heads * b.width;
+                float* keys = s.reserve(shared_key_slot(cfg_.n_layers, l), capacity);
+                float* values = s.reserve(shared_value_slot(cfg_.n_layers, l), capacity);
+                const int64_t active = l < layer ? 0 : rows_at(l);
+                if (active < required[l])
+                    batch.decoder->restore(*this, batch, l, active, required[l], keys, values, false);
+            }
+        }
         if (joins && gpu_attention) {  // avoid growing an input slot across a hook or capture flush
-            int64_t widest = 0;
-            for (int64_t l = layer; l < L; ++l)
-                widest = std::max(widest, program_->blocks[l].heads * program_->blocks[l].width);
+            int64_t widest = 0, normalized = 0;
+            for (int64_t l = layer; l < L; ++l) {
+                const auto& b = program_->blocks[l];
+                widest = std::max(widest, b.heads * b.width);
+                if (!b.value_norm.empty()) normalized = std::max(normalized, b.kv_heads * b.width);
+            }
             for (int slot : {kQ, kK, kV, kQ2, kK2, kV2, kQn, kKn, kQr, kKr, kZ}) s.reserve(slot, R * widest);
+            if (normalized) s.reserve(kVn, R * normalized);
+            if (program_->side) {
+                s.reserve(kSideGate, R * program_->side);
+                for (int slot : {kTmp, kSideOut, kSideNorm}) s.reserve(slot, R * d);
+            }
         }
         // Attention's segments at layer l: those joined by it.
         std::optional<detail::RowBatch> joined;
@@ -1213,8 +1244,6 @@ Tensor TransformerModel::run_rows(int64_t layer, Tensor x, const detail::RowBatc
                         s.round_half(v, count);
                     }
                     if (code.shared) {
-                        s.reserve(shared_key_slot(cfg_.n_layers, l), count);
-                        s.reserve(shared_value_slot(cfg_.n_layers, l), count);
                         s.copy(k, shared_key_slot(cfg_.n_layers, l), count);
                         s.copy(v, shared_value_slot(cfg_.n_layers, l), count);
                     }
@@ -1242,7 +1271,9 @@ Tensor TransformerModel::run_rows(int64_t layer, Tensor x, const detail::RowBatc
             } else {  // attention on the CPU, reading q, k, v and writing z in the GPU's slots
                 float* zp = s.reserve(kZ, R * H * D);
                 gb.finish();  // its hooks run here: earlier captures first, as GpuBlocks::at
-                attend_into(l, s.data(q0), s.data(k0), s.data(v0), gb.R, hooks, &batch_at(l), zp);
+                const bool writer = code.source == l;
+                attend_into(l, s.data(q0), writer ? s.data(k0) : nullptr, writer ? s.data(v0) : nullptr, gb.R,
+                            hooks, &batch_at(l), zp);
             }
             if (l == L - 1 && !keep.empty()) {  // the last rows of z, the residual stream and a parallel MLP's output
                 const int64_t Hd = H * D;
@@ -1261,7 +1292,8 @@ Tensor TransformerModel::run_rows(int64_t layer, Tensor x, const detail::RowBatc
             cur = gb.after_attention(l, ls, z);
             // A callback or a full capture bank split the block. Finish its outstanding
             // reads before a later block can grow/reuse scratch needed for fp32 retry.
-            if ((joins || program_->side) && single_run && gb.runs != block_run && l + 1 < L) gb.run();
+            if (single_run && gb.runs != block_run && l + 1 < L && (joins || detail::needs_resume_state(*this)))
+                gb.run();
             block_run = gb.runs;
             if (l + 1 < L && joins && rows_at(l + 1) > gb.R) {  // segments joining at the next layer
                 const int64_t from = rows_at(l), to = rows_at(l + 1);
